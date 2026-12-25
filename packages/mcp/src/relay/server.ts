@@ -31,6 +31,14 @@ export type RelayServerOptions = {
   onClient(ws: WebSocket): void;
   /** `POST /shutdown`: resolves once the daemon is ready to exit (no calls in flight); the response is sent then */
   onShutdown(): Promise<void>;
+  /** When true, `/client` upgrades and mutating/authenticated `/api/v1/*` requests fail with 503 while in-flight calls drain */
+  isDraining?(): boolean;
+  /** Optional handler for `/api/v1/*` Open API requests */
+  onApiRequest?(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    url: URL,
+  ): Promise<void> | void;
 };
 
 /**
@@ -84,11 +92,81 @@ export class RelayServer {
       safeEqual(url.searchParams.get("token") ?? "", options.token);
 
     this.server.on("request", (request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      const isApiPath =
+        url.pathname === "/api/v1" || url.pathname.startsWith("/api/v1/");
       if (!isAllowedHost(request.headers.host)) {
+        if (isApiPath) {
+          response.writeHead(403, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+          response.end(
+            JSON.stringify({
+              error: {
+                code: "FORBIDDEN_HOST",
+                message: "Forbidden Host header",
+              },
+            }),
+          );
+          return;
+        }
         response.writeHead(403).end();
         return;
       }
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (isApiPath) {
+        if (
+          options.isDraining?.() &&
+          url.pathname !== "/api/v1/health" &&
+          url.pathname !== "/api/v1/openapi.json"
+        ) {
+          response.writeHead(503, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+          response.end(
+            JSON.stringify({
+              error: {
+                code: "DAEMON_DRAINING",
+                message: "The Browser MCP daemon is shutting down",
+              },
+            }),
+          );
+          return;
+        }
+        if (!options.onApiRequest) {
+          response.writeHead(404, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+          response.end(
+            JSON.stringify({
+              error: {
+                code: "NOT_FOUND",
+                message: "Open API is not enabled on this server",
+              },
+            }),
+          );
+          return;
+        }
+        void Promise.resolve(
+          options.onApiRequest(request, response, url),
+        ).catch((error) => {
+          log("Unhandled Open API error:", error);
+          if (!response.writableEnded) {
+            response.writeHead(500, {
+              "Content-Type": "application/json; charset=utf-8",
+            });
+            response.end(
+              JSON.stringify({
+                error: {
+                  code: "INTERNAL_ERROR",
+                  message:
+                    error instanceof Error ? error.message : String(error),
+                },
+              }),
+            );
+          }
+        });
+        return;
+      }
       const origin = request.headers.origin;
       if (origin?.startsWith("chrome-extension://")) {
         response.setHeader("Access-Control-Allow-Origin", origin);
@@ -157,6 +235,10 @@ export class RelayServer {
           // Browsers always send an Origin; our own clients (Playwright, the thin processes) don't
           if (!hasToken(url) || origin) {
             reject(403);
+            return;
+          }
+          if (url.pathname === RelayPaths.client && options.isDraining?.()) {
+            reject(503);
             return;
           }
           accept(

@@ -143,18 +143,68 @@ const RESETS: {
   },
 ];
 
-/** Undoes what `cdp` did on the tab, then detaches its session. Errors are ignored: the tab may be gone */
-export async function cleanupCdp(state: CdpState): Promise<void> {
-  const send = (method: string, params?: Record<string, unknown>) =>
-    state.session
-      .send(method as "Runtime.evaluate", params as never)
-      .catch(() => {});
+const DEFAULT_CLEANUP_CALL_TIMEOUT_MS = 1_500;
+const DEFAULT_CLEANUP_BUDGET_MS = 2_000;
+
+async function raceTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (timeoutMs <= 0) return false;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Undoes what `cdp` did on the tab, then detaches its session.
+ * Strictly bounded by `budgetMs` so a hung renderer never stalls tab detachment for 5 minutes.
+ */
+export async function cleanupCdp(
+  state: CdpState,
+  options?: { callTimeoutMs?: number; budgetMs?: number },
+): Promise<void> {
+  const callTimeoutMs =
+    options?.callTimeoutMs ?? DEFAULT_CLEANUP_CALL_TIMEOUT_MS;
+  const budgetMs = options?.budgetMs ?? DEFAULT_CLEANUP_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+
+  // Synchronously drop listeners first so no further events buffer during teardown
+  for (const [event, listener] of state.listeners) {
+    state.session.off(event as "Debugger.paused", listener as never);
+  }
+  state.listeners.clear();
+
+  const send = async (method: string, params?: Record<string, unknown>) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    return await raceTimeout(
+      state.session
+        .send(method as "Runtime.evaluate", params as never)
+        .catch(() => {}),
+      Math.min(callTimeoutMs, remaining),
+    );
+  };
+
   if (state.paused || state.enabled.has("Debugger")) {
     await send("Debugger.setBreakpointsActive", { active: false });
     await send("Debugger.resume");
   }
   const done = new Set<string>();
   for (const used of state.used) {
+    if (Date.now() >= deadline) break;
     for (const reset of RESETS) {
       if (reset.when.test(used) && !done.has(reset.method)) {
         done.add(reset.method);
@@ -162,9 +212,12 @@ export async function cleanupCdp(state: CdpState): Promise<void> {
       }
     }
   }
-  for (const domain of state.enabled) await send(`${domain}.disable`);
-  for (const [event, listener] of state.listeners) {
-    state.session.off(event as "Debugger.paused", listener as never);
+  for (const domain of state.enabled) {
+    if (Date.now() >= deadline) break;
+    await send(`${domain}.disable`);
   }
-  await state.session.detach().catch(() => {});
+  await raceTimeout(
+    state.session.detach().catch(() => {}),
+    Math.min(callTimeoutMs, Math.max(250, deadline - Date.now())),
+  );
 }

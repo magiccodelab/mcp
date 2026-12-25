@@ -18,17 +18,32 @@ import { chromium as playwrightChromium } from "playwright-core";
 import WebSocket from "ws";
 
 import {
-  type AppInfo,
+  BG_PROTECT_CAPABILITY,
   CHROME_WEB_STORE_EXTENSION_ID,
+  type CleanupPolicy,
+  DEFAULT_CLEANUP_ACTION,
+  DEFAULT_INSTANCE_CAPABILITY,
+  DIAGNOSTICS_CAPABILITY,
   type DaemonMessage,
+  type DefaultInstanceState,
+  type DefaultInstanceSyncMessage,
+  type DiagnosticEvent,
   type ExposedTab,
+  type ExtensionDiagnostics,
   type ExtensionEvent,
   type ExtensionMessage,
   type ExtensionRequest,
   type ExtensionState,
+  NATIVE_CAPTURE_CAPABILITY,
+  type NativeCaptureVisibleTabParams,
+  type NativeCaptureVisibleTabResult,
   PAIRING_KEY_ALGORITHM,
   RELAY_PROTOCOL_VERSION,
+  type RelayCapability,
+  type RelayPongMessage,
   RelayPaths,
+  type SessionGroupInfo,
+  type TabOrigin,
   createPairingNonce,
   pairingCode,
   pairingCommitment,
@@ -173,7 +188,9 @@ type FakeTab = {
   url: string;
   title: string;
   pinned: boolean;
-  appId?: string;
+  autoDiscardable?: boolean;
+  groupSessionId?: string;
+  origin?: TabOrigin;
   /** The debugger session (`Target.attachToTarget` with `flatten`) while attached */
   sessionId?: string;
 };
@@ -193,12 +210,26 @@ export type FakeExtensionOptions = {
   stateDelayMs?: number;
   /** Sent in `hello`, to tell browsers apart. Default: the Chromium's */
   userAgent?: string;
+  /** `hello.instanceId`, fixed persistent ID (`instance-xxxxxx`) */
+  instanceId?: string;
   /** `hello.browserId`, as extensions from 2.3 send (`createBrowserId()`). Default: none, like 2.2 */
   browserId?: string;
   /** The window its tabs are in. Window IDs tell browsers without a `browserId` apart. Default: 1 */
   windowId?: number;
   /** `state.label`, the name the user gave the profile */
   label?: string;
+  /** `state.cleanupPolicy` */
+  cleanupPolicy?: CleanupPolicy;
+  /** Capabilities announced in `hello` */
+  capabilities?: RelayCapability[];
+  /**
+   * Delay the first `state` by this long, and send `hello` with `{ tabs: [], paused, pairing: "pending" }` as the real extension does (it tells the daemon nothing about the user until the daemon proves a key they allowed). Models a call made in the window before the extension's first `state` lands
+   */
+  firstStateDelayMs?: number;
+  /** Optional custom handler for `nativeCaptureVisibleTab` in tests */
+  onNativeCaptureVisibleTab?: (
+    params: NativeCaptureVisibleTabParams,
+  ) => NativeCaptureVisibleTabResult | Promise<NativeCaptureVisibleTabResult>;
 };
 
 /**
@@ -230,6 +261,23 @@ export class FakeExtension {
   label: string | undefined;
   /** `state.lastFocusedAt`, set by `focus()` */
   lastFocusedAt: number | undefined;
+  /** `state.cleanupPolicy` */
+  cleanupPolicy: CleanupPolicy | undefined;
+  /** Application-level `pong` frames received from the daemon (in response to `sendPing()`) */
+  readonly receivedPongs: RelayPongMessage[] = [];
+  /** Latest global default instance state received via `welcome` or `default_instance` broadcasts */
+  defaultInstance: DefaultInstanceState | null = null;
+  /** History of `default_instance` sync frames pushed by the daemon */
+  readonly defaultInstanceSyncs: DefaultInstanceSyncMessage[] = [];
+  /** Diagnostic ring-buffer events exposed by `getDiagnostics` */
+  readonly diagnosticEvents: DiagnosticEvent[] = [];
+  private instanceId: string | undefined;
+  private browserId: string | undefined;
+  private readonly swStartedAt = Date.now();
+  private wsConnectedAt: number | null = null;
+  private onNativeCaptureVisibleTab:
+    | FakeExtensionOptions["onNativeCaptureVisibleTab"]
+    | undefined;
   private windowId = 1;
   private revealWaiter: ((nonce: string) => void) | null = null;
 
@@ -276,10 +324,20 @@ export class FakeExtension {
     extension.port = options.port;
     extension.windowId = options.windowId ?? 1;
     extension.label = options.label;
+    extension.cleanupPolicy = options.cleanupPolicy;
+    extension.instanceId = options.instanceId;
+    extension.browserId = options.browserId;
+    extension.onNativeCaptureVisibleTab = options.onNativeCaptureVisibleTab;
     extension.stateDelayMs = options.stateDelayMs ?? 10;
     await new Promise((resolve, reject) => {
       ws.once("open", resolve);
       ws.once("error", reject);
+    });
+    extension.wsConnectedAt = Date.now();
+    extension.diagnosticEvents.push({
+      ts: extension.wsConnectedAt,
+      type: "ws_connected",
+      level: "info",
     });
     await options.chromium.send("Target.setDiscoverTargets", {
       discover: true,
@@ -315,19 +373,38 @@ export class FakeExtension {
         version: version.product.split("/")[1] ?? "",
         userAgent: options.userAgent ?? version.userAgent,
       },
+      ...(options.instanceId ? { instanceId: options.instanceId } : {}),
       ...(options.browserId ? { browserId: options.browserId } : {}),
-      capabilities: ["tabOpened"],
+      capabilities: options.capabilities ?? [
+        "tabOpened",
+        "tabGroups",
+        "sessionCleanup",
+        NATIVE_CAPTURE_CAPABILITY,
+        DIAGNOSTICS_CAPABILITY,
+        BG_PROTECT_CAPABILITY,
+        DEFAULT_INSTANCE_CAPABILITY,
+      ],
       challenge: extension.challenge,
       // Like the real extension, no label or focus in `hello`: they come in the first `state` after `welcome`
-      state: {
-        ...extension.state(),
-        label: undefined,
-        lastFocusedAt: undefined,
-      },
+      state:
+        options.firstStateDelayMs === undefined
+          ? {
+              ...extension.state(),
+              label: undefined,
+              lastFocusedAt: undefined,
+              cleanupPolicy: undefined,
+            }
+          : { tabs: [], paused: false, pairing: "pending" },
     });
     extension.welcome = await welcome;
+    if (extension.welcome.defaultInstance) {
+      extension.defaultInstance = extension.welcome.defaultInstance;
+    }
     ws.on("message", (data) => void extension.onDaemonMessage(data.toString()));
-    if (extension.label || extension.lastFocusedAt) {
+    if (options.firstStateDelayMs !== undefined) {
+      setTimeout(() => extension.sendState(), options.firstStateDelayMs);
+    } else {
+      // As the real extension's `onWelcome` does once the daemon proved its key
       extension.sendState();
     }
     if (extension.pairing === "pending" && options.pairingNonce !== false) {
@@ -360,6 +437,20 @@ export class FakeExtension {
   /** Sends a raw frame, e.g. a second `pairingNonce` */
   postRaw(message: ExtensionMessage) {
     this.post(message);
+  }
+
+  /** Sends an application-level ping frame to the daemon */
+  sendPing(id?: number, ts?: number) {
+    this.post({
+      type: "ping",
+      ...(id !== undefined ? { id } : {}),
+      ...(ts !== undefined ? { ts } : {}),
+    });
+  }
+
+  /** Asks the daemon to set (`instanceId`) or clear (`null`) the global unique default instance */
+  setDefaultInstance(instanceId: string | null) {
+    this.post({ type: "set_default_instance", instanceId });
   }
 
   /** Verifies the daemon's signature of the challenge and the port it dialed with WebCrypto, as the real extension does */
@@ -440,10 +531,18 @@ export class FakeExtension {
     this.sendState();
   }
 
-  /** Drags a tab into an app's group, or out with `null` */
-  assign(tabId: number, appId: string | null) {
-    this.tabs.get(tabId)!.appId = appId ?? undefined;
-    this.event({ type: "tabAssigned", data: { tabId, appId } });
+  /** Sets `state.cleanupPolicy` */
+  setCleanupPolicy(policy: CleanupPolicy) {
+    this.cleanupPolicy = policy;
+    this.sendState();
+  }
+
+  /** Drags a tab into a session's group, or out with `null` */
+  assign(tabId: number, sessionId: string | null) {
+    const tab = this.tabs.get(tabId)!;
+    tab.groupSessionId = sessionId ?? undefined;
+    tab.origin = sessionId ? "user" : undefined;
+    this.event({ type: "tabAssigned", data: { tabId, sessionId } });
     this.sendState();
   }
 
@@ -470,15 +569,21 @@ export class FakeExtension {
               title: tab.title,
               active: false,
               pinned: tab.pinned,
-              appId: tab.appId,
+              ...(tab.groupSessionId ? { sessionId: tab.groupSessionId } : {}),
+              ...(tab.origin ? { origin: tab.origin } : {}),
               attached: !!tab.sessionId,
             }));
     return {
       tabs,
       paused: this.paused,
       pairing: this.pairing,
-      ...(this.label ? { label: this.label } : {}),
-      ...(this.lastFocusedAt ? { lastFocusedAt: this.lastFocusedAt } : {}),
+      ...(this.pairing === "paired" && this.label ? { label: this.label } : {}),
+      ...(this.pairing === "paired" && this.lastFocusedAt
+        ? { lastFocusedAt: this.lastFocusedAt }
+        : {}),
+      ...(this.pairing === "paired" && this.cleanupPolicy
+        ? { cleanupPolicy: this.cleanupPolicy }
+        : {}),
     };
   }
 
@@ -517,7 +622,21 @@ export class FakeExtension {
       return;
     }
     if (message.type === "ping") {
-      this.post({ type: "pong", id: message.id });
+      this.post({
+        type: "pong",
+        ...(message.id !== undefined ? { id: message.id } : {}),
+        ...(message.ts !== undefined ? { ts: message.ts } : {}),
+      });
+      return;
+    }
+    if (message.type === "pong") {
+      this.receivedPongs.push(message);
+      return;
+    }
+    if (message.type === "default_instance") {
+      this.defaultInstanceSyncs.push(message);
+      const { type: _type, ...state } = message;
+      this.defaultInstance = state;
       return;
     }
     if (message.type !== "request") {
@@ -592,7 +711,8 @@ export class FakeExtension {
           { url: request.params.url ?? "about:blank", background: true },
         );
         const tab = await this.tabForTarget(targetId);
-        tab.appId = request.params.app.id;
+        tab.groupSessionId = request.params.session.id;
+        tab.origin = "ai";
         this.sendState();
         return { tabId: tab.tabId };
       }
@@ -606,13 +726,112 @@ export class FakeExtension {
           targetId: this.tab(request.params.tabId).targetId,
         });
         return undefined;
-      case "groupTab":
-        this.tab(request.params.tabId).appId =
-          (request.params.app as AppInfo | null)?.id ?? undefined;
+      case "groupTab": {
+        const tab = this.tab(request.params.tabId);
+        const session = request.params.session as SessionGroupInfo | null;
+        tab.groupSessionId = session?.id ?? undefined;
+        if (!session) {
+          tab.origin = undefined;
+        } else if (request.params.origin && tab.origin !== "user") {
+          tab.origin = request.params.origin;
+        } else if (!tab.origin) {
+          tab.origin = "user";
+        }
         this.sendState();
         return undefined;
+      }
       case "activity":
         return undefined;
+      case "cleanupSession": {
+        const action =
+          request.params.action ??
+          this.cleanupPolicy?.onSessionEnd ??
+          DEFAULT_CLEANUP_ACTION;
+        const closedTabIds: number[] = [];
+        const ungroupedTabIds: number[] = [];
+        for (const tab of Array.from(this.tabs.values())) {
+          if (tab.groupSessionId !== request.params.sessionId) {
+            continue;
+          }
+          if (tab.sessionId) {
+            await this.detachTab(tab);
+          }
+          if (action === "close-ai-tabs") {
+            if (tab.origin === "ai") {
+              await this.chromium.send("Target.closeTarget", {
+                targetId: tab.targetId,
+              });
+              closedTabIds.push(tab.tabId);
+            } else {
+              tab.groupSessionId = undefined;
+              ungroupedTabIds.push(tab.tabId);
+            }
+          } else if (action === "ungroup-only") {
+            tab.groupSessionId = undefined;
+            ungroupedTabIds.push(tab.tabId);
+          }
+        }
+        this.sendState();
+        return { closedTabIds, ungroupedTabIds };
+      }
+      case "releaseTabDebugger": {
+        const tab = this.tabs.get(request.params.tabId);
+        const wasAttached = Boolean(tab?.sessionId);
+        if (tab?.sessionId) {
+          await this.detachTab(tab);
+          this.sendState();
+        }
+        this.diagnosticEvents.push({
+          ts: Date.now(),
+          type: "debugger_released",
+          level: "info",
+          detail: request.params.reason,
+          data: { tabId: request.params.tabId, detached: wasAttached },
+        });
+        return { tabId: request.params.tabId, detached: wasAttached };
+      }
+      case "protectTab": {
+        const tab = this.tab(request.params.tabId);
+        tab.autoDiscardable = request.params.autoDiscardable ?? false;
+        this.sendState();
+        return {
+          tabId: tab.tabId,
+          autoDiscardable: tab.autoDiscardable,
+          discarded: false,
+          frozen: false,
+          active: false,
+          windowState: "normal",
+        };
+      }
+      case "getDiagnostics": {
+        const maxEvents = request.params.maxEvents ?? 50;
+        const diagnostics: ExtensionDiagnostics = {
+          extensionVersion: "2.7.0-test",
+          protocolVersion: RELAY_PROTOCOL_VERSION,
+          instanceId: this.instanceId ?? "instance-test00",
+          ...(this.browserId ? { browserId: this.browserId } : {}),
+          swStartedAt: this.swStartedAt,
+          wsConnectedAt: this.wsConnectedAt,
+          reconnectCount: 0,
+          lastDisconnectReason: null,
+          attachedTabIds: [...this.tabs.values()]
+            .filter((tab) => Boolean(tab.sessionId))
+            .map((tab) => tab.tabId),
+          recentEvents: this.diagnosticEvents.slice(-maxEvents),
+        };
+        return diagnostics;
+      }
+      case "nativeCaptureVisibleTab": {
+        if (this.onNativeCaptureVisibleTab) {
+          return await this.onNativeCaptureVisibleTab(request.params);
+        }
+        this.tab(request.params.tabId);
+        return {
+          ok: false,
+          fallbackReason: "tab-not-active",
+          message: "Headless FakeExtension tab is not an active visible tab",
+        } satisfies NativeCaptureVisibleTabResult;
+      }
     }
   }
 
@@ -717,10 +936,19 @@ export class FakeExtension {
     this.tabWaiters.delete(info.targetId);
     const opener = info.openerId ? this.findTab(info.openerId) : undefined;
     if (opener && this.ws?.readyState === WebSocket.OPEN) {
-      tab.appId = opener.appId;
+      const origin: TabOrigin = opener.origin === "ai" ? "ai" : "user";
+      if (origin === "ai") {
+        tab.groupSessionId = opener.groupSessionId;
+        tab.origin = "ai";
+      }
       this.event({
         type: "tabOpened",
-        data: { tabId: tab.tabId, openerTabId: opener.tabId, url: info.url },
+        data: {
+          tabId: tab.tabId,
+          openerTabId: opener.tabId,
+          url: info.url,
+          origin,
+        },
       });
     }
     this.sendState();
@@ -766,6 +994,7 @@ export class FakeExtension {
 
   /** Stops reporting tab changes until `releaseState()`, as when the extension's `state` comes late */
   holdState() {
+    clearTimeout(this.stateTimer);
     this.stateHeld = true;
   }
 
@@ -784,10 +1013,11 @@ export class FakeExtension {
       return;
     }
     clearTimeout(this.stateTimer);
-    this.stateTimer = setTimeout(
-      () => this.event({ type: "state", data: this.state() }),
-      this.stateDelayMs,
-    );
+    this.stateTimer = setTimeout(() => {
+      if (!this.stateHeld) {
+        this.event({ type: "state", data: this.state() });
+      }
+    }, this.stateDelayMs);
   }
 
   private post(message: ExtensionMessage) {

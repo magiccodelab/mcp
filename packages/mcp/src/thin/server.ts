@@ -8,7 +8,7 @@ import {
 import { fileURLToPath } from "node:url";
 
 import { INSTRUCTIONS } from "@/commands/instructions";
-import type { Capability } from "@/contracts";
+import type { Capability, SessionMode } from "@/contracts";
 import { browserMcpHome } from "@/daemon/paths";
 import { DaemonClient } from "@/thin/daemon-client";
 import { createFileAccess } from "@/thin/files";
@@ -24,6 +24,13 @@ export type ThinOptions = {
   /** Starts the daemon. Default: this package's `dist/daemon.js` with the current Node */
   daemonCommand?: string[];
   log?: Logger;
+  /** Optional MCP task-session preferences (`--session`, `--instance`, `--mode`) */
+  session?: {
+    id?: string;
+    instanceId?: string;
+    persistent?: boolean;
+    mode?: SessionMode;
+  };
 };
 
 /**
@@ -71,22 +78,31 @@ export function createThinServer(options: ThinOptions) {
       };
     },
     capabilities: options.capabilities,
+    session: {
+      kind: "mcp",
+      persistent: options.session?.persistent ?? false,
+      ...(options.session?.id ? { id: options.session.id } : {}),
+      ...(options.session?.instanceId
+        ? { instanceId: options.session.instanceId }
+        : {}),
+      ...(options.session?.mode ? { mode: options.session.mode } : {}),
+    },
     files: createFileAccess(roots),
     log,
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return await daemon.call("tools/list", {});
+    return await daemon.toolsList();
   });
 
   server.setRequestHandler(
     CallToolRequestSchema,
     async (request): Promise<CallToolResult> => {
       try {
-        return await daemon.call("tools/call", {
-          name: request.params.name,
-          arguments: request.params.arguments,
-        });
+        return await daemon.toolsCall(
+          request.params.name,
+          request.params.arguments,
+        );
       } catch (error) {
         const message = errorMessage(error);
         return {

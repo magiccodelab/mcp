@@ -1,7 +1,11 @@
 import { type Browser, browser } from "wxt/browser";
 
 import type { BrowserControl } from "./background/browser-control";
-import type { BrowserControlView } from "./types";
+import {
+  type BrowserControlView,
+  type CleanupPolicy,
+  validateCleanupPolicy,
+} from "./types";
 
 /**
  * The popup's messages to browser control in the background, each with what it takes and returns. Browser control answers them with a `runtime.onMessage` listener of its own (`handleBrowserControlMessages()`), beside any the extension has, so it needs nothing of the extension's own messaging
@@ -9,7 +13,7 @@ import type { BrowserControlView } from "./types";
 export type BrowserControlMessages = {
   /** Starts the background if the browser stopped it, and looks for the Browser MCP server now rather than at its next retry */
   ping: { input: void; output: void };
-  /** What the popup shows of browser control: the connection, the AI apps and their tabs, Stop or Resume */
+  /** What the popup shows of browser control: the connection, instanceId, cleanup policy, active task sessions and their tabs, Stop or Resume */
   getBrowserControl: { input: void; output: BrowserControlView };
   /** **Stop**: detaches every tab and refuses agents' commands until **Resume** */
   stopAgents: { input: void; output: void };
@@ -21,6 +25,10 @@ export type BrowserControlMessages = {
   setRelayPort: { input: { port: number | null }; output: void };
   /** Names this browser profile for agents when several are connected (`ExtensionState.label`), or unsets the name with `null` or an empty one. Trimmed and capped (`normalizeBrowserLabel()`) */
   setBrowserLabel: { input: { label: string | null }; output: void };
+  /** Updates the session cleanup action and idle auto-reclaim timeout (`1..1440` minutes or `null`) */
+  setCleanupPolicy: { input: CleanupPolicy; output: void };
+  /** Sets (`instanceId`) or clears (`null`) the global unique default browser instance */
+  setDefaultInstance: { input: { instanceId: string | null }; output: void };
   /** Makes a tab active and focuses its window */
   switchToTab: { input: { tabId: number }; output: void };
 };
@@ -89,6 +97,18 @@ export function handleBrowserControlMessages(
     allowDaemon: ({ publicKey }, sender) => fromPopup(sender).allow(publicKey),
     setRelayPort: ({ port }, sender) => fromPopup(sender).setRelayPort(port),
     setBrowserLabel: ({ label }, sender) => fromPopup(sender).setLabel(label),
+    setCleanupPolicy: (policy, sender) =>
+      fromPopup(sender).setCleanupPolicy(validateCleanupPolicy(policy)),
+    setDefaultInstance: (input, sender) => {
+      if (
+        typeof input !== "object" ||
+        input === null ||
+        (input.instanceId !== null && typeof input.instanceId !== "string")
+      ) {
+        throw new Error("Invalid instance ID");
+      }
+      return fromPopup(sender).setDefaultInstance(input.instanceId);
+    },
     switchToTab: ({ tabId }, sender) => fromPopup(sender).switchToTab(tabId),
   };
 

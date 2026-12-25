@@ -1,10 +1,13 @@
+import type { Page } from "playwright-core";
 import { describe, expect, it } from "vitest";
 
 import {
   type AriaNode,
   find,
+  fullRef,
   interactiveOnly,
   render,
+  takeSnapshot,
 } from "@/commands/snapshot";
 
 const tree: AriaNode[] = [
@@ -47,6 +50,59 @@ const tree: AriaNode[] = [
     ],
   },
 ];
+
+describe("takeSnapshot", () => {
+  it("normalizes string children from Playwright AI snapshots", async () => {
+    const page = {
+      ariaSnapshotJSON: async () => [
+        { role: "generic", ref: "e1", children: ["Delete"] },
+      ],
+    } as unknown as Page;
+
+    const nodes = await takeSnapshot(page);
+
+    expect(render(nodes)).toBe(`- generic [ref=e1]:
+  - text: Delete`);
+    expect(render(interactiveOnly(nodes))).toBe("");
+  });
+
+  it("extracts main frame prefix via DFS when root lacks a ref and skips iframe subtrees", async () => {
+    const page = {
+      ariaSnapshotJSON: async () => [
+        {
+          role: "document",
+          children: [
+            {
+              role: "iframe",
+              children: [{ role: "button", name: "Inside", ref: "f9e1" }],
+            },
+            {
+              role: "main",
+              ref: "f2e4",
+              children: [
+                { role: "button", name: "Outer", ref: "f2e5" },
+                {
+                  role: "iframe",
+                  ref: "f2e6",
+                  children: [{ role: "link", name: "Sub", ref: "f7e1" }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    } as unknown as Page;
+
+    const nodes = await takeSnapshot(page);
+    expect(fullRef(page, "e5")).toBe("f2e5");
+    expect(fullRef(page, "f9e1")).toBe("f9e1");
+    expect(render(nodes)).toContain("[ref=e4]");
+    expect(render(nodes)).toContain("[ref=e5]");
+    expect(render(nodes)).toContain("[ref=e6]");
+    expect(render(nodes)).toContain("[ref=f9e1]");
+    expect(render(nodes)).toContain("[ref=f7e1]");
+  });
+});
 
 describe("render", () => {
   it("renders Playwright's line format", () => {

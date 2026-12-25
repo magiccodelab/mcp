@@ -29,6 +29,49 @@ describe("parseCommands", () => {
       parseCommands(["goto a", "click e1\npress Enter"]).map((l) => l.source),
     ).toEqual(["goto a", "click e1", "press Enter"]);
   });
+
+  it("joins multiline quoted eval blocks into a single command", () => {
+    const lines = parseCommands(`goto example.com
+eval "() => {
+  const greeting = \\"hello\\";
+  return greeting + ' world';
+}"
+get title`);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toEqual({ step: 1, source: "goto example.com" });
+    expect(lines[1].step).toBe(2);
+    expect(lines[1].source).toContain("return greeting + ' world';");
+    expect(lines[2]).toEqual({ step: 3, source: "get title" });
+  });
+
+  it("joins multiline JSON arguments for cdp commands", () => {
+    const lines = parseCommands(`goto example.com
+cdp Network.emulateNetworkConditions {
+  "offline": true,
+  "label": "contains } brace",
+  "nested": [1, 2]
+}
+get title`);
+    expect(lines).toHaveLength(3);
+    expect(lines[1].step).toBe(2);
+    const tokens = tokenize(lines[1].source);
+    expect(tokens[0].text).toBe("cdp");
+    expect(tokens[1].text).toBe("Network.emulateNetworkConditions");
+    expect(JSON.parse(tokens[2].text)).toEqual({
+      offline: true,
+      label: "contains } brace",
+      nested: [1, 2],
+    });
+    expect(lines[2]).toEqual({ step: 3, source: "get title" });
+  });
+
+  it("leaves an unclosed cdp JSON block on its own line for error reporting", () => {
+    const lines = parseCommands(
+      `cdp Page.navigate {\n  "url": "https://a.com"`,
+    );
+    expect(lines).toHaveLength(2);
+    expect(() => tokenize(lines[0].source)).toThrow(ParseError);
+  });
 });
 
 describe("tokenize", () => {
@@ -133,5 +176,43 @@ describe("parseArgs", () => {
     expect(() => parseArgs("click", tokenize("e1 --force"), {})).toThrow(
       "click has no --force flag. Run `help click`",
     );
+  });
+
+  it("accepts camelCase flags such as --httpOnly and --sameSite", () => {
+    const args = parseArgs(
+      "cookies",
+      tokenize("set sid abc --httpOnly --sameSite Lax"),
+      {
+        httpOnly: false,
+        sameSite: true,
+      },
+    );
+    expect(args.positional.map((t) => t.text)).toEqual(["set", "sid", "abc"]);
+    expect(args.flags).toEqual({ httpOnly: true, sameSite: "Lax" });
+  });
+
+  it("supports --flag=value syntax for value flags and rejects it for switches", () => {
+    const args = parseArgs(
+      "screenshot",
+      tokenize("--format=png --timeout=30000 --full --path=out.png"),
+      {
+        format: true,
+        timeout: true,
+        full: false,
+        path: true,
+      },
+    );
+    expect(args.flags).toEqual({
+      format: "png",
+      timeout: "30000",
+      full: true,
+      path: "out.png",
+    });
+    expect(() =>
+      parseArgs("screenshot", tokenize("--full=true"), { full: false }),
+    ).toThrow(/doesn't take a value/);
+    expect(() =>
+      parseArgs("screenshot", tokenize("--bogus=1"), { full: false }),
+    ).toThrow(/has no --bogus flag/);
   });
 });

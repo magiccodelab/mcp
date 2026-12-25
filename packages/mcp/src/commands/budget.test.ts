@@ -17,7 +17,7 @@ beforeAll(async () => {
 afterAll(() => h?.close());
 
 describe("token budgets", () => {
-  it("fills the form in one call under 600 characters", async () => {
+  it("fills the form in one call under 660 characters (including first-hit instance header)", async () => {
     const s = h.openSession();
     const text = await h.run(
       s,
@@ -33,7 +33,7 @@ click getByRole('button', { name: 'Submit order' })
 get text body --max 1500`,
     );
     expect(text).toContain("Thanks, order received");
-    expect(text.length).toBeLessThan(600);
+    expect(text.length).toBeLessThan(660);
   });
 
   it("keeps each action's line under 200 characters", async () => {
@@ -79,13 +79,7 @@ press Tab`,
   it("lists every command in the definition, or names it for help", () => {
     const description = browserTool(["cdp"]).description ?? "";
     for (const command of COMMANDS) {
-      // Commands for several browsers stay out of the definition, which is the same however many are connected: `help` and `tab list` name them while several are
-      if (
-        command.listed === false ||
-        command.severalBrowsers ||
-        command.name === "help"
-      )
-        continue;
+      if (command.listed === false || command.name === "help") continue;
       expect(description, command.name).toMatch(
         new RegExp(`(^|[\\s|,])${command.name}\\b`, "m"),
       );

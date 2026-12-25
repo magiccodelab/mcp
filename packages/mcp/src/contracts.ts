@@ -3,9 +3,8 @@
  *
  * ```
  * AI app ──stdio──▶ thin process (src/thin/) ──ws /client──▶ daemon (src/daemon/)
- *                                                              ├─ command engine (src/commands/, src/tools/) ── uses a BrowserBackend
- *                                                              └─ relay (src/relay/): HTTP + WS server, the extension connection and the CDP bridge,
- *                                                                 which together implement BrowserBackend for the engine
+ * CLI    ──argv───▶ cli client  (src/cli/)   ──ws /client──▶   ├─ session registry & command engine (src/commands/, src/tools/)
+ *                                                              └─ relay (src/relay/): HTTP + WS server, extension connection & CDP bridge
  * ```
  *
  * The extension's side of the relay protocol is `@browsermcp/protocol`.
@@ -13,16 +12,84 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { CDPSession, Page } from "playwright-core";
 
-import type { AppInfo, ExposedTab } from "@browsermcp/protocol";
+import {
+  DEFAULT_INSTANCE_CAPABILITY,
+  type AppInfo,
+  type CleanupPolicy,
+  type CleanupReason,
+  type ConnectedInstanceSummary,
+  type DefaultInstanceState,
+  type DefaultInstanceSyncMessage,
+  type DiagnosticEvent,
+  type DiagnosticEventLevel,
+  type ExposedTab,
+  type ExtensionDiagnostics,
+  type NativeCaptureFallbackReason,
+  type NativeCaptureFormat,
+  type NativeCaptureVisibleTabParams,
+  type NativeCaptureVisibleTabResult,
+  type NativeCapturedNetworkEntry,
+  type NativeDomQuietConfig,
+  type NativeDomQuietState,
+  type NativeInteractAction,
+  type NativeNetCaptureConfig,
+  type NativeScriptWorld,
+  type NativeTabInfo,
+  type NativeWaitUntil,
+  type ProtectTabParams,
+  type ProtectTabResult,
+  type ReleaseTabDebuggerParams,
+  type ReleaseTabDebuggerResult,
+  type SessionCleanupAction,
+  type SessionGroupInfo,
+  type SetDefaultInstanceMessage,
+  type TabOrigin,
+  type TabWindowState,
+  type WelcomeMessage,
+} from "@browsermcp/protocol";
 
-export type { AppInfo, ExposedTab };
+export { DEFAULT_INSTANCE_CAPABILITY };
+export type {
+  AppInfo,
+  CleanupPolicy,
+  CleanupReason,
+  ConnectedInstanceSummary,
+  DefaultInstanceState,
+  DefaultInstanceSyncMessage,
+  DiagnosticEvent,
+  DiagnosticEventLevel,
+  ExposedTab,
+  ExtensionDiagnostics,
+  NativeCaptureFallbackReason,
+  NativeCaptureFormat,
+  NativeCaptureVisibleTabParams,
+  NativeCaptureVisibleTabResult,
+  NativeCapturedNetworkEntry,
+  NativeDomQuietConfig,
+  NativeDomQuietState,
+  NativeInteractAction,
+  NativeNetCaptureConfig,
+  NativeScriptWorld,
+  NativeTabInfo,
+  NativeWaitUntil,
+  ProtectTabParams,
+  ProtectTabResult,
+  ReleaseTabDebuggerParams,
+  ReleaseTabDebuggerResult,
+  SessionCleanupAction,
+  SessionGroupInfo,
+  SetDefaultInstanceMessage,
+  TabOrigin,
+  TabWindowState,
+  WelcomeMessage,
+};
 
-// --- Daemon ↔ thin process (`WS /client?token=`) ---
+// --- Daemon ↔ thin process / CLI (`WS /client?token=`) ---
 
-/** Bumped on breaking changes between the thin process and the daemon. A thin process newer than the daemon replaces it (`POST /shutdown`) */
-export const CLIENT_PROTOCOL_VERSION = 1;
+/** Bumped on breaking changes between thin/CLI clients and the daemon. Newer clients replace an older daemon (`POST /shutdown`) */
+export const CLIENT_PROTOCOL_VERSION = 2;
 
-/** `~/.browsermcp/identity.json` (0600): the daemon's ECDSA P-256 key pair (`PAIRING_KEY_ALGORITHM` in `@browsermcp/protocol`), made on first start and kept across restarts and updates, so the extension's pairing survives them. Separate from `daemon.json`, which is rewritten on each start */
+/** `~/.browsermcp/identity.json` (0600): the daemon's ECDSA P-256 key pair, kept across restarts and updates */
 export type DaemonIdentity = {
   /** Base64 SPKI (DER) */
   publicKey: string;
@@ -40,32 +107,175 @@ export type DaemonInfo = {
   token: string;
 };
 
-/** Optional capabilities an AI app turns on with `--caps <list>`, per session */
+/** Optional capabilities an AI app or CLI enables with `--caps <list>`, per session */
 export type Capability = "cdp";
 
-/** Sent by the thin process right after connecting */
+export type SessionKind = "mcp" | "cli" | "api";
+
+/**
+ * Execution mode for a task session:
+ * - `"auto"` (default for CLI/MCP): zero-CDP native extension ops first, lazy on-demand `chrome.debugger` upgrade, and idle auto-detach (~25s) to clear the debugging infobar.
+ * - `"native"` (default for Open API): strict zero-debugger native extension ops only.
+ * - `"debugger"`: persistent Playwright/`chrome.debugger` attachment.
+ */
+export type SessionMode = "auto" | "native" | "debugger";
+
+/** Sent by a thin MCP process or CLI client right after connecting */
 export type ClientHello = {
   type: "hello";
   protocol: number;
-  /** The thin process's package version */
+  /** The client's package version */
   version: string;
-  /** The MCP client (`initialize`'s `clientInfo`), which names the session's app and tab group */
+  /** Client metadata (`initialize`'s `clientInfo` for MCP, or CLI client descriptor) */
   client: { name: string; title?: string; version?: string };
   capabilities: Capability[];
   pid: number;
-  /** The thin process's `BROWSER_MCP_EXTENSION_IDS`: the daemon allows these extensions on `/extension` too, so a changed MCP config doesn't need the daemon restarted. Whoever holds the token already controls the browser */
+  /** Additional allowed extension IDs (`BROWSER_MCP_EXTENSION_IDS`) */
   extensionIds?: string[];
+  /** Optional session binding/allocation preferences */
+  session?: {
+    /** Explicit session ID (`--session` / `BROWSERMCP_SESSION`); omitted auto-assigns `task-N` for MCP */
+    id?: string;
+    kind: SessionKind;
+    /** Whether the session persists after this `/client` socket closes (`true` for CLI, `false` for MCP by default) */
+    persistent?: boolean;
+    /** Target browser instance ID (`--instance` / `BROWSERMCP_INSTANCE`) or label */
+    instanceId?: string;
+    /** Execution mode preference (`"auto"` default for CLI/MCP, `"native"` or `"debugger"`) */
+    mode?: SessionMode;
+  };
+};
+
+/** How the target browser instance was chosen for a call or session */
+export type InstanceResolutionSource =
+  | "explicit"
+  | "session"
+  | "default"
+  | "fallback";
+
+/** Actor that last updated the global default browser instance setting */
+export type DefaultInstanceUpdatedBy = "extension" | "cli" | "mcp" | "api";
+
+/** Persistent global unique default browser instance record managed by the daemon */
+export type DefaultInstanceRecord = {
+  instanceId: string | null;
+  browserName?: string | null;
+  online?: boolean;
+  updatedAt?: number;
+  updatedBy?: DefaultInstanceUpdatedBy;
+};
+
+/** Effective default browser chosen by the daemon when no explicit or session instance is pinned */
+export type ResolvedDefaultBrowser = {
+  browserId: string;
+  instanceId?: string;
+  name?: string;
+  source: "default" | "fallback";
+  offlineDefaultInstanceId?: string;
 };
 
 export type DaemonWelcome = {
   type: "welcome";
   protocol: number;
   version: string;
+  /** Resolved/assigned task session ID, e.g. `task-1` */
   sessionId: string;
+  /** Bound or default browser instance ID, if resolved */
+  instanceId?: string;
+  /** Display name/label of the resolved browser instance, if known */
+  instanceLabel?: string;
+  /** How `instanceId` was resolved (`explicit` / `session` / `default` / `fallback`) */
+  instanceSource?: InstanceResolutionSource;
+  /** Current global default browser instance record, if known */
+  defaultInstance?: DefaultInstanceRecord;
+};
+
+/** Structured command input shared by MCP (`lines`) and CLI (`argv` / `batch`) */
+export type CommandInput =
+  | { kind: "lines"; input: string | string[] }
+  | { kind: "argv"; argv: string[] }
+  | {
+      kind: "batch";
+      steps: Array<
+        { kind: "lines"; input: string } | { kind: "argv"; argv: string[] }
+      >;
+    };
+
+export type CliStepResult = {
+  step: number;
+  command: string;
+  ok: boolean;
+  output?: string;
+  notes?: string[];
+  error?: string;
+  /** File path written by `--path` or `--save` */
+  savedPath?: string;
+  /** Raw byte length written to `savedPath` */
+  bytes?: number;
+  /** Whether the step's inline output was truncated */
+  truncated?: boolean;
+  /** Original character count before truncation */
+  totalChars?: number;
+  /** Count of structured items returned or saved (e.g. matches, entries, requests) */
+  itemCount?: number;
+};
+
+/** Execution options shared by CLI `command/run` and `CommandEngine.runCommands` */
+export type RunOptions = {
+  bail?: boolean;
+  instanceId?: string;
+  showCursor?: boolean;
+  mode?: SessionMode;
+  /** Disable 10K/75K inline read truncation (up to `FILE_OUTPUT_CAP`) */
+  full?: boolean;
+};
+
+export type CliPageInfo = {
+  tabId: number;
+  url: string;
+  title: string;
+};
+
+export type CliImageRef = {
+  mimeType: string;
+  data: string;
+  savedPath?: string;
+};
+
+/** Structured execution result returned by `"command/run"` for CLI text or `--json` output */
+export type CliRunResult = {
+  ok: boolean;
+  sessionId: string;
+  instanceId?: string;
+  instanceLabel?: string;
+  instanceSource?: InstanceResolutionSource;
+  steps: CliStepResult[];
+  page?: CliPageInfo;
+  pausedNotice?: string;
+  images?: CliImageRef[];
+  error?: string;
+  exitCode: 0 | 1 | 2;
+};
+
+export type SessionSummary = {
+  id: string;
+  name: string;
+  kind: SessionKind;
+  mode?: SessionMode;
+  persistent: boolean;
+  instanceId?: string;
+  instanceLabel?: string;
+  instanceSource?: InstanceResolutionSource;
+  groupColor?: string;
+  currentTabId: number | null;
+  tabs: Array<{ tabId: number; origin: TabOrigin }>;
+  lastCallAt: number;
+  createdAt: number;
+  idleMs: number;
 };
 
 /**
- * After hello/welcome, both sides send JSON-RPC-style frames: `{ id, method, params }` requests and `{ id, result }` / `{ id, error: { message } }` responses. Either side may send requests.
+ * After hello/welcome, both sides send JSON-RPC-style frames: `{ id, method, params }` requests and `{ id, result }` / `{ id, error: { message } }` responses.
  */
 export type ClientToDaemonMethods = {
   /** The tool definitions, from the daemon, so every thin process sees the newest tools */
@@ -74,18 +284,104 @@ export type ClientToDaemonMethods = {
     params: { name: string; arguments?: Record<string, unknown> };
     result: CallToolResult;
   };
+  /** Executes CLI single command, pre-tokenized argv, or batch steps in a task session */
+  "command/run": {
+    params: {
+      sessionId?: string;
+      commands: CommandInput;
+      bail?: boolean;
+      instanceId?: string;
+      capabilities?: Capability[];
+      mode?: SessionMode;
+      full?: boolean;
+    };
+    result: CliRunResult;
+  };
+  "session/new": {
+    params: {
+      id?: string;
+      instanceId?: string;
+      clientName?: string;
+      mode?: SessionMode;
+    };
+    result: SessionSummary;
+  };
+  "session/list": {
+    params: Record<string, never>;
+    result: { sessions: SessionSummary[] };
+  };
+  "session/info": {
+    params: { sessionId?: string };
+    result: SessionSummary;
+  };
+  "session/close": {
+    params: { sessionId?: string; all?: boolean };
+    result: { closed: string[]; closedTabs: number; ungroupedTabs: number };
+  };
+  "instance/list": {
+    params: { noWait?: boolean };
+    result: {
+      instances: BrowserSummary[];
+      /** Persisted global default browser instance record, when available */
+      defaultInstance?: DefaultInstanceRecord;
+    };
+  };
+  "instance/use": {
+    params: { sessionId?: string; instance: string };
+    result: {
+      sessionId: string;
+      instance: BrowserSummary;
+      source?: InstanceResolutionSource;
+    };
+  };
 };
 
-/** The daemon asks the thin process to touch files, since the thin process runs where the AI app does (and its paths are the AI app's) */
+export type InstanceDefaultAction = "get" | "set" | "clear";
+
+export type InstanceDefaultParams = {
+  /** Query (`"get"`), set (`"set"`), or clear (`"clear"`) the global default browser instance */
+  action?: InstanceDefaultAction;
+  /** Target browser selector (`instanceId`, slot `id`, or label); `null` clears the global default */
+  instance?: string | null;
+  /** Explicit `instanceId` alias for `instance` (`null` clears the global default) */
+  instanceId?: string | null;
+  /** Actor that triggered the update */
+  updatedBy?: DefaultInstanceUpdatedBy;
+  /** Skip waiting for extensions to reconnect before answering */
+  noWait?: boolean;
+};
+
+export type InstanceDefaultResult = {
+  defaultInstance: DefaultInstanceRecord;
+  instances?: BrowserSummary[];
+};
+
+/** Optional extension map for `"instance/default"` RPC (opt-in to preserve backward compatibility for existing `RpcHandlers<ClientToDaemonMethods>`) */
+export type InstanceDefaultMethods = {
+  "instance/default": {
+    params: InstanceDefaultParams;
+    result: InstanceDefaultResult;
+  };
+};
+
+/** Full client→daemon RPC map including `"instance/default"` */
+export type ExtendedClientToDaemonMethods = ClientToDaemonMethods &
+  InstanceDefaultMethods;
+
+/** The daemon asks the thin/CLI process to touch files on the caller's side */
 export type DaemonToClientMethods = {
-  /** For `upload`: reads a file anywhere on the machine. `~` is the home directory, and relative paths resolve against the first of the AI app's MCP roots (`roots/list`, or the working directory when the client has none) */
   readFile: {
     params: { path: string };
     result: { name: string; mimeType: string; base64: string };
   };
-  /** For `screenshot --path`, `pdf` and `download`: writes a file (paths as for `readFile`) and returns its absolute path. With `exclusive`, fails with EEXIST rather than overwrite a file (a thin process before 2.5 ignores it and overwrites) */
   writeFile: {
-    params: { path: string; base64: string; exclusive?: boolean };
+    params: {
+      path: string;
+      base64: string;
+      exclusive?: boolean;
+      mode?: number;
+      dirMode?: number;
+    };
     result: { path: string };
   };
 };
@@ -97,13 +393,27 @@ export type RpcResponse =
 
 // --- Command engine ↔ relay (in the daemon) ---
 
-/** A tab as the backend reports it: `tabId` is the backend's public ID, unique across browsers (Chrome's own tab IDs mean something only within one browser), and `browser` the ID of the browser it's in (`BrowserSummary.id`) */
-export type BackendTab = ExposedTab & { browser: string };
+/** A tab as the backend reports it: `tabId` is unique across browsers, with `browser` slot ID and fixed `instanceId` */
+export type BackendTab = ExposedTab & { browser: string; instanceId: string };
 
-/** A browser (Chrome profile) the daemon knows: connected now, or connected earlier while it ran (it keeps its tabs' IDs when it reconnects) */
+/** Public native tab descriptor returned by the zero-debugger native extension channel */
+export type NativeTabSummary = Omit<NativeTabInfo, "id"> & {
+  /** Daemon public tab ID (unique across connected browser instances) */
+  id: number;
+  /** Alias for `id`, matching `BackendTab.tabId` */
+  tabId: number;
+  /** Internal slot ID (`b1`, `b2`, ...) */
+  browser: string;
+  /** Persistent browser instance ID (`instance-xxxxxx`) */
+  instanceId: string;
+};
+
+/** A browser (Chrome profile) the daemon knows: connected now, or remembered across reconnects */
 export type BrowserSummary = {
-  /** The daemon's ID for it, e.g. `b2`, stable while the daemon runs */
+  /** Internal short slot ID, e.g. `b1`, stable while the daemon runs */
   id: string;
+  /** Fixed persistent instance ID (`instance-xxxxxx`), or `id` when connected to a legacy extension */
+  instanceId: string;
   /** The name the user gave the profile in the popup, else the daemon's (`Chrome`, `Chrome 2`) */
   label: string;
   connected: boolean;
@@ -112,57 +422,269 @@ export type BrowserSummary = {
   paused: boolean;
   /** How many tabs it reports */
   tabs: number;
-  /** When one of its windows last gained focus (ms since the epoch), if it said */
+  /** Capabilities announced by the extension in `hello` (e.g. `nativeTabOps`) */
+  capabilities?: string[];
+  /** When one of its windows last gained focus (ms since epoch) */
   lastFocusedAt?: number;
-  /** When it last connected (ms since the epoch) */
+  /** When it last connected (ms since epoch) */
   connectedAt: number;
   /** Connected, paired and not paused */
   usable: boolean;
-  /** Where `createTab()` opens tabs when no browser is named: the usable browser focused last, else the one connected last */
+  /** Where `createTab()` opens tabs when no browser/instance is named */
   default: boolean;
+  /** Whether this browser instance is explicitly selected as the global unique default instance */
+  isDefault?: boolean;
+  /** Cleanup policy configured in Extension Settings */
+  cleanupPolicy?: CleanupPolicy;
 };
 
-/** What the command engine needs from the browser, implemented by the relay (extension connection + CDP bridge + Playwright `connectOverCDP`), and in tests by a launched Chromium */
+/** Supported output formats for the `screenshot` command and tiled capture pipeline */
+export type ScreenshotFormat = "png" | "jpeg" | "webp";
+
+/** Bounded rendering-stabilization options run before capturing a screenshot */
+export type ScreenshotSettleOptions = {
+  /** Wait for `document.fonts.ready` (bounded) */
+  fonts?: boolean;
+  /** Wait for visible/target `<img>` elements to finish decoding (bounded) */
+  images?: boolean;
+  /** DOM mutation quiet window in milliseconds (`0` disables) */
+  domQuietMs?: number;
+  /** Pre-scroll tall pages to trigger lazy loading / IntersectionObserver before tiling */
+  preScroll?: boolean;
+  /** Total stabilization time budget in milliseconds */
+  maxWaitMs?: number;
+};
+
+/** Shared screenshot options across CLI, MCP command engine, and capture pipeline */
+export type ScreenshotOptions = {
+  /** Capture the full scrollable page */
+  full?: boolean;
+  /** Save the captured image to this local path */
+  path?: string;
+  /** Output image format (`"png"` for lossless/tiled captures, `"jpeg"` or `"webp"`) */
+  format?: ScreenshotFormat;
+  /** Compression quality 1–100 (for `"jpeg"` and `"webp"`) */
+  quality?: number;
+  /** Explicit device/output scale override (`0 < scale <= 2`) */
+  scale?: number;
+  /** Max longest-side pixels when downscaling (ignored when `fullRes: true`) */
+  maxSide?: number;
+  /** Keep full native resolution without downscaling to `maxSide` (auto-tiles above GPU texture limit) */
+  fullRes?: boolean;
+  /** Overall capture timeout budget in milliseconds (computed dynamically when omitted) */
+  timeoutMs?: number;
+  /** Render stabilization before capture (`true`/`false` or granular config) */
+  settle?: boolean | ScreenshotSettleOptions;
+  /** Temporarily hide `position: fixed`/`sticky` elements after the first tile during tiled captures */
+  hideSticky?: boolean;
+  /** Max physical tile height in pixels (defaults to 8192 to stay below 16384 GPU texture limits) */
+  maxTilePhysicalPx?: number;
+};
+
+/** Metadata produced by the screenshot pipeline for notes, JSON output, and diagnostics */
+export type ScreenshotMetadata = {
+  format: ScreenshotFormat;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  width: number;
+  height: number;
+  dpr?: number;
+  /** Number of stitched tiles (`1` for single-shot capture) */
+  tiles?: number;
+  /** Strategy used (`"native"` zero-CDP capture, single-shot CDP, or tiled CDP stitch) */
+  strategy?: "native" | "cdp-single" | "cdp-tiled";
+  /** Original requested format when auto-downgraded (e.g. WebP > 16383px → PNG) */
+  downgradedFrom?: ScreenshotFormat;
+};
+
+/** Per-browser diagnostics entry returned by `BrowserBackend.getDiagnostics()` */
+export type BrowserDiagnosticsEntry = {
+  /** Internal slot ID (`b1`, `b2`, ...) */
+  id: string;
+  /** Fixed persistent instance ID (`instance-xxxxxx`) or slot ID */
+  instanceId: string;
+  label: string;
+  connected: boolean;
+  diagnostics?: ExtensionDiagnostics;
+  error?: string;
+};
+
+/** What the command engine needs from the browser, implemented by the relay and in tests by a launched Chromium */
 export interface BrowserBackend {
-  /** Whether an extension is connected (and speaks our protocol) */
+  /** Whether an extension is connected */
   readonly connected: boolean;
-  /** A message for the model when no usable extension is connected, else null: `NO_EXTENSION_MESSAGE`, `pairingRequiredMessage(code)` while the extension waits for **Allow**, another browser… */
+  /** A message for the model when no usable extension is connected, else null */
   unavailableReason(): string | null;
-  /** Waits briefly for a browser when it's expected any moment: right after the daemon started or a browser disconnected (it reconnects within seconds), or right after one connected, until it reports its state. With `tabId`, for that tab's browser. Resolves at once otherwise. Call it before `unavailableReason()` */
-  whenReady?(tabId?: number | null): Promise<void>;
-  /** The user pressed Stop (or Cancel on the debugging bar) in every connected browser */
+  /** Waits briefly for a browser when it's expected any moment (optionally targeting a specific browser/instance or custom grace timeout) */
+  whenReady?(
+    tabId?: number | null,
+    options?: { browser?: string; timeoutMs?: number },
+  ): Promise<void>;
+  /** The user pressed Stop in every connected browser */
   readonly paused: boolean;
   /** The browsers it knows, connected or not, in the order they first connected */
   browsers(): BrowserSummary[];
+  /** Returns the currently persisted global unique default browser instance record */
+  getDefaultInstance?(): DefaultInstanceRecord;
+  /** Sets (`instanceId`) or clears (`null`) the global unique default browser instance and syncs connected extensions */
+  setDefaultInstance?(
+    instanceId: string | null,
+    options?: { updatedBy?: DefaultInstanceUpdatedBy },
+  ): Promise<DefaultInstanceRecord>;
+  /** Resolves the effective default browser (global default if online/usable, else fallback with optional offline default ID) */
+  resolveDefaultBrowser?(): ResolvedDefaultBrowser | null;
   /** The tabs the connected browsers report */
   tabs(): BackendTab[];
-  /** The tab with this ID, waiting briefly for one its browser doesn't list yet: it reports a new tab a moment after it appears. Throws the message the model should see for a tab of a browser that's away */
+  /** The tab with this ID, waiting briefly for one its browser doesn't list yet */
   findTab(tabId: number): Promise<BackendTab | undefined>;
-  /** Whether the tab is known to be closed: its browser is connected and paired and doesn't report it. False while its browser is away (e.g. its service worker restarting) or waits for **Allow**, which doesn't mean the tab closed */
+  /** Returns the owning browser slot ID for a known public tab ID, if tracked */
+  browserOfTab?(tabId: number): string | undefined;
+  /** Whether the tab is known to be closed */
   tabClosed(tabId: number): boolean;
 
-  /** Opens a background tab in the app's group, in `browser` (a `BrowserSummary.id`), or by default in the usable browser focused last. Doesn't attach the debugger */
+  /** Opens a background tab in the session's group (`origin: "ai"`). `browser` accepts `instanceId`, slot `id`, or label */
   createTab(options: {
     url?: string;
-    app: AppInfo;
+    session: SessionGroupInfo;
     browser?: string;
   }): Promise<number>;
   closeTab(tabId: number): Promise<void>;
   activateTab(tabId: number): Promise<void>;
-  /** Puts a tab in the app's group, or out of any with `null` */
-  groupTab(tabId: number, app: AppInfo | null): Promise<void>;
-  /** Reports which app acted last (the badge's color), to `browser`, or by default to the browser `createTab()` would use */
-  noteActivity(appId: string, browser?: string): void;
+  /** Puts a tab in the session's group, or out of any with `null` */
+  groupTab(
+    tabId: number,
+    session: SessionGroupInfo | null,
+    origin?: TabOrigin,
+  ): Promise<void>;
+  /** Reports which session acted last (the toolbar badge's color) */
+  noteActivity(sessionId: string, browser?: string): void;
+  /** Executes safe session cleanup on the target browser (`"user"` tabs are never closed) */
+  cleanupSession(options: {
+    browser: string;
+    sessionId: string;
+    reason: CleanupReason;
+    action?: SessionCleanupAction;
+  }): Promise<{ closedTabIds: number[]; ungroupedTabIds: number[] }>;
 
-  /**
-   * Claims the tab: attaches the debugger (if needed), announces it to Playwright as a target, and returns its Page. Idempotent. Only claimed tabs are CDP targets (decision 6)
-   */
+  /** Claims the tab and returns its Playwright Page */
   page(tabId: number): Promise<Page>;
-  /** A raw CDP session of its own on a claimed tab, for `cdp` (`--caps cdp`). Domain enables are counted per session, so disabling one here doesn't break Playwright's session */
+  /** A raw CDP session of its own on a claimed tab */
   cdpSession(tabId: number): Promise<CDPSession>;
-  /** Releases a claimed tab: Playwright sees it detach, and the debugger detaches. The tab stays open */
+  /** Releases a claimed tab; the tab stays open */
   release(tabId: number): Promise<void>;
   isClaimed(tabId: number): boolean;
+
+  // --- Lifecycle protection, debugger release, diagnostics & zero-CDP native ops ---
+
+  /** Releases `chrome.debugger` from a tab (e.g. `auto` mode idle detach) while keeping the tab open and tracked */
+  releaseTabDebugger?(
+    tabId: number,
+    options?: { reason?: string },
+  ): Promise<ReleaseTabDebuggerResult>;
+  /** Applies background tab discard protection (`autoDiscardable: false`) and returns tab/window lifecycle state */
+  protectTab?(
+    tabId: number,
+    options?: { autoDiscardable?: boolean },
+  ): Promise<ProtectTabResult>;
+  /** Pulls extension-side session ring-buffer diagnostics from one browser or all connected browsers */
+  getDiagnostics?(options?: {
+    browser?: string;
+    maxEvents?: number;
+  }): Promise<BrowserDiagnosticsEntry[]>;
+  /** Zero-CDP viewport screenshot of an active foreground tab (`chrome.tabs.captureVisibleTab`) */
+  nativeCaptureVisibleTab?(
+    tabId: number,
+    options?: Omit<NativeCaptureVisibleTabParams, "tabId">,
+  ): Promise<NativeCaptureVisibleTabResult>;
+  nativeListTabs?(options?: {
+    instanceId?: string;
+    sessionId?: string;
+  }): Promise<NativeTabSummary[]>;
+  nativeGetTab?(tabId: number): Promise<NativeTabSummary>;
+  nativeCreateTab?(options: {
+    url?: string;
+    session: SessionGroupInfo;
+    instanceId?: string;
+    groupColor?: string;
+    waitUntil?: NativeWaitUntil;
+    timeoutMs?: number;
+    netCapture?: NativeNetCaptureConfig;
+  }): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
+  nativeNavigateTab?(
+    tabId: number,
+    options: {
+      url: string;
+      waitUntil?: NativeWaitUntil;
+      timeoutMs?: number;
+      netCapture?: NativeNetCaptureConfig;
+    },
+  ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
+  nativeReloadTab?(
+    tabId: number,
+    options?: {
+      bypassCache?: boolean;
+      waitUntil?: NativeWaitUntil;
+      timeoutMs?: number;
+      netCapture?: NativeNetCaptureConfig;
+    },
+  ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
+  nativeActivateTab?(
+    tabId: number,
+    options?: { focusWindow?: boolean },
+  ): Promise<{ tab: NativeTabSummary }>;
+  nativeCloseTab?(tabId: number): Promise<{ closed: boolean }>;
+  nativeExecuteScript?(
+    tabId: number,
+    options: {
+      code: string;
+      args?: unknown[];
+      world?: NativeScriptWorld;
+      timeoutMs?: number;
+    },
+  ): Promise<{ value: unknown }>;
+  nativeInteract?(
+    tabId: number,
+    options: {
+      action: NativeInteractAction;
+      params?: Record<string, unknown>;
+      timeoutMs?: number;
+    },
+  ): Promise<{ value: unknown }>;
+  nativeWait?(
+    tabId: number,
+    options: {
+      urlIncludes?: string;
+      urlRegex?: string;
+      selector?: string;
+      text?: string;
+      goneText?: string;
+      netCaptureMatch?: string;
+      world?: NativeScriptWorld;
+      domQuiet?: number | NativeDomQuietConfig;
+      timeoutMs?: number;
+      pollMs?: number;
+    },
+  ): Promise<{
+    matched: boolean;
+    tab: NativeTabSummary;
+    capture?: NativeCapturedNetworkEntry;
+    domQuiet?: NativeDomQuietState;
+  }>;
+  nativeNetArm?(
+    tabId: number,
+    config: NativeNetCaptureConfig,
+  ): Promise<{ armed: boolean; tabId: number }>;
+  nativeNetRead?(
+    tabId: number,
+    options?: {
+      pattern?: string;
+      sinceIndex?: number;
+      consume?: boolean;
+    },
+  ): Promise<{ entries: NativeCapturedNetworkEntry[]; total: number }>;
+  nativeNetClear?(
+    tabId: number,
+    options?: { disarm?: boolean },
+  ): Promise<{ cleared: number; disarmed: boolean }>;
 
   on<E extends keyof BackendEvents>(
     event: E,
@@ -171,54 +693,110 @@ export interface BrowserBackend {
 }
 
 export type BackendEvents = {
-  /** The tab list or `paused` changed */
+  /** The tab list, `paused`, or cleanup policy changed */
   state: { tabs: BackendTab[]; paused: boolean; pairing: "paired" | "pending" };
-  /** The user dragged a tab into an app's group, or out of it */
-  tabAssigned: { tabId: number; appId: string | null };
+  /** The user dragged a tab into a session's group, or out of it */
+  tabAssigned: { tabId: number; sessionId: string | null };
   /** A page opened a tab */
-  tabOpened: { tabId: number; openerTabId: number; url: string };
-  /** A claimed tab was released by something other than `release()` (the tab closed, the debugger detached, the extension disconnected, Stop) */
+  tabOpened: {
+    tabId: number;
+    openerTabId: number;
+    url: string;
+    origin: TabOrigin;
+  };
+  /** A claimed tab was released by something other than `release()` */
   released: { tabId: number; reason: string };
-  /** A browser connected or disconnected: `connected` is whether any is connected now */
+  /** A browser connected or disconnected */
   connection: { connected: boolean };
 };
 
-/** A session: one thin process (one AI app's MCP server) */
-export type SessionInfo = {
-  id: string;
-  app: AppInfo;
-  capabilities: Capability[];
-  /** Reverse calls to the session's thin process */
-  io: SessionIO;
-};
-
 export interface SessionIO {
+  /** Optional capability hint; `false` rejects `--path`/`--save` upfront before running the command */
+  readonly supportsWrite?: boolean;
   readFile(
     path: string,
   ): Promise<{ name: string; mimeType: string; buffer: Buffer }>;
   writeFile(
     path: string,
     data: Buffer,
-    options?: { exclusive?: boolean },
+    options?: { exclusive?: boolean; mode?: number; dirMode?: number },
   ): Promise<string>;
 }
 
-/** The `browser` tool and its sessions. Created once per daemon */
+/** A task session: an MCP thin process, a persistent CLI task session, or an Open API HTTP session */
+export type SessionInfo = {
+  id: string;
+  group: SessionGroupInfo;
+  kind: SessionKind;
+  /** Execution mode: `"native"` (zero-debugger default for Open API) or `"debugger"` */
+  mode?: SessionMode;
+  persistent: boolean;
+  capabilities: Capability[];
+  /** Explicit browser instance binding (`instance-xxxxxx`, slot `id`, or label) */
+  instanceId?: string;
+  /** Optional preferred Chrome tab group color */
+  groupColor?: string;
+  /** Reverse calls to the active thin/CLI client */
+  io: SessionIO;
+};
+
+/** Allocates sequential `task-N` IDs and manages session lookup/persistence */
+export interface SessionRegistry {
+  allocate(options: {
+    requestedId?: string;
+    name?: string;
+    groupColor?: string;
+    kind: SessionKind;
+    mode?: SessionMode;
+    persistent: boolean;
+    clientName?: string;
+    capabilities?: Capability[];
+    instanceId?: string;
+    io: SessionIO;
+  }): SessionInfo;
+  get(sessionId: string): SessionSummary | undefined;
+  list(): SessionSummary[];
+  activeCount(): number;
+  bindIO(sessionId: string, io: SessionIO): void;
+}
+
+/** The `browser` tool, CLI runner, and their isolated task sessions. Created once per daemon */
 export interface CommandEngine {
   /** The MCP tool definitions (just `browser`), for the session's capabilities */
   tools(sessionId: string): Tool[];
   /** The MCP server's `instructions` */
   instructions(): string;
   openSession(session: SessionInfo): void;
-  /** Ends a session: releases its tabs (they stay open) */
-  closeSession(sessionId: string): Promise<void>;
+  /** Updates the IO bridge for a persistent CLI session on a new CLI invocation */
+  updateSessionIO?(sessionId: string, io: SessionIO): void;
+  /** Ends a session: runs safe cleanup policy and releases tabs */
+  closeSession(
+    sessionId: string,
+    options?: { reason?: CleanupReason; action?: SessionCleanupAction },
+  ): Promise<{ closedTabIds: number[]; ungroupedTabIds: number[] }>;
+  listSessions(): SessionSummary[];
+  getSession(sessionId: string): SessionSummary | undefined;
+  activeSessionCount(): number;
+  setSessionInstance(sessionId: string, instance: string): BrowserSummary;
   callTool(
     sessionId: string,
     name: string,
     args: Record<string, unknown> | undefined,
   ): Promise<CallToolResult>;
-  /** Whether any call is in flight (a newer thin process waits for none before replacing the daemon) */
+  runCommands(
+    sessionId: string,
+    input: CommandInput,
+    options?: RunOptions,
+  ): Promise<CliRunResult>;
+  /** Records a tab created via the zero-debugger native channel in session ownership tracking */
+  trackSessionTab?(sessionId: string, tabId: number, origin: TabOrigin): void;
+  /** Removes a closed native tab from all sessions' ownership tracking */
+  untrackSessionTab?(tabId: number): void;
+  /** Refreshes `lastCallAt` on a session when accessed through Open API native endpoints */
+  touchSession?(sessionId: string): void;
+  /** Whether any call is in flight */
   busy(): boolean;
+  dispose?(): void;
 }
 
 export type CreateCommandEngine = (options: {

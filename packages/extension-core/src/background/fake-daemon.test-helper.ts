@@ -1,5 +1,6 @@
 import {
   type DaemonMessage,
+  type DefaultInstanceState,
   type ExtensionMessage,
   PAIRING_KEY_ALGORITHM,
   RELAY_PRODUCT,
@@ -23,6 +24,7 @@ export class FakeWebSocket extends EventTarget {
 
   readonly url: string;
   readyState = FakeWebSocket.CONNECTING;
+  bufferedAmount = 0;
   readonly sent: unknown[] = [];
   closedWith: { code?: number; reason?: string } | null = null;
   /** The server's answers to what the extension sends (e.g. `pairingReveal` to `pairingNonce`) */
@@ -173,11 +175,13 @@ export async function welcome(
     badReveal = false,
     reveal = true,
     port = Number(new URL(ws.url).port),
+    defaultInstance,
   }: {
     badSignature?: boolean;
     badReveal?: boolean;
     reveal?: boolean;
     port?: number;
+    defaultInstance?: DefaultInstanceState;
   } = {},
 ) {
   const [hello] = ws.messages("hello");
@@ -198,6 +202,7 @@ export async function welcome(
       port,
       commitment,
     ),
+    ...(defaultInstance !== undefined && { defaultInstance }),
   };
   ws.onSent = (sent) => {
     if (sent.type === "pairingNonce" && reveal) {

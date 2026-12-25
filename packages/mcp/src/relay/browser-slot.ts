@@ -5,7 +5,11 @@ import {
   type Page,
 } from "playwright-core";
 
-import type { ExposedTab } from "@browsermcp/protocol";
+import type {
+  CleanupPolicy,
+  ExposedTab,
+  RelayCapability,
+} from "@browsermcp/protocol";
 
 import { CdpBridge } from "@/relay/bridge";
 import type { ExtensionConnection } from "@/relay/extension-connection";
@@ -20,7 +24,11 @@ export type BrowserSlotOptions = {
   reattachDelayMs?: number;
   /** How long `waitForPage()` waits for Playwright to see a claimed tab */
   pageTimeoutMs?: number;
+  /** Close Playwright's `connectOverCDP` client after all claimed tabs have been released for this long (default: 60 s; 0 disables) */
+  browserIdleCloseMs?: number;
 };
+
+const DEFAULT_BROWSER_IDLE_CLOSE_MS = 60_000;
 
 /**
  * One browser (profile) and everything the daemon keeps for it: its extension connection while it's connected, its own CDP bridge, its own Playwright `connectOverCDP` (to `/cdp?browser=<id>`) and the Pages found there, and the tabs agents used in it. Tab IDs here are Chrome's, which mean something only within this browser.
@@ -38,8 +46,12 @@ export class BrowserSlot {
 
   // --- Identity: what tells this browser apart from others when it reconnects ---
 
+  /** Fixed persistent instance ID (`instance-xxxxxx`), from extensions on protocol v2+ */
+  instanceId: string | undefined;
   /** `hello.browserId`, from extensions that send one (2.3 on) */
   browserId: string | undefined;
+  /** Cleanup policy configured in Extension Settings (`state.cleanupPolicy`) */
+  cleanupPolicy: CleanupPolicy | undefined;
   /** Without a `browserId`: the windows it reported last (window IDs are unique within a browser process, across its profiles), with its `BrowserInfo` name and user agent */
   windowIds = new Set<number>();
   /** A connection without a `browserId` was taken for this browser before it reported any windows: its first paired `state` confirms it, or moves it to another slot */
@@ -58,8 +70,10 @@ export class BrowserSlot {
   unverified = new Set<number>();
 
   private browserPromise: Promise<Browser> | null = null;
+  private closingBrowser: Promise<void> | null = null;
+  private idleBrowserTimer: NodeJS.Timeout | undefined;
   private pages = new Map<string, Page>();
-  private pageWaiters = new Map<string, Set<(page: Page) => void>>();
+  private pageWaiters = new Map<string, Set<(page: Page | null) => void>>();
 
   constructor(
     readonly id: string,
@@ -74,6 +88,7 @@ export class BrowserSlot {
       log: options.log,
       extension: () => this.connection,
       onReleased: options.onReleased,
+      onIdle: () => this.scheduleIdleBrowserClose(),
       reattachDelayMs: options.reattachDelayMs,
     });
   }
@@ -83,9 +98,24 @@ export class BrowserSlot {
     return this.connection?.state.tabs ?? [];
   }
 
+  /** Persistent instance ID when known, otherwise the internal slot ID (`b1`, `b2`, ...) for legacy extensions */
+  get effectiveInstanceId(): string {
+    return this.instanceId ?? this.id;
+  }
+
   /** What agents call it: the user's label, else the daemon's. While its connection is a guess (`unconfirmed`), just its browser's name, since it may be another browser */
   get label(): string {
     return this.unconfirmed ? this.name : (this.userLabel ?? this.defaultLabel);
+  }
+
+  /** Capabilities advertised by the connected extension in `hello` */
+  get capabilities(): readonly RelayCapability[] {
+    return this.connection?.hello.capabilities ?? [];
+  }
+
+  /** Whether the connected extension advertised a given protocol capability */
+  supports(capability: string): boolean {
+    return this.capabilities.includes(capability);
   }
 
   /** Connected, paired and not paused: agents can use it */
@@ -105,22 +135,72 @@ export class BrowserSlot {
     return [...windowIds].some((id) => this.windowIds.has(id));
   }
 
-  /** Playwright connected to this browser's bridge, connecting on first use */
+  /** Whether Playwright currently has an active or connecting CDP client for this browser */
+  get hasBrowser(): boolean {
+    return this.browserPromise !== null;
+  }
+
+  /** Cancels any pending idle close of Playwright's CDP connection */
+  cancelIdleBrowserClose() {
+    if (this.idleBrowserTimer) {
+      clearTimeout(this.idleBrowserTimer);
+      this.idleBrowserTimer = undefined;
+    }
+  }
+
+  /** Schedules closing Playwright's CDP connection once all claimed tabs have been released and stay idle */
+  scheduleIdleBrowserClose() {
+    this.cancelIdleBrowserClose();
+    if (!this.browserPromise) {
+      return;
+    }
+    if (this.bridge.claimedTabs().length > 0 || this.pageWaiters.size > 0) {
+      return;
+    }
+    const idleMs =
+      this.options.browserIdleCloseMs ?? DEFAULT_BROWSER_IDLE_CLOSE_MS;
+    if (!Number.isFinite(idleMs) || idleMs <= 0) {
+      return;
+    }
+    this.idleBrowserTimer = setTimeout(() => {
+      this.idleBrowserTimer = undefined;
+      if (
+        this.browserPromise &&
+        this.bridge.claimedTabs().length === 0 &&
+        this.pageWaiters.size === 0
+      ) {
+        this.options.log(
+          `Closing idle Playwright CDP connection for ${this.id}`,
+        );
+        void this.closeBrowser();
+      }
+    }, idleMs);
+    this.idleBrowserTimer.unref?.();
+  }
+
+  /** Playwright connected to this browser's bridge, connecting on first use (and safely waiting for any prior close) */
   browser(): Promise<Browser> {
+    this.cancelIdleBrowserClose();
     if (!this.browserPromise) {
       const url = this.options.cdpUrl();
       if (!url) {
         return Promise.reject(new Error("The relay isn't listening yet"));
       }
+      const priorClose = this.closingBrowser ?? Promise.resolve();
       // `noDefaults`: Playwright's default overrides (focus emulation, media emulation, downloads) stay off the user's tabs; the engine turns focus emulation on itself for the tabs it claims (`hiddenTabs`)
-      const promise = chromium
-        .connectOverCDP(url, { noDefaults: true })
+      const promise = priorClose
+        .catch(() => {})
+        .then(() =>
+          chromium.connectOverCDP(url, { noDefaults: true, timeout: 15_000 }),
+        )
         .then((browser) => {
           browser.on("disconnected", () => {
             if (this.browserPromise === promise) {
               this.browserPromise = null;
             }
+            this.cancelIdleBrowserClose();
             this.pages.clear();
+            this.cancelAllPageWaiters();
           });
           for (const context of browser.contexts()) {
             this.watchContext(context);
@@ -131,10 +211,32 @@ export class BrowserSlot {
         if (this.browserPromise === promise) {
           this.browserPromise = null;
         }
+        this.cancelAllPageWaiters();
       });
       this.browserPromise = promise;
     }
     return this.browserPromise;
+  }
+
+  /** Drops any cached Playwright `Page` and wakes waiters for a detached target immediately */
+  forgetTarget(targetId?: string) {
+    if (!targetId) {
+      return;
+    }
+    this.pages.delete(targetId);
+    const waiters = this.pageWaiters.get(targetId);
+    if (waiters) {
+      this.pageWaiters.delete(targetId);
+      for (const resolve of waiters) {
+        resolve(null);
+      }
+    }
+  }
+
+  /** Called when the extension connection drops: fails in-flight page waits immediately */
+  onDisconnected() {
+    this.stateReceived = false;
+    this.cancelAllPageWaiters();
   }
 
   /** The Page of a target once Playwright has it, or `null` if the target goes away first (`gone`) */
@@ -158,7 +260,7 @@ export class BrowserSlot {
           this.pageWaiters.delete(targetId);
         }
       };
-      const waiter = (page: Page) => {
+      const waiter = (page: Page | null) => {
         settle();
         resolve(page);
       };
@@ -176,12 +278,43 @@ export class BrowserSlot {
     });
   }
 
+  /** Closes Playwright's CDP connection cleanly so idle or disconnected slots do not retain a Playwright instance */
+  async closeBrowser(): Promise<void> {
+    this.cancelIdleBrowserClose();
+    this.cancelAllPageWaiters();
+    const promise = this.browserPromise;
+    if (!promise) {
+      await this.closingBrowser?.catch(() => {});
+      return;
+    }
+    this.browserPromise = null;
+    this.pages.clear();
+    const closing = (async () => {
+      const browser = await promise.catch(() => null);
+      await browser?.close().catch(() => {});
+      this.bridge.detachClient();
+    })().finally(() => {
+      if (this.closingBrowser === closing) {
+        this.closingBrowser = null;
+      }
+    });
+    this.closingBrowser = closing;
+    await closing;
+  }
+
   /** Disconnects Playwright from this browser. The backend closes the extension connection */
   async close(): Promise<void> {
-    const browser = await this.browserPromise?.catch(() => null);
-    this.browserPromise = null;
-    await browser?.close().catch(() => {});
-    this.pages.clear();
+    await this.closeBrowser();
+  }
+
+  private cancelAllPageWaiters() {
+    const pending = [...this.pageWaiters.values()];
+    this.pageWaiters.clear();
+    for (const waiters of pending) {
+      for (const resolve of waiters) {
+        resolve(null);
+      }
+    }
   }
 
   private watchContext(context: BrowserContext) {

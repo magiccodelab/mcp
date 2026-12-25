@@ -1,6 +1,6 @@
 {
   "name": "@browsermcp/mcp",
-  "version": "2.5.0",
+  "version": "2.7.2",
   "description": "MCP server for browser automation using Browser MCP",
   "author": "Browser MCP",
   "license": "Apache-2.0",
@@ -13,6 +13,7 @@
   "bugs": "https://github.com/browsermcp/mcp/issues",
   "type": "module",
   "bin": {
+    "browsermcp": "dist/cli.js",
     "mcp-server-browsermcp": "dist/index.js"
   },
   "files": [
@@ -20,7 +21,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsup && shx chmod +x dist/index.js",
+    "build": "tsup && node -e \"if (process.platform !== 'win32') for (const file of process.argv.slice(1)) require('node:fs').chmodSync(file, 0o755)\" dist/index.js dist/cli.js",
     "prepare": "npm run build",
     "watch": "tsup --watch",
     "test": "vitest run",
@@ -31,7 +32,7 @@
     "@modelcontextprotocol/sdk": "^1.32.1",
     "commander": "^14.0.1",
     "playwright-core": "1.65.0",
-    "ws": "^8.18.3",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -39,7 +40,6 @@
     "@browsermcp/protocol": "workspace:*",
     "@types/node": "^24.19.2",
     "@types/ws": "^8.18.1",
-    "shx": "^0.4.0",
     "tsup": "^8.5.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"

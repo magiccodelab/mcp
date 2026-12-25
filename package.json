@@ -10,7 +10,9 @@
     "smoke": "pnpm --filter @browsermcp/extension smoke",
     "lint": "oxlint --max-warnings=0",
     "format": "oxfmt --check",
-    "format:fix": "oxfmt"
+    "format:fix": "oxfmt",
+    "version:bump": "node scripts/bump-version.mjs",
+    "install:cli": "pnpm --filter @browsermcp/mcp build && node scripts/install-cli.mjs"
   },
   "devDependencies": {
     "oxfmt": "^0.77.0",
@@ -26,5 +28,5 @@
       "onFail": "download"
     }
   },
-  "packageManager": "pnpm@12.9.1"
+  "packageManager": "pnpm@12.10.0"
 }

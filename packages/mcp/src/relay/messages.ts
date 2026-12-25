@@ -1,25 +1,26 @@
-/** Messages for the model (and the user reading along) about the browser connection, kept together so the engine and the relay word things the same way. `NO_EXTENSION_MESSAGE` and `pairingRequiredMessage()` are in `@browsermcp/protocol`, shared with the extension */
+/** Messages for the model (and the user reading along) about the browser connection, kept together so the engine and the relay word things the same way. `NO_EXTENSION_MESSAGE`, `RECONNECTING_MESSAGE`, and `pairingRequiredMessage()` are in `@browsermcp/protocol`, shared with the extension */
+export { RECONNECTING_MESSAGE } from "@browsermcp/protocol";
 
 const HOME_PAGE = "https://browsermcp.io";
 
 export const PAUSED_MESSAGE =
   "The user paused Browser MCP. Ask them to click Resume in its popup";
 
-export const UPDATE_EXTENSION_MESSAGE = `The Browser MCP extension is outdated. Update it: open chrome://extensions, turn on Developer mode and click Update, then accept the new permission Chrome asks for. Steps: ${HOME_PAGE}`;
+export const UPDATE_EXTENSION_MESSAGE = `The Browser MCP extension is outdated. Update it: open chrome://extensions, turn on Developer mode and click Update, then accept the new permission Chrome asks for. If you use the self-built extension, run \`pnpm --filter @browsermcp/extension build\` and reload it in chrome://extensions. Steps: ${HOME_PAGE}`;
 
 export const UPDATE_SERVER_MESSAGE = `The Browser MCP extension is newer than this server. Use @browsermcp/mcp@latest in the AI app's MCP config and restart the AI app. Steps: ${HOME_PAGE}`;
 
 /** A tab or browser named by an agent belongs to a browser (profile) that isn't connected now */
 export function browserDisconnectedMessage(label: string): string {
-  return `${label} disconnected from Browser MCP. It reconnects by itself while it's open; meanwhile use a tab of another browser (\`tab list\`, \`browser list\`)`;
+  return `${label} disconnected from Browser MCP. It reconnects by itself while it's open; meanwhile use a tab of another browser (MCP: \`tab list\`, \`browser list\`; CLI: \`browsermcp tab list\`, \`browsermcp instance list\`)`;
 }
 
 export function noSuchBrowserMessage(name: string): string {
-  return `There's no browser ${JSON.stringify(name)}. Run \`browser list\``;
+  return `There's no browser ${JSON.stringify(name)}. Run \`browser list\` (MCP) or \`browsermcp instance list\` (CLI)`;
 }
 
 export function ambiguousBrowserMessage(name: string, ids: string[]): string {
-  return `Several browsers are named ${JSON.stringify(name)}: use an ID (${ids.join(", ")}) from \`browser list\``;
+  return `Several browsers are named ${JSON.stringify(name)}: use an ID (${ids.join(", ")}) from \`browser list\` (MCP) or \`browsermcp instance list\` (CLI)`;
 }
 
 /** The reason `anotherBrowser` closes a browser with, when `MAX_BROWSERS` are connected */
@@ -36,5 +37,5 @@ export const TAB_DETACHED_MESSAGE =
 
 /** `browser`: the tab's browser's label, while several are connected */
 export function noSuchTabMessage(tabId: number, browser?: string): string {
-  return `There's no tab ${tabId} in ${browser ?? "the connected browser"}. Run \`tab list\``;
+  return `There's no tab ${tabId} in ${browser ?? "the connected browser"}. Run \`tab list\` (MCP) or \`browsermcp tab list\` (CLI)`;
 }

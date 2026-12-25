@@ -21,18 +21,133 @@ export type CommandLine = {
 
 export class ParseError extends Error {}
 
-/** Splits the tool's input into command lines. Accepts one string (lines separated by newlines) or an array of lines */
+/** Splits the tool's input into command lines. Accepts one string (lines separated by newlines) or an array of lines. Supports multiline quoted code for `eval` and multiline JSON/brackets for `cdp`. */
 export function parseCommands(input: string | string[]): CommandLine[] {
-  const lines = (Array.isArray(input) ? input : [input]).flatMap((entry) =>
+  const rawLines = (Array.isArray(input) ? input : [input]).flatMap((entry) =>
     entry.split(/\r?\n/),
   );
   const commands: CommandLine[] = [];
-  for (const raw of lines) {
-    const source = raw.trim();
-    if (!source || source.startsWith("#")) continue;
+  for (let i = 0; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    let source = trimmed;
+    const name = commandName(trimmed);
+    if (name === "eval") {
+      const joined = joinMultilineEval(rawLines, i);
+      source = joined.source;
+      i = joined.endIndex;
+    } else if (name === "cdp") {
+      const joined = joinMultilineCdp(rawLines, i);
+      source = joined.source;
+      i = joined.endIndex;
+    }
     commands.push({ step: commands.length + 1, source });
   }
   return commands;
+}
+
+/** Joins subsequent raw lines when a `cdp` command leaves JSON braces/brackets or quotes open. */
+function joinMultilineCdp(
+  rawLines: string[],
+  startIndex: number,
+): { source: string; endIndex: number } {
+  const first = rawLines[startIndex].trim();
+  if (!hasUnclosedCdpStructure(first)) {
+    return { source: first, endIndex: startIndex };
+  }
+  const parts = [first];
+  for (let j = startIndex + 1; j < rawLines.length; j++) {
+    parts.push(rawLines[j]);
+    const joined = parts.join("\n");
+    if (!hasUnclosedCdpStructure(joined)) {
+      return { source: joined.trimEnd(), endIndex: j };
+    }
+  }
+  return { source: first, endIndex: startIndex };
+}
+
+function hasUnclosedCdpStructure(text: string): boolean {
+  const stack: string[] = [];
+  let i = 0;
+  // Skip `cdp` command name
+  while (i < text.length && !/\s/.test(text[i])) i++;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      let closed = false;
+      while (j < text.length) {
+        if (text[j] === "\\") j += 2;
+        else if (text[j] === quote) {
+          closed = true;
+          j++;
+          break;
+        } else j++;
+      }
+      if (!closed) return true;
+      i = j;
+      continue;
+    }
+    if (ch in CLOSERS) {
+      stack.push(CLOSERS[ch]);
+    } else if (stack.length > 0 && ch === stack.at(-1)) {
+      stack.pop();
+    }
+    i++;
+  }
+  return stack.length > 0;
+}
+
+/** Joins subsequent raw lines when an `eval` command opens a quote that closes on a later line. */
+function joinMultilineEval(
+  rawLines: string[],
+  startIndex: number,
+): { source: string; endIndex: number } {
+  const first = rawLines[startIndex].trim();
+  if (!findUnclosedEvalQuote(first)) {
+    return { source: first, endIndex: startIndex };
+  }
+  const parts = [first];
+  for (let j = startIndex + 1; j < rawLines.length; j++) {
+    parts.push(rawLines[j]);
+    const joined = parts.join("\n");
+    if (!findUnclosedEvalQuote(joined)) {
+      return { source: joined.trimEnd(), endIndex: j };
+    }
+  }
+  return { source: first, endIndex: startIndex };
+}
+
+function findUnclosedEvalQuote(line: string): '"' | "'" | null {
+  let i = 0;
+  // Skip `eval` and whitespace
+  while (i < line.length && !/\s/.test(line[i])) i++;
+  while (i < line.length) {
+    if (/\s/.test(line[i])) {
+      i++;
+      continue;
+    }
+    if (line[i] === '"' || line[i] === "'") {
+      const quote = line[i] as '"' | "'";
+      let j = i + 1;
+      let closed = false;
+      while (j < line.length) {
+        if (line[j] === "\\") j += 2;
+        else if (line[j] === quote) {
+          closed = true;
+          j++;
+          break;
+        } else j++;
+      }
+      if (!closed) return quote;
+      i = j;
+      continue;
+    }
+    // Bare token
+    while (i < line.length && !/\s/.test(line[i])) i++;
+  }
+  return null;
 }
 
 /** The line's first word: the command's name, found without tokenizing the rest */
@@ -153,8 +268,27 @@ export function parseArgs(
   const flags: Record<string, string | true> = {};
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
+    if (!token.quoted) {
+      const eqMatch = /^--([a-z][a-zA-Z-]*)=(.*)$/s.exec(token.text);
+      if (eqMatch) {
+        const [, name, inlineValue] = eqMatch;
+        if (!(name in spec)) {
+          throw new ParseError(
+            `${command} has no --${name} flag. Run \`help ${command}\``,
+          );
+        }
+        if (!spec[name]) {
+          throw new ParseError(`--${name} doesn't take a value`);
+        }
+        if (inlineValue === "") {
+          throw new ParseError(`--${name} needs a value`);
+        }
+        flags[name] = inlineValue;
+        continue;
+      }
+    }
     const isFlag =
-      !token.quoted && /^(--[a-z][a-z-]*|-[a-z])$/.test(token.text);
+      !token.quoted && /^(--[a-z][a-zA-Z-]*|-[a-z])$/.test(token.text);
     if (!isFlag) {
       positional.push(token);
       continue;

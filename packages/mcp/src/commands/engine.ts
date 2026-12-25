@@ -1,15 +1,32 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 /**
- * The command engine behind the `browser` tool: sessions (one per AI app's thin process), which tab each uses, and running a call's command lines in order with the `browser` tool's output policy (one `✓` line per action, read output inline, `✗ step N` on the first error, a `Page:` trailer). Every line is parsed before the first one runs, so a call with a bad line runs none of its steps.
+ * The command engine behind the `browser` tool and `browsermcp` CLI:
+ * orchestrates task sessions, per-session & per-tab locks, zero-CDP native-first
+ * `auto` routing with lazy on-demand CDP escalation and idle auto-detach,
+ * execution-scoped focus emulation, safe tab ownership cleanup, and MCP/CLI output formatting.
  */
-import type {
-  CallToolResult,
-  ImageContent,
-  TextContent,
-} from "@modelcontextprotocol/sdk/types.js";
-import type { Dialog } from "playwright-core";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Dialog, Page } from "playwright-core";
 
-import { waitForLoad } from "@/commands/actions";
+import {
+  DEFAULT_AUTO_DETACH_IDLE_MS,
+  DEFAULT_CLEANUP_ACTION,
+  NATIVE_CAPTURE_CAPABILITY,
+  NATIVE_TAB_OPS_CAPABILITY,
+} from "@browsermcp/protocol";
+
+import { runWithCursorVisibility, waitForLoad } from "@/commands/actions";
+import {
+  type CheckedStep,
+  checkSteps,
+  isSyntaxOrUsageError,
+  parseCommandInput,
+  truncateLine,
+} from "@/commands/batch";
 import { cleanupCdp, newCdpState } from "@/commands/cdp";
+import { CleanupScheduler } from "@/commands/cleanup-scheduler";
 import {
   availableCommands,
   type CommandDef,
@@ -17,32 +34,51 @@ import {
   type StepContext,
   TIMEOUT_MAX_MS,
 } from "@/commands/commands";
+import { isNativeFallbackError } from "@/commands/handlers/shared";
 import { hiddenTabs } from "@/commands/hidden-tabs";
 import { INSTRUCTIONS } from "@/commands/instructions";
 import {
   errorMessage,
   isPageClosedError,
   MAX_IMAGES,
-  RESPONSE_CAP,
   sleep,
   StepError,
 } from "@/commands/output";
 import {
-  type CommandLine,
-  commandName,
-  parseArgs,
-  type ParsedArgs,
-  parseCommands,
-  ParseError,
-  type Token,
-  tokenize,
-} from "@/commands/parser";
+  errorOutcome,
+  type ExecutedStep,
+  formatCliResult,
+  formatMcpResult,
+  type RunOutcome,
+} from "@/commands/output-formatter";
+import type { ParsedArgs } from "@/commands/parser";
+import {
+  createTaskSession,
+  type TaskSession,
+  toSessionSummary,
+} from "@/commands/session-state";
 import { TabState } from "@/commands/tab-state";
-import type {
-  BrowserBackend,
-  CommandEngine,
-  CreateCommandEngine,
-  SessionInfo,
+import type { NativeContext, StepMeta } from "@/commands/types";
+import {
+  type BrowserBackend,
+  type BrowserSummary,
+  type CleanupReason,
+  type CliImageRef,
+  type CliPageInfo,
+  type CliRunResult,
+  type CommandEngine,
+  type CommandInput,
+  type CreateCommandEngine,
+  type DefaultInstanceRecord,
+  type InstanceResolutionSource,
+  type NativeTabSummary,
+  type RunOptions,
+  type SessionCleanupAction,
+  type SessionInfo,
+  type SessionIO,
+  type SessionMode,
+  type SessionSummary,
+  type TabOrigin,
 } from "@/contracts";
 import {
   ambiguousBrowserMessage,
@@ -51,38 +87,23 @@ import {
 import { browserTool } from "@/tools/browser";
 
 const DEFAULT_IDLE_RELEASE_MS = 10 * 60_000;
+const CLEANUP_STEP_TIMEOUT_MS = 1_500;
+const DETACH_RPC_TIMEOUT_MS = 3_000;
+const CLEANUP_CONCURRENCY = 4;
 
 export const PAUSED_MESSAGE =
   "The user paused Browser MCP. Ask them to click Resume in its popup";
 const NO_TAB_MESSAGE =
   "There's no tab yet: use `goto <url>`, or `tab list` and `tab select <id>` to use one of the user's tabs";
+const STRICT_NATIVE_CDP_MESSAGE =
+  "This command requires Chrome debugger (CDP), which is disabled in strict `native` mode. Use `--mode auto` or `--mode debugger`";
 
-/** How long a step may run before it's abandoned and its tab freed: `--timeout` (or the command's own time) plus headroom, and at least `defaultMs`. Tests lower them */
+/** How long a step may run before it's abandoned and its tab freed. Tests lower them */
 export const stepLimits = { defaultMs: 30_000, headroomMs: 5_000 };
 /** How long a step waits for the extension to report the tabs its page opened. Tests change it */
 export const openedTabWait = { ms: 5_000 };
-/** Room kept in the response for status lines, the trailer and notices */
-const STATUS_RESERVE = 2_000;
-/** Echoed command lines are cut to this */
-const ECHO_MAX = 300;
-
-type Session = SessionInfo & {
-  /** The tab commands act on */
-  current: number | null;
-  /** A tab the user dragged into the app's group, taken at the start of the session's next call */
-  pending: number | null;
-  /** Tabs the session uses */
-  tabs: Set<number>;
-  /** Tabs the session (or its pages) opened, which `tab close` may close */
-  opened: Set<number>;
-  lastCall: number;
-  /** Tabs pages opened during the running step, noted on its line */
-  openedTabs: { tabId: number; url: string }[];
-  /** The browser (`BrowserSummary.id`) new tabs open in: the one of the tab the session last selected or opened, or the one it chose with `browser use` since */
-  browser: string | null;
-  /** `browser` was chosen with `browser use`: while it's away, new tabs fail rather than open elsewhere */
-  browserChosen: boolean;
-};
+/** Idle delay before `auto` mode detaches `chrome.debugger` to clear Chrome's debugging infobar. Tests lower it */
+export const autoDetachLimits = { idleMs: DEFAULT_AUTO_DETACH_IDLE_MS };
 
 export const createCommandEngine: CreateCommandEngine = ({
   backend,
@@ -90,13 +111,34 @@ export const createCommandEngine: CreateCommandEngine = ({
   log = () => {},
 }) => new Engine(backend, idleReleaseMs, log);
 
+type TabLock = { tabId: number | null; release: (() => void) | null };
+
+type CachedTabInfo = CliPageInfo & { updatedAt: number };
+
 class Engine implements CommandEngine {
-  private sessions = new Map<string, Session>();
+  private sessions = new Map<string, TaskSession>();
   private states = new Map<number, TabState>();
-  /** Calls in flight per session (`session:<id>`, held for the whole call) and per tab (`tab:<id>`, held while a call's steps act on that tab) */
+  /** Latest tab metadata observed via zero-CDP native responses */
+  private nativeTabCache = new Map<number, CachedTabInfo>();
+  /** Per-tab idle auto-detach timers in `auto` mode */
+  private autoDetachTimers = new Map<number, NodeJS.Timeout>();
+  /** Monotonic activity generation per tab to prevent stale auto-detach races */
+  private tabGenerations = new Map<number, number>();
+  /** Tabs whose `autoDiscardable` was set to `false` by this engine (restored to `true` on release) */
+  private protectedTabs = new Set<number>();
+  /** First-seen timestamp for orphan debugger-attached tabs not tracked in `this.states` */
+  private orphanAttachedSince = new Map<number, number>();
+  /** Tabs that lost prior console/request history via idle auto-detach or mid-session attach */
+  private pendingHistoryWarning = new Map<
+    number,
+    "auto-detach" | "late-attach"
+  >();
+  /** Calls in flight per session (`session:<id>`) and per tab (`tab:<id>`) */
   private locks = new Map<string, Promise<unknown>>();
+  private sessionInFlight = new Map<string, number>();
   private inFlight = 0;
   private idleTimer: NodeJS.Timeout;
+  private cleanupScheduler: CleanupScheduler;
 
   constructor(
     private backend: BrowserBackend,
@@ -107,24 +149,55 @@ class Engine implements CommandEngine {
       this.dropState(tabId);
       this.pruneClosedTabs();
     });
-    backend.on("state", () => this.pruneClosedTabs());
-    backend.on("tabOpened", ({ tabId, openerTabId, url }) => {
+    backend.on("state", ({ tabs }) => {
+      this.pruneClosedTabs();
+      const now = Date.now();
+      for (const tab of tabs) {
+        const cached = this.nativeTabCache.get(tab.tabId);
+        if (cached && now - cached.updatedAt > 1_500) {
+          this.nativeTabCache.set(tab.tabId, {
+            tabId: tab.tabId,
+            url: tab.url,
+            title: tab.title,
+            updatedAt: now,
+          });
+        }
+      }
+    });
+    backend.on("tabOpened", ({ tabId, openerTabId, url, origin }) => {
       const opener = this.states.get(openerTabId);
       if (opener) opener.reportedOpens++;
       const owner =
         [...this.sessions.values()].find((s) => s.current === openerTabId) ??
-        [...this.sessions.values()].find((s) => s.tabs.has(openerTabId));
+        [...this.sessions.values()].find((s) => s.ownership.has(openerTabId));
       if (!owner) return;
-      owner.tabs.add(tabId);
-      owner.opened.add(tabId);
-      void this.backend.groupTab(tabId, owner.app).catch(() => {});
+      const openerOrigin = owner.ownership.originOf(openerTabId);
+      // Inherit "ai" ONLY when the opener is an AI tab and the event confirms "ai"
+      const childOrigin: TabOrigin =
+        openerOrigin === "ai" && origin === "ai" ? "ai" : "user";
+      owner.ownership.adopt(tabId, childOrigin);
+      void this.backend
+        .groupTab(tabId, owner.group, childOrigin)
+        .catch(() => {});
+      this.protectTab(tabId);
       owner.openedTabs.push({ tabId, url });
     });
-    backend.on("tabAssigned", ({ tabId, appId }) => {
-      if (appId) {
-        // Taken at the start of the session's next call, never mid-batch
-        const session = this.mostRecent((s) => s.app.id === appId);
-        if (session) session.pending = tabId;
+    backend.on("tabAssigned", ({ tabId, sessionId }) => {
+      if (sessionId) {
+        for (const other of this.sessions.values()) {
+          if (other.id !== sessionId && other.group.id !== sessionId) {
+            if (other.pending === tabId) other.pending = null;
+            this.forget(other, tabId);
+          }
+        }
+        const target =
+          this.sessions.get(sessionId) ??
+          [...this.sessions.values()].find((s) => s.group.id === sessionId);
+        if (target) {
+          // User dragged tab into this session group: always mark as "user" origin
+          target.ownership.assignFromUser(tabId);
+          target.pending = tabId;
+        }
         return;
       }
       for (const session of this.sessions.values()) {
@@ -133,11 +206,28 @@ class Engine implements CommandEngine {
       }
       if (!this.inUse(tabId)) void this.releaseTab(tabId);
     });
+
     this.idleTimer = setInterval(
       () => void this.releaseIdle(),
       Math.max(50, Math.min(60_000, idleReleaseMs / 4)),
     );
     this.idleTimer.unref();
+
+    this.cleanupScheduler = new CleanupScheduler({
+      backend: this.backend,
+      sessions: this.sessions,
+      isSessionBusy: (id) => (this.sessionInFlight.get(id) ?? 0) > 0,
+      closeSession: (id, opts) => this.closeSession(id, opts),
+      reclaimIdleTabs: (id) => this.reclaimIdleSessionTabs(id),
+      resolveBrowser: (selector) => {
+        try {
+          return this.findBrowser(selector);
+        } catch {
+          return undefined;
+        }
+      },
+      log: this.log,
+    });
   }
 
   tools(sessionId: string) {
@@ -149,35 +239,206 @@ class Engine implements CommandEngine {
   }
 
   openSession(info: SessionInfo) {
-    this.sessions.set(info.id, {
-      ...info,
-      current: null,
-      pending: null,
-      tabs: new Set(),
-      opened: new Set(),
-      lastCall: Date.now(),
-      openedTabs: [],
-      browser: null,
-      browserChosen: false,
-    });
+    const session = createTaskSession(info);
+    if (info.instanceId) {
+      try {
+        const resolved = this.findBrowser(info.instanceId);
+        session.browser = resolved.instanceId;
+        session.instanceId = resolved.instanceId;
+        session.browserChosen = true;
+        session.instanceSource = "explicit";
+      } catch {
+        // Keep the requested instanceId so errors surface clearly on use
+        session.browser = info.instanceId;
+        session.browserChosen = true;
+        session.instanceSource = "explicit";
+      }
+    }
+    this.sessions.set(info.id, session);
   }
 
-  async closeSession(sessionId: string) {
+  updateSessionIO(sessionId: string, io: SessionIO) {
+    const session = this.sessions.get(sessionId);
+    if (session) session.io = io;
+  }
+
+  listSessions(): SessionSummary[] {
+    const now = Date.now();
+    return [...this.sessions.values()].map((s) =>
+      toSessionSummary(s, now, this.resolvedInstanceSummary(s)),
+    );
+  }
+
+  getSession(sessionId: string): SessionSummary | undefined {
+    const session = this.sessions.get(sessionId);
+    return session
+      ? toSessionSummary(
+          session,
+          Date.now(),
+          this.resolvedInstanceSummary(session),
+        )
+      : undefined;
+  }
+
+  activeSessionCount(): number {
+    return this.sessions.size;
+  }
+
+  setSessionInstance(sessionId: string, instance: string): BrowserSummary {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new StepError(`Unknown session ${sessionId}`);
+    const browser = this.findBrowser(instance);
+    session.browser = browser.instanceId;
+    session.instanceId = browser.instanceId;
+    session.browserChosen = true;
+    session.instanceSource = "session";
+    return browser;
+  }
+
+  async closeSession(
+    sessionId: string,
+    options?: { reason?: CleanupReason; action?: SessionCleanupAction },
+  ): Promise<{ closedTabIds: number[]; ungroupedTabIds: number[] }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { closedTabIds: [], ungroupedTabIds: [] };
+    this.sessions.delete(sessionId);
+
+    const trackedTabIds = new Set<number>(session.ownership.tabIds());
+    if (session.pending !== null) {
+      session.ownership.assignFromUser(session.pending);
+      trackedTabIds.add(session.pending);
+    }
+
+    const backendTabs = this.backend.tabs();
+    const tabsByBrowser = new Map<string, number[]>();
+    const mappedTabs = new Set<number>();
+    for (const tab of backendTabs) {
+      if (tab.sessionId === session.group.id || trackedTabIds.has(tab.tabId)) {
+        if (!session.ownership.has(tab.tabId)) {
+          // Untracked tab found in this group: treat safely as "user" (never close)
+          session.ownership.adopt(tab.tabId, "user");
+        }
+        trackedTabIds.add(tab.tabId);
+        mappedTabs.add(tab.tabId);
+        const list = tabsByBrowser.get(tab.browser) ?? [];
+        list.push(tab.tabId);
+        tabsByBrowser.set(tab.browser, list);
+      }
+    }
+    // Cover newly created native tabs before the extension's debounced `state` event arrives
+    for (const tabId of trackedTabIds) {
+      if (mappedTabs.has(tabId)) continue;
+      const browserId =
+        this.backend.browserOfTab?.(tabId) ??
+        this.tabBrowser(session) ??
+        this.backend.browsers().find((b) => b.default)?.id;
+      if (!browserId) continue;
+      const list = tabsByBrowser.get(browserId) ?? [];
+      list.push(tabId);
+      tabsByBrowser.set(browserId, list);
+    }
+
+    const tabsToRelease = [...trackedTabIds].filter(
+      (tabId) => !this.inUse(tabId),
+    );
+    await this.runWithConcurrency(tabsToRelease, CLEANUP_CONCURRENCY, (tabId) =>
+      this.releaseTab(tabId, { skipNativeUnprotect: true }),
+    );
+
+    const closedTabIds: number[] = [];
+    const ungroupedTabIds: number[] = [];
+    const reason = options?.reason ?? "ended";
+
+    for (const [browserId, browserTabIds] of tabsByBrowser) {
+      try {
+        const result = await this.backend.cleanupSession({
+          browser: browserId,
+          sessionId: session.group.id,
+          reason,
+          ...(options?.action ? { action: options.action } : {}),
+        });
+        closedTabIds.push(...result.closedTabIds);
+        ungroupedTabIds.push(...result.ungroupedTabIds);
+      } catch (error) {
+        this.log("cleanupSession fallback", browserId, session.id, error);
+        const browser = this.backend
+          .browsers()
+          .find((b) => b.id === browserId || b.instanceId === browserId);
+        const action =
+          options?.action ??
+          browser?.cleanupPolicy?.onSessionEnd ??
+          DEFAULT_CLEANUP_ACTION;
+        const partition = session.ownership.partitionForCleanup(action);
+        const inBrowser = new Set(browserTabIds);
+        for (const tabId of partition.closeIds) {
+          if (!inBrowser.has(tabId)) continue;
+          // CRITICAL INVARIANT: never close any tab unless strictly origin === "ai"
+          if (session.ownership.originOf(tabId) !== "ai") continue;
+          await this.backend.closeTab(tabId).catch(() => {});
+          closedTabIds.push(tabId);
+        }
+        for (const tabId of partition.ungroupIds) {
+          if (!inBrowser.has(tabId)) continue;
+          await this.backend.groupTab(tabId, null).catch(() => {});
+          ungroupedTabIds.push(tabId);
+        }
+      }
+    }
+
+    const closedSet = new Set(closedTabIds);
+    for (const tabId of closedTabIds) {
+      this.nativeTabCache.delete(tabId);
+      this.protectedTabs.delete(tabId);
+    }
+
+    // Restore `autoDiscardable: true` on any preserved/user tabs no longer owned by an active session
+    const preservedTabs = [...trackedTabIds].filter(
+      (tabId) => !closedSet.has(tabId) && !this.inUse(tabId),
+    );
+    await this.runWithConcurrency(preservedTabs, CLEANUP_CONCURRENCY, (tabId) =>
+      this.unprotectTab(tabId),
+    );
+
+    return { closedTabIds, ungroupedTabIds };
+  }
+
+  /**
+   * Reclaims idle tabs/debuggers for a live connected non-persistent MCP session
+   * without removing the session binding itself (so the IDE connection never hits
+   * "Unknown session" after 30 minutes of inactivity).
+   */
+  private async reclaimIdleSessionTabs(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) return;
-    this.sessions.delete(sessionId);
-    for (const tabId of session.tabs) {
-      if (!this.inUse(tabId)) await this.releaseTab(tabId);
+    const trackedTabIds = new Set<number>(session.ownership.tabIds());
+    if (session.pending !== null) {
+      trackedTabIds.add(session.pending);
     }
+    if (trackedTabIds.size === 0) return;
+
+    await this.runWithConcurrency(
+      [...trackedTabIds],
+      CLEANUP_CONCURRENCY,
+      async (tabId) => {
+        if (!this.locks.has(`tab:${tabId}`)) {
+          await this.releaseTab(tabId);
+        }
+      },
+    );
   }
 
   busy() {
     return this.inFlight > 0;
   }
 
-  /** Stops the idle timer (tests) */
+  /** Stops all idle, auto-detach, and cleanup timers */
   dispose() {
     clearInterval(this.idleTimer);
+    for (const timer of this.autoDetachTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.autoDetachTimers.clear();
+    this.cleanupScheduler.dispose();
   }
 
   async callTool(
@@ -185,42 +446,157 @@ class Engine implements CommandEngine {
     name: string,
     args: Record<string, unknown> | undefined,
   ): Promise<CallToolResult> {
-    const session = this.sessions.get(sessionId);
-    if (!session) return errorResult(`Unknown session ${sessionId}`);
-    if (name !== "browser") return errorResult(`Unknown tool ${name}`);
+    if (name !== "browser") {
+      return formatMcpResult(
+        errorOutcome(sessionId, `Unknown tool ${name}`, 2),
+      );
+    }
     const input = args?.commands;
     if (
       typeof input !== "string" &&
       !(Array.isArray(input) && input.every((line) => typeof line === "string"))
     ) {
-      return errorResult(
-        'commands is a string of command lines, e.g. "goto https://example.com\\nsnapshot -i"',
+      return formatMcpResult(
+        errorOutcome(
+          sessionId,
+          'commands is a string of command lines, e.g. "goto https://example.com\\nsnapshot -i"',
+          2,
+        ),
       );
     }
-    const parsed = parseCommands(input);
-    if (!parsed.length) return errorResult("No commands. Run `help`");
-    // A typo on a later line would otherwise surface only after the earlier steps clicked and typed, leaving the page half-changed
-    const checked = parsed.map((line) => checkLine(line, session.capabilities));
-    const invalid = checked.filter((line) => typeof line === "string");
-    if (invalid.length) {
-      return errorResult(
-        [
-          ...invalid,
-          `Nothing ran: fix ${invalid.length > 1 ? "these lines" : "this line"} and send the call again`,
-        ].join("\n"),
-      );
-    }
-    const lines = checked as CheckedLine[];
-    this.inFlight++;
+    const outcome = await this.executeCommands(
+      sessionId,
+      { kind: "lines", input },
+      { bail: true },
+    );
+    return formatMcpResult(outcome);
+  }
+
+  async runCommands(
+    sessionId: string,
+    input: CommandInput,
+    options?: RunOptions,
+  ): Promise<CliRunResult> {
+    const run = () => this.executeCommands(sessionId, input, options);
+    const outcome =
+      options?.showCursor !== undefined
+        ? await runWithCursorVisibility(options.showCursor, run)
+        : await run();
+    return formatCliResult(outcome);
+  }
+
+  trackSessionTab(sessionId: string, tabId: number, origin: TabOrigin): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.adopt(session, tabId, origin);
     session.lastCall = Date.now();
-    // A session's calls run one at a time; each step holds its tab's lock (`lockTab`), so calls on a tab from any session don't interleave
+  }
+
+  untrackSessionTab(tabId: number): void {
+    this.nativeTabCache.delete(tabId);
+    for (const session of this.sessions.values()) {
+      this.forget(session, tabId);
+    }
+  }
+
+  touchSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.lastCall = Date.now();
+    }
+  }
+
+  private async executeCommands(
+    sessionId: string,
+    input: CommandInput,
+    options?: RunOptions,
+  ): Promise<RunOutcome> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return errorOutcome(sessionId, `Unknown session ${sessionId}`, 1);
+    }
+    if (options?.instanceId) {
+      try {
+        this.setSessionInstance(sessionId, options.instanceId);
+      } catch (error) {
+        return errorOutcome(
+          sessionId,
+          errorMessage(error),
+          1,
+          this.resolvedInstanceId(session),
+        );
+      }
+    }
+
+    const rawSteps = parseCommandInput(input);
+    if (!rawSteps.length) {
+      return errorOutcome(
+        sessionId,
+        "No commands. Run `help`",
+        2,
+        this.resolvedInstanceId(session),
+      );
+    }
+
+    const { checked, invalid } = checkSteps(
+      rawSteps,
+      session.capabilities,
+      COMMANDS_BY_NAME,
+      availableCommands,
+    );
+    if (invalid.length) {
+      const lines = invalid.map(
+        (item) => `✗ step ${item.step}: ${item.command} — ${item.error}`,
+      );
+      const summary = [
+        ...lines,
+        `Nothing ran: fix ${invalid.length > 1 ? "these lines" : "this line"} and send the call again`,
+      ].join("\n");
+      return errorOutcome(
+        sessionId,
+        summary,
+        2,
+        this.resolvedInstanceId(session),
+        invalid.map((item) => ({
+          step: item.step,
+          command: item.command,
+          ok: false,
+          printed: [],
+          notes: [],
+          error: item.error,
+        })),
+      );
+    }
+
+    this.inFlight++;
+    this.sessionInFlight.set(
+      sessionId,
+      (this.sessionInFlight.get(sessionId) ?? 0) + 1,
+    );
+    session.lastCall = Date.now();
+
+    const effectiveMode: SessionMode =
+      options?.mode ??
+      session.mode ??
+      (session.kind === "api" ? "native" : "auto");
+
     const releaseSession = await this.acquire(`session:${session.id}`);
     const tabLock: TabLock = { tabId: null, release: null };
     try {
-      return await this.run(session, lines, tabLock);
+      return await this.run(
+        session,
+        checked,
+        tabLock,
+        options?.bail ?? true,
+        effectiveMode,
+        Boolean(options?.full),
+      );
     } finally {
       tabLock.release?.();
       releaseSession();
+      const next = (this.sessionInFlight.get(sessionId) ?? 1) - 1;
+      if (next <= 0) this.sessionInFlight.delete(sessionId);
+      else this.sessionInFlight.set(sessionId, next);
       this.inFlight--;
     }
   }
@@ -240,7 +616,7 @@ class Engine implements CommandEngine {
   }
 
   /** Holds the lock of the session's current tab (and only it), moving it when a step changed tabs */
-  private async lockTab(session: Session, lock: TabLock) {
+  private async lockTab(session: TaskSession, lock: TabLock) {
     for (;;) {
       const tabId = this.currentTab(session);
       if (tabId === lock.tabId) return;
@@ -248,83 +624,144 @@ class Engine implements CommandEngine {
       lock.release = null;
       lock.tabId = tabId;
       if (tabId === null) return;
+      this.cancelAutoDetach(tabId);
+      this.bumpTabGeneration(tabId);
       lock.release = await this.acquire(`tab:${tabId}`);
-      // The tab may have closed while this call waited
       if (this.currentTab(session) === tabId) return;
     }
   }
 
   private async run(
-    session: Session,
-    lines: CheckedLine[],
+    session: TaskSession,
+    steps: CheckedStep[],
     tabLock: TabLock,
-  ): Promise<CallToolResult> {
-    // A tab the user dragged in since the last call
+    bail: boolean,
+    effectiveMode: SessionMode,
+    full = false,
+  ): Promise<RunOutcome> {
     this.takePending(session);
-    const onlyHelp = lines.every((line) => line.def.name === "help");
-    if (!onlyHelp) {
+
+    const allWithoutBrowser = steps.every((step) => {
+      const allow = step.def.allowWithoutBrowser;
+      return typeof allow === "function" ? allow(step.args) : !!allow;
+    });
+
+    if (!allWithoutBrowser) {
       await this.backend.whenReady?.(session.current);
       const unavailable = this.backend.unavailableReason();
-      if (unavailable) return errorResult(unavailable);
-      if (this.backend.paused) return errorResult(PAUSED_MESSAGE);
-      this.backend.noteActivity(session.app.id, this.tabBrowser(session));
-    }
-    session.openedTabs = [];
-    const out: string[] = [];
-    const images: ImageContent[] = [];
-    await this.lockTab(session, tabLock);
-    const start = await this.pageInfo(session);
-    let failed = false;
-    let stoppedBy: string | null = null;
-    /** The last step's `→ <url>` note, dropped when the trailer says the same */
-    let urlNote: { line: number; note: string; url: string } | null = null;
-    /** What's left of the response cap for read output; status lines and the trailer always fit in what's reserved */
-    let budget = RESPONSE_CAP - STATUS_RESERVE;
-    const pushPrinted = (printed: string[]) => {
-      if (!printed.length) return;
-      const text = printed.join("\n");
-      if (text.length <= budget) {
-        out.push(text);
-        budget -= text.length + 1;
-        return;
+      if (unavailable) {
+        return errorOutcome(
+          session.id,
+          unavailable,
+          1,
+          this.resolvedInstanceId(session),
+        );
       }
-      const hint = `the response is capped at ${RESPONSE_CAP} characters; read less per call`;
-      const room = budget - hint.length - 40;
-      out.push(
-        room > 200
-          ? `${text.slice(0, room)}\n… cut at ${room} of ${text.length} characters: ${hint}`
-          : `… ${text.length} characters left out: ${hint}`,
-      );
-      budget = 0;
-    };
+      if (this.backend.paused) {
+        return errorOutcome(
+          session.id,
+          PAUSED_MESSAGE,
+          1,
+          this.resolvedInstanceId(session),
+        );
+      }
+      this.backend.noteActivity(session.group.id, this.tabBrowser(session));
+    }
 
-    for (const line of lines) {
+    session.openedTabs = [];
+    const executed: ExecutedStep[] = [];
+    const images: CliImageRef[] = [];
+    await this.lockTab(session, tabLock);
+    const startPage = await this.pageInfo(session);
+    const beforeInstance = this.resolveInstanceState(session);
+    const hadExplicitSwitch = steps.some(
+      (s) =>
+        (s.def.name === "instance" || s.def.name === "browser") &&
+        s.args.positional[0]?.text === "use",
+    );
+    let failed = false;
+    let sawSyntaxError = false;
+    let stoppedBy: string | null = null;
+    let urlNote: { stepIndex: number; note: string; url: string } | null = null;
+    const touchedTabs = new Set<number>();
+
+    for (const line of steps) {
       const notes: string[] = [];
       const printed: string[] = [];
+      const stepMeta: StepMeta = {};
+      const afterOutputCallbacks: Array<() => void> = [];
       const { def, args, echo } = line;
-      const name = def.name;
+      const stepFocusPages = new Set<Page>();
       try {
+        const supportsOutputFile =
+          typeof def.outputFile === "function"
+            ? def.outputFile(args)
+            : Boolean(def.outputFile);
+        const hasPath = Boolean(
+          supportsOutputFile && args.flags.path !== undefined,
+        );
+        const hasSave = Boolean(supportsOutputFile && args.flags.save);
+        if (hasPath && hasSave) {
+          throw new StepError("Use either --path <file> or --save, not both");
+        }
+        if (hasPath) {
+          const rawPath = args.flags.path;
+          if (rawPath === true || rawPath.trim() === "") {
+            throw new StepError("--path takes a non-empty file path");
+          }
+        }
+        if ((hasPath || hasSave) && session.io.supportsWrite === false) {
+          throw new StepError(
+            "Saving to a file (--path / --save) is not available on this session. Use `--max all` (up to 75,000) or `--offset <N>` inline, or run via CLI/MCP",
+          );
+        }
+
         await this.lockTab(session, tabLock);
         let tabId = this.currentTab(session);
+        if (tabId !== null) {
+          this.cancelAutoDetach(tabId);
+          this.bumpTabGeneration(tabId);
+          touchedTabs.add(tabId);
+        }
         let state = tabId === null ? undefined : this.states.get(tabId);
-        // The step a dialog interrupted, once the user answered the dialog in Chrome
         if (state?.abandoned && !state.dialog) await state.finishAbandoned();
+
         const whileDialog =
           typeof def.whileDialog === "function"
             ? def.whileDialog(args)
             : !!def.whileDialog;
         if (state?.dialog && !whileDialog) {
-          throw new StepError(
-            `${dialogLabel(state.dialog)} is open. Answer it with \`dialog accept\` or \`dialog dismiss\` first`,
-          );
+          const stillOpen = await state.isDialogStillOpen();
+          if (stillOpen && state.dialog) {
+            throw new StepError(
+              `${dialogLabel(state.dialog)} is open. Answer it with \`dialog accept\` or \`dialog dismiss\` first`,
+            );
+          }
+          if (state.abandoned) await state.finishAbandoned();
         }
+
         const before = tabId === null ? null : await this.quickInfo(tabId);
         const errorsBefore = state?.errorCount ?? 0;
-        // Windows each tab opened that weren't reported before this step, so the step waits only for its own
         const unreportedBefore = new Map(
           [...this.states.values()].map((s) => [s, s.unreportedOpens]),
         );
-        const ctx = this.stepContext(session, args, printed, notes, images);
+
+        const stepAbort = new AbortController();
+        const ctx = this.stepContext(
+          session,
+          args,
+          printed,
+          notes,
+          images,
+          effectiveMode,
+          stepFocusPages,
+          def,
+          stepAbort.signal,
+          full,
+          hasPath || hasSave,
+          stepMeta,
+          afterOutputCallbacks,
+        );
         const dialog = await this.runStep(
           session,
           tabId,
@@ -334,11 +771,87 @@ class Engine implements CommandEngine {
                 this.readAgainIfReattached(session, c, def, () => {
                   printed.length = 0;
                   notes.length = 0;
+                  afterOutputCallbacks.length = 0;
                 })
             : def.run,
           stepTimeout(def, args),
+          stepFocusPages,
+          stepAbort,
         );
+
+        if (hasPath || hasSave) {
+          const content = printed.join("\n");
+          const data = Buffer.from(content, "utf8");
+          const bytes = data.byteLength;
+          let savedPath: string;
+          let lastOutputPath = "";
+          if (hasSave) {
+            const ext = def.saveExt?.(args) ?? "txt";
+            const ts = new Date().toISOString().replace(/[:.]/g, "-");
+            const saveDir = process.env.BROWSER_MCP_HOME
+              ? path.join(process.env.BROWSER_MCP_HOME, "outputs")
+              : path.join(
+                  tmpdir(),
+                  `browsermcp-outputs-${process.getuid?.() ?? "user"}`,
+                );
+            let saved: string | undefined;
+            let lastError: unknown;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const rand = randomBytes(6).toString("hex");
+              lastOutputPath = path.join(
+                saveDir,
+                `${def.name}-${ts}-${rand}.${ext}`,
+              );
+              try {
+                saved = await session.io.writeFile(lastOutputPath, data, {
+                  exclusive: true,
+                  mode: 0o600,
+                  dirMode: 0o700,
+                });
+                break;
+              } catch (error) {
+                lastError = error;
+                if (!/EEXIST/.test(errorMessage(error))) break;
+              }
+            }
+            if (!saved) {
+              throw new StepError(
+                `Couldn't save ${lastOutputPath}: ${errorMessage(lastError)}. Try an absolute path under /tmp or ~/`,
+              );
+            }
+            savedPath = saved;
+          } else {
+            lastOutputPath = String(args.flags.path);
+            try {
+              savedPath = await session.io.writeFile(lastOutputPath, data);
+            } catch (error) {
+              throw new StepError(
+                `Couldn't save ${lastOutputPath}: ${errorMessage(error)}. Try an absolute path under /tmp or ~/`,
+              );
+            }
+          }
+          stepMeta.savedPath = savedPath;
+          stepMeta.bytes = bytes;
+          const itemSuffix =
+            stepMeta.itemCount !== undefined
+              ? ` (${stepMeta.itemCount} item${stepMeta.itemCount === 1 ? "" : "s"})`
+              : "";
+          printed.splice(
+            0,
+            printed.length,
+            `Saved ${bytes} bytes to ${savedPath}${itemSuffix}`,
+          );
+        }
+
+        for (const cb of afterOutputCallbacks) {
+          cb();
+        }
+        if (def.name === "reload" && tabId !== null) {
+          this.pendingHistoryWarning.delete(tabId);
+        }
+
         tabId = this.currentTab(session);
+        if (tabId !== null) touchedTabs.add(tabId);
         const after = tabId === null ? null : await this.quickInfo(tabId);
         if (
           !def.navigates &&
@@ -347,13 +860,11 @@ class Engine implements CommandEngine {
           before.tabId === after.tabId &&
           before.url !== after.url
         ) {
-          notes.push(`→ ${shortUrl(after.url, before.url)}`);
-          urlNote = {
-            line: out.length,
-            note: notes.at(-1) ?? "",
-            url: after.url,
-          };
+          const note = `→ ${shortUrl(after.url, before.url)}`;
+          notes.push(note);
+          urlNote = { stepIndex: executed.length, note, url: after.url };
         }
+
         const afterState = tabId === null ? undefined : this.states.get(tabId);
         if (afterState) {
           await this.waitForOpenedTabs(
@@ -364,12 +875,13 @@ class Engine implements CommandEngine {
         for (const opened of session.openedTabs.splice(0)) {
           notes.push(await this.openedNote(opened.tabId, opened.url));
         }
+
         state ??= afterState;
         if (afterState && afterState.page === state?.page) {
           const fresh = afterState.errorCount - errorsBefore;
           if (fresh > 0) {
             notes.push(
-              `${fresh} new console error${fresh > 1 ? "s" : ""}: ${truncate(afterState.lastError, 120)}`,
+              `${fresh} new console error${fresh > 1 ? "s" : ""}: ${truncateLine(afterState.lastError, 120)}`,
             );
           }
         }
@@ -379,68 +891,92 @@ class Engine implements CommandEngine {
           );
           stoppedBy = "a dialog is open";
         }
-        out.push(`✓ ${echo}${notes.length ? ` — ${notes.join("; ")}` : ""}`);
-        pushPrinted(printed);
-        if (stoppedBy) {
-          out.push(...notRun(line.step, lines.length, stoppedBy));
-          break;
-        }
+
+        executed.push({
+          step: line.step,
+          command: echo,
+          ok: true,
+          printed,
+          notes,
+          ...stepMeta,
+        });
+
+        if (stoppedBy) break;
       } catch (error) {
         failed = true;
+        if (isSyntaxOrUsageError(error)) sawSyntaxError = true;
         const message = errorMessage(error);
-        if (!(error instanceof StepError || error instanceof ParseError)) {
-          this.log("step failed", name, error);
+        if (!(error instanceof StepError || isSyntaxOrUsageError(error))) {
+          this.log("step failed", def.name, error);
         }
-        pushPrinted(printed);
-        out.push(`✗ step ${line.step}: ${echo} — ${message}`);
-        out.push(...notRun(line.step, lines.length));
-        break;
+        executed.push({
+          step: line.step,
+          command: echo,
+          ok: false,
+          printed,
+          notes,
+          error: message,
+        });
+        if (bail) break;
       }
     }
 
-    const end = await this.pageInfo(session);
-    if (
-      end &&
-      (failed ||
-        !start ||
-        start.tabId !== end.tabId ||
-        start.url !== end.url ||
-        start.title !== end.title)
-    ) {
-      out.push(
-        `Page: ${end.url} — ${JSON.stringify(truncate(end.title, 200))}`,
-      );
-      if (urlNote?.url === end.url) {
-        out[urlNote.line] = out[urlNote.line]
-          .replace(`; ${urlNote.note}`, "")
-          .replace(` — ${urlNote.note}`, "");
+    const endPage = await this.pageInfo(session);
+    const pausedNotice = this.pausedDebuggers(session);
+    session.lastCall = Date.now();
+
+    // Schedule per-tab 25s idle auto-detach for tabs attached in `auto` mode
+    if (effectiveMode === "auto") {
+      const current = this.currentTab(session);
+      if (current !== null) touchedTabs.add(current);
+      for (const tabId of touchedTabs) {
+        this.scheduleAutoDetachIfAuto(tabId);
       }
     }
-    const paused = this.pausedDebuggers(session);
-    if (paused) out.push(paused);
-    const content: (TextContent | ImageContent)[] = [
-      { type: "text", text: out.join("\n") },
-      ...images,
-    ];
-    return { content, ...(failed ? { isError: true } : {}) };
+
+    const afterInstance = this.resolveInstanceState(session);
+    const anyStepSucceeded = executed.some((step) => step.ok);
+    const instanceHeader = this.buildInstanceHeader(
+      session,
+      beforeInstance.instanceId,
+      afterInstance,
+      allWithoutBrowser,
+      hadExplicitSwitch,
+      anyStepSucceeded,
+    );
+
+    return {
+      ok: !failed,
+      exitCode: failed ? (sawSyntaxError ? 2 : 1) : 0,
+      sessionId: session.id,
+      instanceId: afterInstance.instanceId,
+      instanceLabel: afterInstance.instanceLabel,
+      instanceSource: afterInstance.instanceSource,
+      instanceHeader,
+      steps: executed,
+      totalSteps: steps.length,
+      startPage,
+      endPage,
+      pausedNotice,
+      images,
+      stoppedBy,
+      urlNote,
+    };
   }
 
-  /**
-   * Runs a step, abandoning it after `timeoutMs` so a step that never finishes (a promise in the page that never settles, a hung CDP call) doesn't hold the tab. Playwright can't cancel it, so it may still finish later; that's usually a page-side wait that does nothing more.
-   *
-   * Returns the dialog if one opened while it ran: the step can't finish while the dialog blocks the page, so it's kept on the tab (`TabState.abandoned`) and finishes within the call that answers the dialog, which holds the tab, rather than during a later call.
-   */
   private async runStep(
-    session: Session,
+    session: TaskSession,
     tabId: number | null,
     ctx: StepContext,
     run: (ctx: StepContext) => Promise<void>,
     timeoutMs: number,
+    stepFocusPages: Set<Page>,
+    abortController: AbortController,
   ): Promise<Dialog | null> {
     let stop = false;
+    let timedOut = false;
     let timer: NodeJS.Timeout | undefined;
     try {
-      // Polls rather than listening, since the step may claim the tab (and create its state) itself
       const openDialog = () => {
         const current = this.currentTab(session);
         return current === null ? null : this.states.get(current)?.dialog;
@@ -455,18 +991,17 @@ class Engine implements CommandEngine {
         return null;
       })();
       const step = run(ctx).then(() => null);
-      // The race below reports its rejection; this keeps an abandoned step's later one from going unhandled
       step.catch(() => {});
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new StepError(
-                `Timed out after ${formatSeconds(timeoutMs)}; the step was abandoned`,
-              ),
-            ),
-          timeoutMs,
-        );
+        timer = setTimeout(() => {
+          timedOut = true;
+          const err = new StepError(
+            `Timed out after ${formatSeconds(timeoutMs)}; the step was abandoned`,
+          );
+          abortController.abort(err);
+          reject(err);
+        }, timeoutMs);
+        timer.unref?.();
       });
       const winner = await Promise.race([
         step,
@@ -482,257 +1017,1053 @@ class Engine implements CommandEngine {
     } finally {
       stop = true;
       clearTimeout(timer);
-      if (tabId !== null) {
+      for (const page of stepFocusPages) {
+        hiddenTabs.releaseFocusEmulation(
+          page,
+          timedOut ? { immediate: true } : undefined,
+        );
+      }
+      stepFocusPages.clear();
+      const activeTabId = this.currentTab(session) ?? tabId;
+      if (timedOut && activeTabId !== null) {
+        // Force bounded teardown & debugger release so an orphaned step can never keep
+        // 60fps screencast, focus emulation, or a wedged `chrome.debugger` alive.
+        const state = this.states.get(activeTabId);
+        if (state || this.backend.isClaimed(activeTabId)) {
+          await this.releaseTab(activeTabId);
+        }
+      } else if (tabId !== null) {
         const state = this.states.get(tabId);
         if (state) state.lastUsed = Date.now();
       }
     }
   }
 
+  private hasNativeChannel(): boolean {
+    return (
+      typeof this.backend.nativeNavigateTab === "function" ||
+      typeof this.backend.nativeExecuteScript === "function" ||
+      typeof this.backend.nativeInteract === "function" ||
+      typeof this.backend.nativeWait === "function" ||
+      typeof this.backend.nativeCaptureVisibleTab === "function"
+    );
+  }
+
+  private targetBrowserForNative(
+    session: TaskSession,
+    explicitSelector?: string,
+  ): BrowserSummary | undefined {
+    if (explicitSelector) {
+      try {
+        return this.findBrowser(explicitSelector);
+      } catch {
+        return undefined;
+      }
+    }
+    const tabId = this.currentTab(session);
+    if (tabId !== null) {
+      const tab = this.backend.tabs().find((t) => t.tabId === tabId);
+      if (tab) {
+        const matched = this.backend
+          .browsers()
+          .find((b) => b.id === tab.browser || b.instanceId === tab.instanceId);
+        if (matched) return matched;
+      }
+    }
+    return this.currentBrowserSummary(session);
+  }
+
+  private browserSupportsNativeTabOps(
+    session: TaskSession,
+    explicitSelector?: string,
+  ): boolean {
+    if (!this.hasNativeChannel()) return false;
+    const browser = this.targetBrowserForNative(session, explicitSelector);
+    if (!browser) return false;
+    if (browser.capabilities === undefined) return true;
+    return browser.capabilities.includes(NATIVE_TAB_OPS_CAPABILITY);
+  }
+
+  private browserSupportsNativeCapture(session: TaskSession): boolean {
+    if (typeof this.backend.nativeCaptureVisibleTab !== "function") {
+      return false;
+    }
+    const browser = this.targetBrowserForNative(session);
+    if (!browser) return false;
+    if (browser.capabilities === undefined) return true;
+    return browser.capabilities.includes(NATIVE_CAPTURE_CAPABILITY);
+  }
+
+  private cacheNativeTab(tab: NativeTabSummary): void {
+    this.nativeTabCache.set(tab.tabId, {
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      updatedAt: Date.now(),
+    });
+  }
+
+  private buildNativeContext(
+    session: TaskSession,
+    effectiveMode: SessionMode,
+  ): NativeContext {
+    const hasTabOps = this.browserSupportsNativeTabOps(session);
+    const hasCapture = this.browserSupportsNativeCapture(session);
+    const preferred = effectiveMode !== "debugger";
+    const strict = effectiveMode === "native";
+    const missingNative = (method: string) =>
+      new Error(`nativeTabOps not supported (${method})`);
+
+    return {
+      available: hasTabOps,
+      captureAvailable: hasCapture,
+      preferred,
+      strict,
+      requireTabId: () => {
+        const tabId = this.currentTab(session);
+        if (tabId === null) throw new StepError(NO_TAB_MESSAGE);
+        return tabId;
+      },
+      ensureTabForGoto: async (url, timeoutMs) => {
+        const current = this.currentTab(session);
+        if (current !== null) {
+          return { tabId: current, created: false };
+        }
+        if (
+          this.browserSupportsNativeTabOps(session) &&
+          typeof this.backend.nativeCreateTab === "function"
+        ) {
+          const res = await this.backend.nativeCreateTab({
+            url,
+            session: session.group,
+            instanceId: this.tabBrowser(session),
+            ...(session.groupColor ? { groupColor: session.groupColor } : {}),
+            waitUntil: "complete",
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          });
+          this.adopt(session, res.tab.tabId, "ai");
+          this.cacheNativeTab(res.tab);
+          this.protectTab(res.tab.tabId);
+          return {
+            tabId: res.tab.tabId,
+            created: true,
+            tab: res.tab,
+            redirectChain: res.redirectChain,
+          };
+        }
+        throw missingNative("nativeCreateTab");
+      },
+      navigate: async (tabId, url, timeoutMs) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeNavigateTab !== "function"
+        ) {
+          throw missingNative("nativeNavigateTab");
+        }
+        const res = await this.backend.nativeNavigateTab(tabId, {
+          url,
+          waitUntil: "complete",
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        this.cacheNativeTab(res.tab);
+        return res;
+      },
+      reload: async (tabId, timeoutMs) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeReloadTab !== "function"
+        ) {
+          throw missingNative("nativeReloadTab");
+        }
+        const res = await this.backend.nativeReloadTab(tabId, {
+          waitUntil: "complete",
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        this.cacheNativeTab(res.tab);
+        return res;
+      },
+      getTab: async (tabId) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeGetTab !== "function"
+        ) {
+          throw missingNative("nativeGetTab");
+        }
+        const tab = await this.backend.nativeGetTab(tabId);
+        this.cacheNativeTab(tab);
+        return tab;
+      },
+      executeScript: async (tabId, options) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeExecuteScript !== "function"
+        ) {
+          throw missingNative("nativeExecuteScript");
+        }
+        return this.backend.nativeExecuteScript(tabId, options);
+      },
+      interact: async (tabId, options) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeInteract !== "function"
+        ) {
+          throw missingNative("nativeInteract");
+        }
+        return this.backend.nativeInteract(tabId, options);
+      },
+      wait: async (tabId, options) => {
+        if (
+          !this.browserSupportsNativeTabOps(session) ||
+          typeof this.backend.nativeWait !== "function"
+        ) {
+          throw missingNative("nativeWait");
+        }
+        const res = await this.backend.nativeWait(tabId, options);
+        if (res.tab) this.cacheNativeTab(res.tab);
+        return res;
+      },
+      captureVisibleTab: (tabId, options) => {
+        if (
+          !this.browserSupportsNativeCapture(session) ||
+          typeof this.backend.nativeCaptureVisibleTab !== "function"
+        ) {
+          return null;
+        }
+        return this.backend.nativeCaptureVisibleTab(tabId, options);
+      },
+      protectTab: async (tabId) => {
+        this.protectTab(tabId);
+      },
+    };
+  }
+
   private stepContext(
-    session: Session,
+    session: TaskSession,
     args: StepContext["args"],
     printed: string[],
     notes: string[],
-    images: ImageContent[],
+    images: CliImageRef[],
+    effectiveMode: SessionMode,
+    stepFocusPages: Set<Page>,
+    def: CommandDef,
+    signal: AbortSignal,
+    full: boolean,
+    savingToFile: boolean,
+    stepMeta: StepMeta,
+    afterOutputCallbacks: Array<() => void>,
   ): StepContext {
+    let attachedTabId: number | null = null;
+    const acquireTabState = async (): Promise<TabState> => {
+      const currentId = this.currentTab(session);
+      const hadStateBefore = currentId !== null && this.states.has(currentId);
+      const state = await this.tabState(session, effectiveMode);
+      attachedTabId = state.tabId;
+      if (!hadStateBefore && !this.pendingHistoryWarning.has(state.tabId)) {
+        const url = state.page.url();
+        if (url && url !== "about:blank") {
+          this.pendingHistoryWarning.set(state.tabId, "late-attach");
+        }
+      }
+      // Enable focus emulation on demand ONLY for non-read commands acting on background tabs;
+      // foreground tabs & read-only commands stay clean, while screenshots & pointer actions
+      // manage their own `withFocusEmulation` / `ensureVisible` scopes.
+      if (!def.reads && !stepFocusPages.has(state.page)) {
+        const tabMeta = this.backend
+          .tabs()
+          .find((t) => t.tabId === state.tabId);
+        if (tabMeta?.active === false) {
+          stepFocusPages.add(state.page);
+          await hiddenTabs.acquireFocusEmulation(state.page);
+        }
+      }
+      return state;
+    };
+
     return {
       args,
       io: session.io,
       capabilities: session.capabilities,
+      mode: effectiveMode,
+      full,
+      savingToFile,
+      signal,
+      native: this.buildNativeContext(session, effectiveMode),
       print: (text) => printed.push(text),
       note: (text) => notes.push(text),
-      image: (data, mimeType) => {
+      setMeta: (patch) => {
+        Object.assign(stepMeta, patch);
+      },
+      consumeAttachWarning: () => {
+        if (attachedTabId === null) return undefined;
+        const kind = this.pendingHistoryWarning.get(attachedTabId);
+        if (!kind) return undefined;
+        this.pendingHistoryWarning.delete(attachedTabId);
+        return kind === "auto-detach"
+          ? "debugger re-attached after idle auto-detach; earlier console/request history was reset — run `reload` or use `--mode debugger`"
+          : "debugger attached just now; requests and console entries before attach weren't captured — run `reload` to record from page load, or use `--mode debugger`";
+      },
+      onAfterOutput: (cb) => {
+        afterOutputCallbacks.push(cb);
+      },
+      image: (data, mimeType, savedPath) => {
         if (images.length >= MAX_IMAGES) {
           notes.push(
             `image left out: at most ${MAX_IMAGES} per response, so take more in another call`,
           );
           return;
         }
-        images.push({ type: "image", data: data.toString("base64"), mimeType });
+        images.push({
+          mimeType,
+          data: data.toString("base64"),
+          ...(savedPath ? { savedPath } : {}),
+        });
       },
-      page: async () => (await this.tabState(session)).page,
-      tab: () => this.tabState(session),
+      page: async () => (await acquireTabState()).page,
+      tab: () => acquireTabState(),
       currentTabId: () => this.currentTab(session),
       pageForGoto: async () => {
+        if (effectiveMode === "native") {
+          throw new StepError(STRICT_NATIVE_CDP_MESSAGE);
+        }
         if (this.currentTab(session) === null) {
           const tabId = await this.backend.createTab({
-            app: session.app,
+            session: session.group,
             browser: this.tabBrowser(session),
           });
-          this.adopt(session, tabId, true);
+          this.adopt(session, tabId, "ai");
+          this.protectTab(tabId);
         }
-        return (await this.tabState(session)).page;
+        return (await acquireTabState()).page;
       },
       internalCdp: async () => {
-        const state = await this.tabState(session);
-        state.internalCdp ??= await this.backend.cdpSession(state.tabId);
+        const state = await acquireTabState();
+        if (!state.internalCdp) {
+          state.internalCdp = await this.backend.cdpSession(state.tabId);
+          state.watchCdp(state.internalCdp);
+        }
         return state.internalCdp;
       },
       agentCdp: async () => {
-        const state = await this.tabState(session);
+        const state = await acquireTabState();
         state.cdp ??= newCdpState(await this.backend.cdpSession(state.tabId));
         return state.cdp;
       },
       tabs: {
         list: () => this.listTabs(session),
-        create: async (url, browser) => {
+        create: async (url, instance) => {
+          const targetBrowser = instance
+            ? this.findBrowser(instance).instanceId
+            : this.tabBrowser(session);
+          // Zero-CDP native tab creation in `auto` and `native` modes when extension advertises `nativeTabOps`
+          if (
+            effectiveMode !== "debugger" &&
+            this.browserSupportsNativeTabOps(session, targetBrowser) &&
+            typeof this.backend.nativeCreateTab === "function"
+          ) {
+            try {
+              const res = await this.backend.nativeCreateTab({
+                url,
+                session: session.group,
+                instanceId: targetBrowser,
+                ...(session.groupColor
+                  ? { groupColor: session.groupColor }
+                  : {}),
+                waitUntil: url ? "complete" : "none",
+                timeoutMs: 30_000,
+              });
+              this.adopt(session, res.tab.tabId, "ai");
+              this.cacheNativeTab(res.tab);
+              this.protectTab(res.tab.tabId);
+              return res.tab.tabId;
+            } catch (error) {
+              if (effectiveMode !== "auto" || !isNativeFallbackError(error)) {
+                throw error;
+              }
+            }
+          }
           const tabId = await this.backend.createTab({
-            app: session.app,
-            browser: browser
-              ? this.findBrowser(browser).id
-              : this.tabBrowser(session),
+            ...(url && effectiveMode === "native" ? { url } : {}),
+            session: session.group,
+            browser: targetBrowser,
           });
-          this.adopt(session, tabId, true);
-          if (url) {
-            const page = (await this.tabState(session)).page;
+          this.adopt(session, tabId, "ai");
+          this.protectTab(tabId);
+          if (url && effectiveMode !== "native") {
+            const page = (await acquireTabState()).page;
             await page.goto(url, { waitUntil: "commit", timeout: 30_000 });
             await waitForLoad(page);
           }
           return tabId;
         },
         browserOf: (tabId) => {
-          const browser = this.backend
-            .tabs()
-            .find((tab) => tab.tabId === tabId)?.browser;
-          return this.severalBrowsers()
-            ? this.backend.browsers().find((other) => other.id === browser)
-                ?.label
-            : undefined;
+          const tab = this.backend.tabs().find((t) => t.tabId === tabId);
+          if (!tab || !this.severalBrowsers()) return undefined;
+          return this.backend
+            .browsers()
+            .find(
+              (b) => b.id === tab.browser || b.instanceId === tab.instanceId,
+            )?.label;
         },
         select: async (tabId) => {
           const tab = await this.backend.findTab(tabId);
           if (!tab) {
             throw new StepError(`There's no tab ${tabId}. Run \`tab list\``);
           }
-          if (tab.appId !== session.app.id && !tab.pinned) {
-            await this.backend.groupTab(tabId, session.app);
+          const keepAi = session.ownership.originOf(tabId) === "ai";
+          const nextOrigin: TabOrigin = keepAi ? "ai" : "user";
+          if (tab.sessionId !== session.group.id && !tab.pinned) {
+            await this.backend.groupTab(tabId, session.group, nextOrigin);
           }
-          this.adopt(session, tabId, false);
+          this.adopt(session, tabId, nextOrigin);
         },
         close: async (tabId) => {
           const id = tabId ?? this.currentTab(session);
           if (id === null) throw new StepError("There's no current tab");
-          if (!session.opened.has(id)) {
+          if (!session.ownership.canClose(id)) {
             throw new StepError(
               `Tab ${id} isn't one you opened, so it stays open. Switch away with \`tab select <id>\``,
             );
           }
           await this.releaseTab(id);
           await this.backend.closeTab(id);
+          this.nativeTabCache.delete(id);
           for (const other of this.sessions.values()) this.forget(other, id);
         },
       },
-      browsers: {
+      instances: {
         several: () => this.severalBrowsers(),
         list: () => this.listBrowsers(session),
-        use: (name) => {
-          const browser = this.findBrowser(name);
-          session.browser = browser.id;
-          session.browserChosen = true;
-          return browser.label;
+        use: (selector) => this.setSessionInstance(session.id, selector),
+        current: () => this.currentBrowserSummary(session),
+        defaultInfo: () => this.defaultInstanceRecord(),
+        setDefault: async (selector) => {
+          if (typeof this.backend.setDefaultInstance !== "function") {
+            throw new StepError(
+              "Setting a global default instance is not supported by this backend",
+            );
+          }
+          const targetId =
+            selector === null ? null : this.findBrowser(selector).instanceId;
+          return this.backend.setDefaultInstance(targetId, {
+            updatedBy: session.kind === "cli" ? "cli" : "mcp",
+          });
         },
+      },
+      sessions: {
+        list: () => this.listSessions(),
+        current: () =>
+          toSessionSummary(
+            session,
+            Date.now(),
+            this.resolvedInstanceSummary(session),
+          ),
       },
     };
   }
 
+  // --- Auto-Detach (`auto` mode) & Discard Protection ---
+
+  private bumpTabGeneration(tabId: number): number {
+    const next = (this.tabGenerations.get(tabId) ?? 0) + 1;
+    this.tabGenerations.set(tabId, next);
+    return next;
+  }
+
+  private protectTab(tabId: number): void {
+    if (this.protectedTabs.has(tabId)) return;
+    this.protectedTabs.add(tabId);
+    void this.backend
+      .protectTab?.(tabId, { autoDiscardable: false })
+      .catch(() => {
+        this.protectedTabs.delete(tabId);
+      });
+  }
+
+  private async unprotectTab(tabId: number): Promise<void> {
+    if (!this.protectedTabs.delete(tabId)) return;
+    if (this.backend.tabClosed(tabId)) return;
+    await this.withBoundedTimeout(
+      this.backend
+        .protectTab?.(tabId, { autoDiscardable: true })
+        .catch(() => {}),
+      CLEANUP_STEP_TIMEOUT_MS,
+    );
+  }
+
+  private async withBoundedTimeout<T>(
+    promise: Promise<T> | undefined,
+    timeoutMs: number,
+  ): Promise<T | undefined> {
+    if (!promise) return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async runWithConcurrency<T>(
+    items: T[],
+    concurrency: number,
+    fn: (item: T) => Promise<void>,
+  ): Promise<void> {
+    if (!items.length) return;
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    let index = 0;
+    const workers = Array.from({ length: limit }, async () => {
+      while (index < items.length) {
+        const current = items[index++]!;
+        await fn(current).catch((error) => {
+          this.log("concurrent cleanup item failed", error);
+        });
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  private cancelAutoDetach(tabId: number): void {
+    const timer = this.autoDetachTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      this.autoDetachTimers.delete(tabId);
+    }
+  }
+
+  private isOwnedByDebuggerSession(tabId: number): boolean {
+    for (const s of this.sessions.values()) {
+      if (
+        s.mode === "debugger" &&
+        (s.current === tabId || s.ownership.has(tabId))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private scheduleAutoDetachIfAuto(tabId: number): void {
+    this.cancelAutoDetach(tabId);
+    if (!this.states.has(tabId)) return;
+    if (this.isOwnedByDebuggerSession(tabId)) return;
+    const delayMs = autoDetachLimits.idleMs;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+
+    const expectedGen = this.tabGenerations.get(tabId) ?? 0;
+    const timer = setTimeout(() => {
+      void this.autoDetachTab(tabId, expectedGen);
+    }, delayMs);
+    timer.unref();
+    this.autoDetachTimers.set(tabId, timer);
+  }
+
+  private async autoDetachTab(
+    tabId: number,
+    expectedGen: number,
+  ): Promise<void> {
+    this.autoDetachTimers.delete(tabId);
+    if ((this.tabGenerations.get(tabId) ?? 0) !== expectedGen) return;
+    if (this.isOwnedByDebuggerSession(tabId)) return;
+    if (!this.states.has(tabId)) return;
+
+    // If a command currently holds the tab lock, reschedule instead of dropping the timer
+    if (this.locks.has(`tab:${tabId}`)) {
+      this.scheduleAutoDetachIfAuto(tabId);
+      return;
+    }
+
+    const releaseLock = await this.acquire(`tab:${tabId}`);
+    try {
+      // Re-verify under the lock so a concurrent command that started right before acquire is never killed
+      if ((this.tabGenerations.get(tabId) ?? 0) !== expectedGen) return;
+      if (this.isOwnedByDebuggerSession(tabId)) return;
+      const state = this.states.get(tabId);
+      if (!state) return;
+      if (hasActiveCdpState(state.cdp)) return;
+
+      // Preserve last known URL/title before dropping Playwright Page
+      if (!state.page.isClosed()) {
+        const title = await Promise.race([
+          state.page.title().catch(() => ""),
+          new Promise<string>((resolve) => {
+            const t = setTimeout(() => resolve(""), 500);
+            t.unref?.();
+          }),
+        ]);
+        this.nativeTabCache.set(tabId, {
+          tabId,
+          url: state.page.url(),
+          title,
+          updatedAt: Date.now(),
+        });
+      }
+
+      this.log("auto-detaching idle tab debugger", tabId);
+      this.pendingHistoryWarning.set(tabId, "auto-detach");
+      this.dropState(tabId, { keepFocusCleanup: true });
+      if (state.cdp) {
+        await this.withBoundedTimeout(
+          cleanupCdp(state.cdp),
+          CLEANUP_STEP_TIMEOUT_MS,
+        );
+      }
+      await this.withBoundedTimeout(
+        hiddenTabs.onRelease(state.internalCdp, state.page),
+        CLEANUP_STEP_TIMEOUT_MS,
+      );
+      await this.withBoundedTimeout(
+        state.internalCdp?.detach().catch(() => {}),
+        CLEANUP_STEP_TIMEOUT_MS,
+      );
+
+      let detachedViaBackend = false;
+      if (typeof this.backend.releaseTabDebugger === "function") {
+        await this.withBoundedTimeout(
+          this.backend
+            .releaseTabDebugger(tabId, { reason: "idle-auto-detach" })
+            .catch((error) => {
+              this.log("releaseTabDebugger failed", tabId, error);
+            }),
+          DETACH_RPC_TIMEOUT_MS,
+        );
+        detachedViaBackend = true;
+      } else if (this.backend.isClaimed(tabId)) {
+        await this.withBoundedTimeout(
+          this.backend.release(tabId).catch((error) => {
+            this.log("auto-detach release failed", tabId, error);
+          }),
+          DETACH_RPC_TIMEOUT_MS,
+        );
+        detachedViaBackend = true;
+      }
+
+      // Extension-side detach already safely restores `autoDiscardable` for tabs it modified;
+      // only issue `protectTab(..., { autoDiscardable: true })` when no backend detach ran.
+      if (!detachedViaBackend) {
+        await this.unprotectTab(tabId);
+      }
+    } finally {
+      releaseLock();
+    }
+  }
+
   // --- Tabs ---
 
-  /** The session's tab, unless it closed. Shared and dragged-in tabs become current only at a call's start (`takePending`), so a batch never switches tabs midway */
-  private currentTab(session: Session): number | null {
+  private currentTab(session: TaskSession): number | null {
     if (session.current !== null && this.backend.tabClosed(session.current)) {
       this.forget(session, session.current);
     }
     return session.current;
   }
 
-  /** The most recently active session, of those matching */
-  private mostRecent(filter: (session: Session) => boolean = () => true) {
-    return [...this.sessions.values()]
-      .filter(filter)
-      .sort((a, b) => b.lastCall - a.lastCall)[0];
-  }
-
-  /** At a call's start: switches to the tab dragged in for the session since its last call */
-  private takePending(session: Session) {
+  private takePending(session: TaskSession) {
     const tabId = session.pending;
     session.pending = null;
     if (tabId === null) return;
-    if (this.backend.tabClosed(tabId)) return;
-    session.tabs.add(tabId);
-    this.adopt(session, tabId, false);
+    if (this.backend.tabClosed(tabId)) {
+      this.forget(session, tabId);
+      return;
+    }
+    this.adopt(session, tabId, "user");
   }
 
-  private adopt(session: Session, tabId: number, opened: boolean) {
-    session.tabs.add(tabId);
-    if (opened) session.opened.add(tabId);
+  private adopt(session: TaskSession, tabId: number, origin: TabOrigin) {
+    session.ownership.adopt(tabId, origin);
     session.current = tabId;
-    // New tabs open in the browser of the tab the session works in now
-    const browser = this.backend
-      .tabs()
-      .find((tab) => tab.tabId === tabId)?.browser;
-    if (browser) {
-      session.browser = browser;
+    const tab = this.backend.tabs().find((t) => t.tabId === tabId);
+    if (tab) {
+      const nextBrowser = tab.instanceId || tab.browser;
+      if (session.browser && session.browser !== nextBrowser) {
+        session.instanceSource = undefined;
+      }
+      session.browser = nextBrowser;
       session.browserChosen = false;
     }
   }
 
-  // --- Browsers ---
+  // --- Instances / Browsers ---
 
-  /** Whether several browsers are connected: only then do outputs name them */
   private severalBrowsers() {
     return this.backend.browsers().filter((b) => b.connected).length > 1;
   }
 
-  /** The browser the session's new tabs open in (see `Session.browser`), or undefined for the backend's default: the usable browser focused last. One the session chose with `browser use` counts even while it's away, paused or waits for **Allow** (the call then says so); the browser of its tab only while it's usable */
-  private tabBrowser(session: Session): string | undefined {
+  private defaultInstanceRecord(): DefaultInstanceRecord | null {
+    if (typeof this.backend.getDefaultInstance === "function") {
+      return this.backend.getDefaultInstance();
+    }
+    const def =
+      this.backend.browsers().find((b) => b.isDefault) ??
+      this.backend.browsers().find((b) => b.default);
+    if (!def) return null;
+    return {
+      instanceId: def.instanceId,
+      browserName: def.label,
+      online: def.connected,
+    };
+  }
+
+  private resolveInstanceState(session: TaskSession): {
+    browser?: BrowserSummary;
+    instanceId?: string;
+    instanceLabel?: string;
+    instanceSource?: InstanceResolutionSource;
+    offlineDefaultInstanceId?: string;
+  } {
+    const browsers = this.backend.browsers();
+    const resolvedDefault = this.backend.resolveDefaultBrowser?.();
+    const defRecord = this.backend.getDefaultInstance?.();
+
+    const ownSelector = this.sessionOwnBrowser(session) ?? session.instanceId;
+    if (ownSelector) {
+      const match = browsers.find(
+        (b) => b.instanceId === ownSelector || b.id === ownSelector,
+      );
+      const isPinnedToSession =
+        session.browserChosen ||
+        session.instanceSource === "explicit" ||
+        session.instanceSource === "session";
+      if (isPinnedToSession) {
+        return {
+          browser: match,
+          instanceId: match?.instanceId ?? ownSelector,
+          instanceLabel: match?.label,
+          instanceSource: session.instanceSource ?? "session",
+        };
+      }
+      if (
+        resolvedDefault &&
+        match &&
+        ((resolvedDefault.instanceId &&
+          match.instanceId === resolvedDefault.instanceId) ||
+          match.id === resolvedDefault.browserId)
+      ) {
+        return {
+          browser: match,
+          instanceId: match.instanceId,
+          instanceLabel: match.label ?? resolvedDefault.name,
+          instanceSource: resolvedDefault.source,
+          ...(resolvedDefault.offlineDefaultInstanceId
+            ? {
+                offlineDefaultInstanceId:
+                  resolvedDefault.offlineDefaultInstanceId,
+              }
+            : {}),
+        };
+      }
+      const offlineDefaultInstanceId =
+        defRecord?.instanceId &&
+        defRecord.online === false &&
+        defRecord.instanceId !== match?.instanceId
+          ? defRecord.instanceId
+          : undefined;
+      const isGlobalDefault =
+        Boolean(match?.isDefault) ||
+        (defRecord?.instanceId != null
+          ? defRecord.instanceId === match?.instanceId
+          : Boolean(match?.default));
+      return {
+        browser: match,
+        instanceId: match?.instanceId ?? ownSelector,
+        instanceLabel: match?.label,
+        instanceSource: offlineDefaultInstanceId
+          ? "fallback"
+          : isGlobalDefault
+            ? "default"
+            : "fallback",
+        ...(offlineDefaultInstanceId ? { offlineDefaultInstanceId } : {}),
+      };
+    }
+
+    if (resolvedDefault) {
+      const match = browsers.find(
+        (b) =>
+          (resolvedDefault.instanceId &&
+            b.instanceId === resolvedDefault.instanceId) ||
+          b.id === resolvedDefault.browserId,
+      );
+      return {
+        browser: match,
+        instanceId:
+          match?.instanceId ??
+          resolvedDefault.instanceId ??
+          resolvedDefault.browserId,
+        instanceLabel: match?.label ?? resolvedDefault.name,
+        instanceSource: resolvedDefault.source,
+        offlineDefaultInstanceId: resolvedDefault.offlineDefaultInstanceId,
+      };
+    }
+
+    const fallback =
+      browsers.find((b) => b.isDefault && b.usable) ??
+      browsers.find((b) => b.default) ??
+      browsers.find((b) => b.usable) ??
+      browsers[0];
+    if (!fallback) return {};
+    const offlineDefaultInstanceId =
+      defRecord?.instanceId &&
+      defRecord.online === false &&
+      defRecord.instanceId !== fallback.instanceId
+        ? defRecord.instanceId
+        : undefined;
+    return {
+      browser: fallback,
+      instanceId: fallback.instanceId,
+      instanceLabel: fallback.label,
+      instanceSource: offlineDefaultInstanceId
+        ? "fallback"
+        : fallback.isDefault || fallback.default
+          ? "default"
+          : "fallback",
+      offlineDefaultInstanceId,
+    };
+  }
+
+  private resolvedInstanceSummary(session: TaskSession) {
+    const state = this.resolveInstanceState(session);
+    return {
+      instanceId: state.instanceId,
+      instanceLabel: state.instanceLabel,
+      instanceSource: state.instanceSource,
+    };
+  }
+
+  private resolvedInstanceId(session: TaskSession): string | undefined {
+    return this.resolveInstanceState(session).instanceId;
+  }
+
+  private currentBrowserSummary(
+    session: TaskSession,
+  ): BrowserSummary | undefined {
+    return this.resolveInstanceState(session).browser;
+  }
+
+  private sessionOwnBrowser(session: TaskSession): string | undefined {
     if (!session.browser) return undefined;
     const browser = this.backend
       .browsers()
-      .find((other) => other.id === session.browser);
-    if (!browser) return undefined;
-    return browser.usable || session.browserChosen ? browser.id : undefined;
+      .find(
+        (other) =>
+          other.instanceId === session.browser || other.id === session.browser,
+      );
+    if (!browser) return session.browserChosen ? session.browser : undefined;
+    return browser.usable || session.browserChosen
+      ? browser.instanceId
+      : undefined;
   }
 
-  /** A browser by its ID or label (ignoring case) */
-  private findBrowser(name: string) {
+  private tabBrowser(session: TaskSession): string | undefined {
+    const own = this.sessionOwnBrowser(session);
+    if (own) return own;
+    const resolvedDefault = this.backend.resolveDefaultBrowser?.();
+    return resolvedDefault?.instanceId ?? resolvedDefault?.browserId;
+  }
+
+  private buildInstanceHeader(
+    session: TaskSession,
+    beforeInstanceId: string | undefined,
+    after: ReturnType<Engine["resolveInstanceState"]>,
+    allWithoutBrowser: boolean,
+    hadExplicitSwitch: boolean,
+    anyStepSucceeded: boolean,
+  ): string | null {
+    if (allWithoutBrowser && !hadExplicitSwitch) return null;
+    const cur = after.browser;
+    if (!cur) return null;
+
+    const connected = this.backend.browsers().filter((b) => b.connected);
+    const hasOfflineFallback = Boolean(after.offlineDefaultInstanceId);
+    const isMultiBrowser = connected.length >= 2;
+    const switched =
+      hadExplicitSwitch ||
+      (beforeInstanceId !== undefined && beforeInstanceId !== cur.instanceId);
+    const firstHit = anyStepSucceeded && session.announcedInstanceId === null;
+
+    if (!hasOfflineFallback && !isMultiBrowser && !switched && !firstHit) {
+      return null;
+    }
+
+    if (anyStepSucceeded || hadExplicitSwitch) {
+      session.announcedInstanceId = cur.instanceId;
+    }
+
+    const defRecord = this.defaultInstanceRecord();
+    const isGlobalDefault =
+      Boolean(cur.isDefault) ||
+      (defRecord?.instanceId != null &&
+        defRecord.instanceId === cur.instanceId) ||
+      (cur.default && after.instanceSource === "default");
+
+    const tags: string[] = [];
+    if (
+      after.instanceSource === "explicit" ||
+      after.instanceSource === "session"
+    ) {
+      tags.push("session");
+    } else if (after.instanceSource === "fallback") {
+      tags.push("fallback");
+    }
+    if (isGlobalDefault) {
+      tags.push("default");
+    }
+    const tagStr = tags.length ? ` (${tags.join(", ")})` : "";
+
+    const others = connected
+      .filter((b) => b.instanceId !== cur.instanceId)
+      .map((b) => {
+        const isDef =
+          Boolean(b.isDefault) ||
+          (defRecord?.instanceId != null &&
+            defRecord.instanceId === b.instanceId);
+        return `${b.instanceId} ${JSON.stringify(b.label)}${isDef ? " (default)" : ""}`;
+      });
+
+    const lines: string[] = [];
+    if (hasOfflineFallback && after.offlineDefaultInstanceId) {
+      lines.push(
+        `[warning] Default ${after.offlineDefaultInstanceId} is offline; using fallback ${cur.instanceId} ${JSON.stringify(cur.label)}`,
+      );
+    }
+    lines.push(
+      `[instance: ${cur.instanceId} ${JSON.stringify(cur.label)}${tagStr}${others.length ? ` | other: ${others.join(", ")}` : ""}]`,
+    );
+    return lines.join("\n");
+  }
+
+  private findBrowser(selector: string): BrowserSummary {
     const browsers = this.backend.browsers();
-    const byId = browsers.find((browser) => browser.id === name);
+    const byInstanceId = browsers.find((b) => b.instanceId === selector);
+    if (byInstanceId) return byInstanceId;
+    const byId = browsers.find((b) => b.id === selector);
     if (byId) return byId;
     const matches = browsers.filter(
-      (browser) => browser.label.toLowerCase() === name.toLowerCase(),
+      (b) => b.label.toLowerCase() === selector.toLowerCase(),
     );
-    const connected = matches.filter((browser) => browser.connected);
+    const connected = matches.filter((b) => b.connected);
     const found = connected.length ? connected : matches;
     if (found.length === 1) return found[0]!;
-    if (!found.length) throw new StepError(noSuchBrowserMessage(name));
+    if (!found.length) throw new StepError(noSuchBrowserMessage(selector));
     throw new StepError(
       ambiguousBrowserMessage(
-        name,
-        found.map((browser) => browser.id),
+        selector,
+        found.map((b) => b.instanceId),
       ),
     );
   }
 
-  /** `browser list`: `* b1 Work — 4 tabs`, * marking where the session's new tabs open */
-  private listBrowsers(session: Session): string {
+  private listBrowsers(session: TaskSession): string {
     const browsers = this.backend.browsers();
-    if (!browsers.length) return "(no browsers)";
-    const target =
-      this.tabBrowser(session) ?? browsers.find((b) => b.default)?.id;
-    return browsers
-      .map((browser) => {
-        const status = !browser.connected
-          ? "disconnected"
-          : browser.pairing === "pending"
-            ? "waiting for Allow in its popup"
-            : `${browser.tabs} tab${browser.tabs === 1 ? "" : "s"}${browser.paused ? ", paused" : ""}`;
-        return `${browser.id === target ? "*" : " "} ${browser.id} ${JSON.stringify(browser.label)} — ${status}`;
-      })
-      .join("\n");
+    const defRecord = this.defaultInstanceRecord();
+    if (!browsers.length) {
+      return defRecord?.instanceId
+        ? `(no instances connected; global default ${defRecord.instanceId} is offline)`
+        : "(no instances)";
+    }
+    const resolved = this.resolveInstanceState(session);
+    const currentId = resolved.instanceId;
+    const lines = browsers.map((browser) => {
+      const status = !browser.connected
+        ? "disconnected"
+        : browser.pairing === "pending"
+          ? "waiting for Allow in its popup"
+          : `${browser.tabs} tab${browser.tabs === 1 ? "" : "s"}${browser.paused ? ", paused" : ""}`;
+      const isCurrent =
+        browser.instanceId === currentId || browser.id === currentId;
+      const isGlobalDefault =
+        Boolean(browser.isDefault) ||
+        (defRecord?.instanceId != null
+          ? defRecord.instanceId === browser.instanceId
+          : browser.default);
+      const badges = [
+        isGlobalDefault ? "★ default" : undefined,
+        isCurrent ? "● current" : undefined,
+      ].filter(Boolean);
+      const badgeStr = badges.length ? ` [${badges.join(", ")}]` : "";
+      return `${isCurrent ? "*" : " "} ${browser.instanceId} ${JSON.stringify(browser.label)} — ${status}${badgeStr}`;
+    });
+    if (
+      defRecord?.instanceId &&
+      defRecord.online === false &&
+      !browsers.some(
+        (b) => b.instanceId === defRecord.instanceId && b.connected,
+      )
+    ) {
+      const defName = defRecord.browserName
+        ? ` ${JSON.stringify(defRecord.browserName)}`
+        : "";
+      lines.push(
+        `[warning] Default ${defRecord.instanceId}${defName} is offline${currentId ? `; using fallback ${currentId}` : ""}`,
+      );
+    }
+    return lines.join("\n");
   }
 
-  private forget(session: Session, tabId: number) {
-    session.tabs.delete(tabId);
-    session.opened.delete(tabId);
+  private forget(session: TaskSession, tabId: number) {
+    session.ownership.remove(tabId);
     if (session.current === tabId) session.current = null;
+    if (!this.inUse(tabId)) {
+      this.protectedTabs.delete(tabId);
+    }
   }
 
   private inUse(tabId: number) {
-    return [...this.sessions.values()].some((s) => s.tabs.has(tabId));
+    return [...this.sessions.values()].some((s) => s.ownership.has(tabId));
   }
 
-  /** Claims the session's current tab and returns its state, set up on first use after each claim */
-  private async tabState(session: Session): Promise<TabState> {
+  private async tabState(
+    session: TaskSession,
+    effectiveMode: SessionMode,
+  ): Promise<TabState> {
+    if (effectiveMode === "native") {
+      throw new StepError(STRICT_NATIVE_CDP_MESSAGE);
+    }
     const tabId = this.currentTab(session);
     if (tabId === null) throw new StepError(NO_TAB_MESSAGE);
+    this.cancelAutoDetach(tabId);
+    this.bumpTabGeneration(tabId);
+    this.orphanAttachedSince.delete(tabId);
     const page = await this.backend.page(tabId);
     let state = this.states.get(tabId);
     if (!state || state.page !== page) {
-      state?.dispose();
-      state = new TabState(tabId, page);
-      this.states.set(tabId, state);
-      try {
-        state.internalCdp = await this.backend.cdpSession(tabId);
-        await state.watchCdp(state.internalCdp);
-      } catch (error) {
-        this.log("no internal CDP session", tabId, error);
+      if (state) {
+        hiddenTabs.disposePage(state.page, state.internalCdp);
+        state.dispose();
       }
-      await hiddenTabs.onClaim(page, state.internalCdp);
+      const nextState = new TabState(tabId, page);
+      state = nextState;
+      this.states.set(tabId, nextState);
+      // Lazily allocate `internalCdp` only when screenshots/focus emulation actually need it,
+      // eliminating an eager second CDP session & duplicate `Page.enable` on every claimed tab.
+      await hiddenTabs.onClaim(page, async () => {
+        if (!nextState.internalCdp) {
+          try {
+            nextState.internalCdp = await this.backend.cdpSession(tabId);
+            nextState.watchCdp(nextState.internalCdp);
+          } catch (error) {
+            this.log("no internal CDP session", tabId, error);
+            return null;
+          }
+        }
+        return nextState.internalCdp;
+      });
+      this.protectTab(tabId);
     }
     state.lastUsed = Date.now();
     return state;
   }
 
-  private async listTabs(session: Session): Promise<string> {
+  private async listTabs(session: TaskSession): Promise<string> {
     const tabs = this.backend.tabs();
     if (!tabs.length) return "(no tabs)";
     const current = this.currentTab(session);
-    // With several browsers, each tab names its browser
     const labels = this.severalBrowsers()
       ? new Map(this.backend.browsers().map((b) => [b.id, b.label]))
       : null;
-    // The extension reports titles and URLs a moment after they change, so tabs agents use show their page's own
     const live = await Promise.all(
       tabs.map((tab) => this.quickInfo(tab.tabId)),
     );
@@ -743,16 +2074,19 @@ class Engine implements CommandEngine {
         title: live[i]?.title || reported.title,
       };
       const marks = [
-        session.tabs.has(tab.tabId) ? "yours" : undefined,
+        session.ownership.has(tab.tabId) ? "yours" : undefined,
         tab.active ? "active" : undefined,
       ].filter(Boolean);
       const browser = labels ? ` [${labels.get(tab.browser)}]` : "";
-      return `${tab.tabId === current ? "*" : " "} ${tab.tabId}${browser} ${JSON.stringify(truncate(tab.title, 80))} — ${truncate(tab.url, 120)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+      return `${tab.tabId === current ? "*" : " "} ${tab.tabId}${browser} ${JSON.stringify(truncateLine(tab.title, 80))} — ${truncateLine(tab.url, 120)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
     });
     if (labels) {
       const target = this.tabBrowser(session);
+      const targetLabel = this.backend
+        .browsers()
+        .find((b) => b.instanceId === target || b.id === target)?.label;
       lines.push(
-        `Several browsers are connected${target ? `; your new tabs open in ${labels.get(target)}` : ""}. \`browser list\`, \`browser use "<name>"\` and \`tab new --browser "<name>"\` choose where`,
+        `Several instances are connected${targetLabel ? `; your new tabs open in ${targetLabel}` : ""}. \`instance list\`, \`instance use <id|label>\` and \`tab new --instance <id|label>\` choose where`,
       );
     }
     return lines.join("\n");
@@ -760,36 +2094,108 @@ class Engine implements CommandEngine {
 
   private pruneClosedTabs() {
     for (const session of this.sessions.values()) {
-      for (const tabId of session.tabs) {
+      for (const tabId of session.ownership.tabIds()) {
         if (this.backend.tabClosed(tabId)) this.forget(session, tabId);
       }
     }
     for (const tabId of this.states.keys()) {
       if (this.backend.tabClosed(tabId)) this.dropState(tabId);
     }
+    for (const tabId of this.nativeTabCache.keys()) {
+      if (this.backend.tabClosed(tabId)) this.nativeTabCache.delete(tabId);
+    }
+    for (const tabId of this.protectedTabs) {
+      if (this.backend.tabClosed(tabId)) this.protectedTabs.delete(tabId);
+    }
+    for (const tabId of this.tabGenerations.keys()) {
+      if (this.backend.tabClosed(tabId)) this.tabGenerations.delete(tabId);
+    }
+    for (const tabId of this.orphanAttachedSince.keys()) {
+      if (this.backend.tabClosed(tabId)) this.orphanAttachedSince.delete(tabId);
+    }
+    for (const tabId of this.pendingHistoryWarning.keys()) {
+      if (this.backend.tabClosed(tabId)) {
+        this.pendingHistoryWarning.delete(tabId);
+      }
+    }
   }
 
-  private dropState(tabId: number) {
-    this.states.get(tabId)?.dispose();
-    this.states.delete(tabId);
-  }
-
-  /** Undoes what agents changed on the tab, then releases it */
-  private async releaseTab(tabId: number) {
+  private dropState(
+    tabId: number,
+    options?: { keepFocusCleanup?: boolean; keepProtected?: boolean },
+  ) {
+    this.cancelAutoDetach(tabId);
+    if (!options?.keepProtected) {
+      this.protectedTabs.delete(tabId);
+    }
     const state = this.states.get(tabId);
-    this.dropState(tabId);
-    if (state?.cdp) await cleanupCdp(state.cdp);
-    if (state) await hiddenTabs.onRelease(state.internalCdp);
-    await state?.internalCdp?.detach().catch(() => {});
+    if (state) {
+      if (!options?.keepFocusCleanup) {
+        hiddenTabs.disposePage(state.page, state.internalCdp);
+      }
+      state.dispose();
+      this.states.delete(tabId);
+    }
+  }
+
+  private async releaseTab(
+    tabId: number,
+    options?: { skipNativeUnprotect?: boolean },
+  ) {
+    const state = this.states.get(tabId);
+    this.dropState(tabId, { keepFocusCleanup: true, keepProtected: true });
+    this.orphanAttachedSince.delete(tabId);
+    if (state?.cdp) {
+      await this.withBoundedTimeout(
+        cleanupCdp(state.cdp),
+        CLEANUP_STEP_TIMEOUT_MS,
+      );
+    }
+    if (state) {
+      await this.withBoundedTimeout(
+        hiddenTabs.onRelease(state.internalCdp, state.page),
+        CLEANUP_STEP_TIMEOUT_MS,
+      );
+      await this.withBoundedTimeout(
+        state.internalCdp?.detach().catch(() => {}),
+        CLEANUP_STEP_TIMEOUT_MS,
+      );
+    }
+    let detachedViaBackend = false;
     if (this.backend.isClaimed(tabId)) {
-      await this.backend.release(tabId).catch((error) => {
-        this.log("release failed", tabId, error);
-      });
+      await this.withBoundedTimeout(
+        this.backend.release(tabId).catch((error) => {
+          this.log("release failed", tabId, error);
+        }),
+        DETACH_RPC_TIMEOUT_MS,
+      );
+      detachedViaBackend = true;
+    } else if (typeof this.backend.releaseTabDebugger === "function") {
+      const tab = this.backend.tabs().find((t) => t.tabId === tabId);
+      if (tab?.attached) {
+        await this.withBoundedTimeout(
+          this.backend
+            .releaseTabDebugger(tabId, { reason: "idle-release" })
+            .catch((error) => {
+              this.log("releaseTabDebugger failed", tabId, error);
+            }),
+          DETACH_RPC_TIMEOUT_MS,
+        );
+        detachedViaBackend = true;
+      }
+    }
+    if (detachedViaBackend) {
+      // Extension-side detach already safely restores `autoDiscardable`; just drop local tracking
+      this.protectedTabs.delete(tabId);
+    } else if (!options?.skipNativeUnprotect) {
+      await this.unprotectTab(tabId);
     }
   }
 
   private async releaseIdle() {
     const now = Date.now();
+    const toRelease: number[] = [];
+
     for (const [tabId, state] of this.states) {
       if (
         now - state.lastUsed < this.idleReleaseMs ||
@@ -797,20 +2203,56 @@ class Engine implements CommandEngine {
       ) {
         continue;
       }
-      this.log("releasing idle tab", tabId);
-      await this.releaseTab(tabId);
+      toRelease.push(tabId);
     }
+
+    // Also reap orphan debugger-attached tabs (e.g. failed mid-claim) not present in `this.states`
+    const orphanThresholdMs = Math.min(
+      this.idleReleaseMs,
+      Math.max(1_000, autoDetachLimits.idleMs),
+    );
+    const seenOrphans = new Set<number>();
+    for (const tab of this.backend.tabs()) {
+      const tabId = tab.tabId;
+      if (this.states.has(tabId) || this.locks.has(`tab:${tabId}`)) {
+        this.orphanAttachedSince.delete(tabId);
+        continue;
+      }
+      if (tab.attached || this.backend.isClaimed(tabId)) {
+        seenOrphans.add(tabId);
+        const since = this.orphanAttachedSince.get(tabId) ?? now;
+        this.orphanAttachedSince.set(tabId, since);
+        if (now - since >= orphanThresholdMs) {
+          toRelease.push(tabId);
+        }
+      }
+    }
+    for (const tabId of this.orphanAttachedSince.keys()) {
+      if (!seenOrphans.has(tabId)) {
+        this.orphanAttachedSince.delete(tabId);
+      }
+    }
+
+    if (!toRelease.length) return;
+    await this.runWithConcurrency(
+      toRelease,
+      CLEANUP_CONCURRENCY,
+      async (tabId) => {
+        if (this.locks.has(`tab:${tabId}`)) return;
+        this.log("releasing idle tab", tabId);
+        await this.releaseTab(tabId);
+      },
+    );
   }
 
   // --- Output ---
 
-  /** The current tab's URL and title, without claiming it */
-  private async pageInfo(session: Session) {
+  private async pageInfo(session: TaskSession): Promise<CliPageInfo | null> {
     const tabId = this.currentTab(session);
     return tabId === null ? null : this.quickInfo(tabId);
   }
 
-  private async quickInfo(tabId: number) {
+  private async quickInfo(tabId: number): Promise<CliPageInfo | null> {
     const state = this.states.get(tabId);
     if (state && !state.page.isClosed()) {
       const title = await Promise.race([
@@ -819,15 +2261,16 @@ class Engine implements CommandEngine {
       ]);
       return { tabId, url: state.page.url(), title };
     }
+    const cached = this.nativeTabCache.get(tabId);
+    if (cached) {
+      return { tabId: cached.tabId, url: cached.url, title: cached.title };
+    }
     const tab = this.backend.tabs().find((t) => t.tabId === tabId);
     return tab ? { tabId, url: tab.url, title: tab.title } : null;
   }
 
-  /**
-   * Runs a step that only reads the page, once more if its Page went away while the tab stayed claimed: the debugger detached and the bridge re-attaches it as a new Page (a navigation that swapped the renderer, another extension's frame), so the tab is fine. A step that acts isn't repeated, since it may have acted already
-   */
   private async readAgainIfReattached(
-    session: Session,
+    session: TaskSession,
     ctx: StepContext,
     def: CommandDef,
     clearOutput: () => void,
@@ -849,9 +2292,6 @@ class Engine implements CommandEngine {
     }
   }
 
-  /**
-   * After a step whose page opened windows, waits (a while at most) for the extension's `tabOpened` reports, which come a moment later (it may first move a popup into a normal window and group the tab), so the step's line names the tabs it opened. A window the extension doesn't report (a URL agents may not use) only costs the wait
-   */
   private async waitForOpenedTabs(state: TabState, unreportedBefore: number) {
     const deadline = Date.now() + openedTabWait.ms;
     while (state.unreportedOpens > unreportedBefore && Date.now() < deadline) {
@@ -859,28 +2299,27 @@ class Engine implements CommandEngine {
     }
   }
 
-  /** `opened tab 4 "Checkout"`, waiting briefly for the new tab's title */
   private async openedNote(tabId: number, url: string) {
     for (let i = 0; i < 10; i++) {
       const tab = this.backend.tabs().find((t) => t.tabId === tabId);
-      if (tab?.title)
-        return `opened tab ${tabId} ${JSON.stringify(truncate(tab.title, 80))}`;
+      if (tab?.title) {
+        return `opened tab ${tabId} ${JSON.stringify(truncateLine(tab.title, 80))}; switch with \`tab select ${tabId}\``;
+      }
       if (tab && tab.url !== "about:blank") url = tab.url;
       await sleep(100);
     }
-    return `opened tab ${tabId} (${url || "about:blank"})`;
+    return `opened tab ${tabId} (${url || "about:blank"}); switch with \`tab select ${tabId}\``;
   }
 
-  private pausedDebuggers(session: Session): string | null {
-    const paused = [...session.tabs].filter(
-      (tabId) => this.states.get(tabId)?.cdp?.paused,
-    );
+  private pausedDebuggers(session: TaskSession): string | null {
+    const paused = session.ownership
+      .tabIds()
+      .filter((tabId) => this.states.get(tabId)?.cdp?.paused);
     if (!paused.length) return null;
     return `⏸ The debugger is paused in tab ${paused.join(", ")}; the page is frozen until \`cdp Debugger.resume\``;
   }
 }
 
-/** The URL without its origin when the origin didn't change */
 function shortUrl(url: string, previous: string) {
   try {
     const next = new URL(url);
@@ -891,9 +2330,6 @@ function shortUrl(url: string, previous: string) {
   return url;
 }
 
-type TabLock = { tabId: number | null; release: (() => void) | null };
-
-/** How long a step may run: `--timeout` or the command's own time plus headroom, at least the default */
 function stepTimeout(def: CommandDef, args: ParsedArgs): number {
   const flag = args.flags.timeout;
   const fromFlag = typeof flag === "string" ? Number(flag) : NaN;
@@ -912,83 +2348,26 @@ function formatSeconds(ms: number) {
   return `${Math.round(ms / 100) / 10} s`;
 }
 
-/** A command line that parsed: its command, arguments and what its `✓` or `✗` line echoes */
-type CheckedLine = CommandLine & {
-  def: CommandDef;
-  args: ParsedArgs;
-  echo: string;
-};
+const PERSISTENT_CDP_OVERRIDE_PATTERNS = [
+  /^Fetch\./,
+  /^Emulation\.set(DeviceMetricsOverride|GeolocationOverride|EmulatedMedia|CPUThrottlingRate|TimezoneOverride|LocaleOverride|TouchEmulationEnabled|ScriptExecutionDisabled|IdleOverride|UserAgentOverride)$/,
+  /^Network\.(emulateNetworkConditions|overrideNetworkState|setExtraHTTPHeaders|setBlockedURLs|setCacheDisabled|setBypassServiceWorker)$/,
+  /^Page\.(setBypassCSP|setDownloadBehavior|addScriptToEvaluateOnNewDocument)$/,
+  /^DOM\.setBreakpoint|^DOMDebugger\./,
+  /^Debugger\.set(PauseOnExceptions|Breakpoint)/,
+];
 
-/** Checks what a line can get wrong without a page (the command, its capability, quoting, flags, the number of arguments). Returns the line's `✗` line when it fails */
-function checkLine(
-  line: CommandLine,
-  capabilities: readonly string[],
-): CheckedLine | string {
-  const name = commandName(line.source);
-  const def = COMMANDS_BY_NAME.get(name);
-  // Until the line parses, commands that take typed text echo only their name
-  let echo = !def || def.echo ? name : truncate(line.source, ECHO_MAX);
-  try {
-    if (!def) {
-      throw new StepError(
-        `Unknown command ${name}. Commands: ${availableCommands(capabilities)
-          .map((c) => c.name)
-          .join(", ")}`,
-      );
+function hasActiveCdpState(cdp: TabState["cdp"]): boolean {
+  if (!cdp) return false;
+  if (cdp.paused || cdp.subscribed.size > 0) return true;
+  for (const method of cdp.used) {
+    if (PERSISTENT_CDP_OVERRIDE_PATTERNS.some((re) => re.test(method))) {
+      return true;
     }
-    if (def.capability && !capabilities.includes(def.capability)) {
-      throw new StepError(
-        `\`${def.name}\` is off. Start @browsermcp/mcp with \`--caps ${def.capability}\` to turn it on`,
-      );
-    }
-    const tokens = tokenize(line.source).slice(1);
-    if (def.echo) echo = truncate(def.echo(lenientArgs(tokens)), ECHO_MAX);
-    const args = parseArgs(name, tokens, def.flags ?? {});
-    if (def.echo) echo = truncate(def.echo(args), ECHO_MAX);
-    checkArgCount(def, args);
-    return { ...line, def, args, echo };
-  } catch (error) {
-    return `✗ step ${line.step}: ${echo} — ${errorMessage(error)}`;
   }
-}
-
-/** Flags and positional arguments without checking them, for echoing an invalid line */
-function lenientArgs(tokens: Token[]): ParsedArgs {
-  const isFlag = (token: Token) => !token.quoted && token.text.startsWith("-");
-  return {
-    positional: tokens.filter((token) => !isFlag(token)),
-    flags: Object.fromEntries(
-      tokens
-        .filter(isFlag)
-        .map((token) => [token.text.replace(/^-+/, ""), true as const]),
-    ),
-  };
-}
-
-function checkArgCount(def: CommandDef, args: ParsedArgs) {
-  const max = def.maxArgs ?? 0;
-  const count = args.positional.length;
-  if (count <= max) return;
-  throw new StepError(
-    `${def.name} takes ${max === 0 ? "no arguments" : `at most ${max} argument${max > 1 ? "s" : ""}`}, got ${count}. Quote text with spaces in double quotes; run \`help ${def.name}\``,
-  );
-}
-
-function notRun(step: number, total: number, reason?: string): string[] {
-  if (step >= total) return [];
-  const range =
-    step + 1 === total ? `Step ${total}` : `Steps ${step + 1}–${total}`;
-  return [`${range} not run${reason ? ` (${reason})` : ""}`];
+  return false;
 }
 
 function dialogLabel(dialog: Dialog) {
-  return `${dialog.type()} dialog ${JSON.stringify(truncate(dialog.message(), 200))}`;
-}
-
-function truncate(text: string, max: number) {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-}
-
-function errorResult(text: string): CallToolResult {
-  return { content: [{ type: "text", text }], isError: true };
+  return `${dialog.type()} dialog ${JSON.stringify(truncateLine(dialog.message(), 200))}`;
 }

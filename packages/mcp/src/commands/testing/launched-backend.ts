@@ -1,5 +1,7 @@
 /**
- * A `BrowserBackend` over a plainly launched headless Chromium, for the engine's tests and the eval: no extension and no relay. Playwright connects over CDP (as the daemon does through the relay), tabs get synthetic IDs, and groups, sharing and pausing are recorded in memory and set by the test.
+ * A `BrowserBackend` over a plainly launched headless Chromium, for the engine's tests and the eval:
+ * no extension and no relay. Playwright connects over CDP, tabs get synthetic IDs, and groups,
+ * ownership origins, cleanup policies, and pausing are tracked in memory.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -13,24 +15,36 @@ import {
   type Page,
 } from "playwright-core";
 
+import { DEFAULT_CLEANUP_ACTION } from "@browsermcp/protocol";
+
 import type {
-  AppInfo,
   BackendEvents,
   BackendTab,
   BrowserBackend,
   BrowserSummary,
+  CleanupPolicy,
+  CleanupReason,
+  ProtectTabResult,
+  ReleaseTabDebuggerResult,
+  SessionCleanupAction,
+  SessionGroupInfo,
+  TabOrigin,
 } from "@/contracts";
 
 type Tab = {
   page: Page;
   title: string;
-  appId?: string;
+  sessionId?: string;
+  origin?: TabOrigin;
   pinned: boolean;
 };
 
 export type LaunchOptions = {
   /** Browser zoom for every page, e.g. 1.25 (Chrome's default zoom preference) */
   zoom?: number;
+  instanceId?: string;
+  label?: string;
+  cleanupPolicy?: CleanupPolicy;
 };
 
 export class LaunchedBackend implements BrowserBackend {
@@ -38,10 +52,21 @@ export class LaunchedBackend implements BrowserBackend {
   paused = false;
   /** What `unavailableReason()` returns; tests set it */
   unavailable: string | null = null;
-  /** How late `tabOpened` comes, as the extension's does when it first moves a popup into a window and groups the tab; tests set it */
+  /** How late `tabOpened` comes; tests set it */
   tabOpenedDelayMs = 0;
+  cleanupPolicy?: CleanupPolicy;
+  readonly instanceId: string;
+  readonly label: string;
   readonly claimed = new Set<number>();
+  readonly protectedTabs = new Set<number>();
+  readonly debuggerReleases: Array<{ tabId: number; reason?: string }> = [];
   readonly activity: string[] = [];
+  readonly cleanupCalls: Array<{
+    browser: string;
+    sessionId: string;
+    reason: CleanupReason;
+    action?: SessionCleanupAction;
+  }> = [];
   private tabsById = new Map<number, Tab>();
   private nextTabId = 1;
   private listeners = new Map<string, Set<(data: unknown) => void>>();
@@ -53,7 +78,12 @@ export class LaunchedBackend implements BrowserBackend {
     private browser: Browser,
     private context: BrowserContext,
     private userDataDir: string,
+    options: LaunchOptions,
   ) {
+    this.instanceId = options.instanceId ?? "instance-testb1";
+    this.label = options.label ?? "Chrome";
+    this.cleanupPolicy = options.cleanupPolicy;
+
     context.on("page", async (page) => {
       if (this.expecting > 0) return;
       const tabId = this.add(page);
@@ -61,6 +91,11 @@ export class LaunchedBackend implements BrowserBackend {
       const opener = [...this.tabsById].find(
         ([, tab]) => tab.page === openerPage,
       )?.[0];
+      const openerOrigin: TabOrigin =
+        opener !== undefined && this.tabsById.get(opener)?.origin === "ai"
+          ? "ai"
+          : "user";
+      this.tab(tabId).origin = openerOrigin;
       if (this.tabOpenedDelayMs) {
         await new Promise((resolve) =>
           setTimeout(resolve, this.tabOpenedDelayMs),
@@ -70,6 +105,7 @@ export class LaunchedBackend implements BrowserBackend {
         tabId,
         openerTabId: opener ?? -1,
         url: page.url(),
+        origin: openerOrigin,
       });
     });
   }
@@ -93,7 +129,6 @@ export class LaunchedBackend implements BrowserBackend {
       `--user-data-dir=${userDataDir}`,
       "--no-first-run",
       "--no-default-browser-check",
-      // On a Mac, a Chromium new to the machine waits on the Keychain for its cookie key (loading no page meanwhile) and prompts the user; this profile's logins are test-only
       "--use-mock-keychain",
       "--no-proxy-server",
       "--window-size=1280,800",
@@ -117,7 +152,13 @@ export class LaunchedBackend implements BrowserBackend {
     });
     const browser = await chromium.connectOverCDP(wsEndpoint);
     const context = browser.contexts()[0];
-    const backend = new LaunchedBackend(child, browser, context, userDataDir);
+    const backend = new LaunchedBackend(
+      child,
+      browser,
+      context,
+      userDataDir,
+      options,
+    );
     for (const page of context.pages()) backend.add(page);
     return backend;
   }
@@ -152,6 +193,7 @@ export class LaunchedBackend implements BrowserBackend {
     try {
       const page = await this.context.newPage();
       const tabId = this.add(page);
+      this.tab(tabId).origin = "user";
       await page.goto(url);
       this.tab(tabId).title = await page.title();
       return tabId;
@@ -160,10 +202,12 @@ export class LaunchedBackend implements BrowserBackend {
     }
   }
 
-  /** The user drags a tab into an app's group (or out with `null`) */
-  assign(tabId: number, appId: string | null) {
-    this.tab(tabId).appId = appId ?? undefined;
-    this.emit("tabAssigned", { tabId, appId });
+  /** The user drags a tab into a session's group (or out with `null`) */
+  assign(tabId: number, sessionId: string | null) {
+    const tab = this.tab(tabId);
+    tab.sessionId = sessionId ?? undefined;
+    tab.origin = sessionId ? "user" : undefined;
+    this.emit("tabAssigned", { tabId, sessionId });
   }
 
   setPaused(paused: boolean) {
@@ -181,8 +225,12 @@ export class LaunchedBackend implements BrowserBackend {
     return this.tab(tabId).page;
   }
 
-  appOf(tabId: number): string | undefined {
-    return this.tabsById.get(tabId)?.appId;
+  sessionOf(tabId: number): string | undefined {
+    return this.tabsById.get(tabId)?.sessionId;
+  }
+
+  originOf(tabId: number): TabOrigin | undefined {
+    return this.tabsById.get(tabId)?.origin;
   }
 
   async close() {
@@ -203,12 +251,12 @@ export class LaunchedBackend implements BrowserBackend {
     return this.unavailable;
   }
 
-  /** One browser, `b1` */
   browsers(): BrowserSummary[] {
     return [
       {
         id: "b1",
-        label: "Chrome",
+        instanceId: this.instanceId,
+        label: this.label,
         connected: true,
         pairing: "paired",
         paused: this.paused,
@@ -216,6 +264,8 @@ export class LaunchedBackend implements BrowserBackend {
         connectedAt: 0,
         usable: !this.paused,
         default: true,
+        isDefault: true,
+        ...(this.cleanupPolicy ? { cleanupPolicy: this.cleanupPolicy } : {}),
       },
     ];
   }
@@ -231,23 +281,33 @@ export class LaunchedBackend implements BrowserBackend {
   tabs(): BackendTab[] {
     return [...this.tabsById].map(([tabId, tab]) => ({
       browser: "b1",
+      instanceId: this.instanceId,
       tabId,
       windowId: 1,
       url: tab.page.url(),
       title: tab.title,
       active: false,
       pinned: tab.pinned,
-      appId: tab.appId,
+      sessionId: tab.sessionId,
+      origin: tab.origin,
       attached: this.claimed.has(tabId),
     }));
   }
 
-  async createTab({ url, app }: { url?: string; app: AppInfo }) {
+  async createTab({
+    url,
+    session,
+  }: {
+    url?: string;
+    session: SessionGroupInfo;
+  }) {
     this.expecting++;
     try {
       const page = await this.context.newPage();
       const tabId = this.add(page);
-      this.tab(tabId).appId = app.id;
+      const tab = this.tab(tabId);
+      tab.sessionId = session.id;
+      tab.origin = "ai";
       if (url) await page.goto(url, { waitUntil: "commit" });
       this.emitState();
       return tabId;
@@ -264,12 +324,53 @@ export class LaunchedBackend implements BrowserBackend {
     await this.tab(tabId).page.bringToFront();
   }
 
-  async groupTab(tabId: number, app: AppInfo | null) {
-    this.tab(tabId).appId = app?.id;
+  async groupTab(
+    tabId: number,
+    session: SessionGroupInfo | null,
+    origin?: TabOrigin,
+  ) {
+    const tab = this.tab(tabId);
+    tab.sessionId = session?.id;
+    if (!session) {
+      tab.origin = undefined;
+    } else if (tab.origin !== "user") {
+      tab.origin = origin ?? tab.origin ?? "user";
+    }
   }
 
-  noteActivity(appId: string) {
-    this.activity.push(appId);
+  noteActivity(sessionId: string) {
+    this.activity.push(sessionId);
+  }
+
+  async cleanupSession(options: {
+    browser: string;
+    sessionId: string;
+    reason: CleanupReason;
+    action?: SessionCleanupAction;
+  }): Promise<{ closedTabIds: number[]; ungroupedTabIds: number[] }> {
+    this.cleanupCalls.push(options);
+    const effective =
+      options.action ??
+      this.cleanupPolicy?.onSessionEnd ??
+      DEFAULT_CLEANUP_ACTION;
+    const closedTabIds: number[] = [];
+    const ungroupedTabIds: number[] = [];
+
+    for (const [tabId, tab] of Array.from(this.tabsById.entries())) {
+      if (tab.sessionId !== options.sessionId) continue;
+      if (effective === "keep") continue;
+      if (effective === "close-ai-tabs" && tab.origin === "ai") {
+        await this.closeTab(tabId);
+        closedTabIds.push(tabId);
+      } else {
+        tab.sessionId = undefined;
+        tab.origin = undefined;
+        ungroupedTabIds.push(tabId);
+      }
+    }
+
+    this.emitState();
+    return { closedTabIds, ungroupedTabIds };
   }
 
   async page(tabId: number): Promise<Page> {
@@ -284,6 +385,32 @@ export class LaunchedBackend implements BrowserBackend {
 
   async release(tabId: number) {
     this.claimed.delete(tabId);
+  }
+
+  async releaseTabDebugger(
+    tabId: number,
+    options?: { reason?: string },
+  ): Promise<ReleaseTabDebuggerResult> {
+    const detached = this.claimed.delete(tabId);
+    this.debuggerReleases.push({ tabId, reason: options?.reason });
+    return { tabId, detached };
+  }
+
+  async protectTab(
+    tabId: number,
+    options?: { autoDiscardable?: boolean },
+  ): Promise<ProtectTabResult> {
+    const autoDiscardable = options?.autoDiscardable ?? false;
+    if (!autoDiscardable) this.protectedTabs.add(tabId);
+    else this.protectedTabs.delete(tabId);
+    return {
+      tabId,
+      autoDiscardable,
+      discarded: false,
+      frozen: false,
+      active: false,
+      windowState: "normal",
+    };
   }
 
   isClaimed(tabId: number) {

@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   afterAll,
   afterEach,
@@ -12,8 +15,10 @@ import {
 
 import {
   NO_EXTENSION_MESSAGE,
+  RELAY_PROTOCOL_VERSION,
   RelayCloseCode,
   createBrowserId,
+  createInstanceId,
   RelayUpdateReason,
   pairingRequiredMessage,
 } from "@browsermcp/protocol";
@@ -24,6 +29,7 @@ import {
   browserDisconnectedMessage,
   noSuchTabMessage,
   PAUSED_MESSAGE,
+  RECONNECTING_MESSAGE,
   rejectedExtensionMessage,
   TAB_DETACHED_MESSAGE,
   tooManyBrowsersReason,
@@ -94,6 +100,8 @@ describe("RelayBackend", () => {
   });
 
   it("says no browser is connected until an extension connects", async () => {
+    await relay.close();
+    relay = await startTestBackend({ reconnectGraceMs: 100 });
     expect(relay.backend.connected).toBe(false);
     expect(relay.backend.unavailableReason()).toBe(NO_EXTENSION_MESSAGE);
     await expect(relay.backend.page(1)).rejects.toThrow(NO_EXTENSION_MESSAGE);
@@ -108,10 +116,130 @@ describe("RelayBackend", () => {
     expect(connections).toEqual([true]);
   });
 
+  it("waits for the extension's first state instead of asking for Allow (PR #228)", async () => {
+    // The extension sends `hello` with `pairing: "pending"` and its real state 500ms later
+    await connect({ firstStateDelayMs: 500 });
+    const tabId = await relay.backend.createTab({
+      url: "about:blank",
+      session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
+    });
+    expect(tabId).toBeGreaterThan(0);
+    expect(relay.backend.unavailableReason()).toBeNull();
+  });
+
+  it("says the browser is reconnecting right after it disconnects", async () => {
+    const extension = await connect();
+    await extension.close();
+    await vi.waitUntil(() => !relay.backend.connected);
+    expect(relay.backend.unavailableReason()).toBe(RECONNECTING_MESSAGE);
+  });
+
+  it("supports bidirectional application-level ping/pong and closes silent dead extensions", async () => {
+    await relay.close();
+    relay = await startTestBackend({
+      pingIntervalMs: 150,
+      pingTimeoutMs: 80,
+      silenceTimeoutMs: 350,
+    });
+    const extension = await connect();
+
+    // Extension-initiated application ping (with and without id) gets immediate pong back
+    extension.sendPing(42, 123456);
+    extension.sendPing(undefined, 999);
+    await vi.waitUntil(() => extension.receivedPongs.length >= 2);
+    expect(extension.receivedPongs[0]).toEqual({
+      type: "pong",
+      id: 42,
+      ts: 123456,
+    });
+    expect(extension.receivedPongs[1]).toEqual({ type: "pong", ts: 999 });
+
+    // Optional pong.id from extension is handled safely without crashing
+    extension.postRaw({ type: "pong", ts: Date.now() });
+
+    // Stop answering -> daemon closes the silent connection after silenceTimeoutMs
+    extension.answering = false;
+    await expect(extension.closed).resolves.toBeDefined();
+    await vi.waitUntil(() => !relay.backend.connected);
+  });
+
+  it("implements nativeCaptureVisibleTab, protectTab, releaseTabDebugger, and getDiagnostics without triggering unnecessary attach", async () => {
+    const instanceId = createInstanceId();
+    const extension = await connect({
+      instanceId,
+      onNativeCaptureVisibleTab: async ({ format }) => ({
+        ok: true,
+        data: Buffer.from("fake-png").toString("base64"),
+        mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
+        dpr: 2,
+        width: 800,
+        height: 600,
+      }),
+    });
+    const tabId = await extension.openTab("about:blank");
+    await vi.waitUntil(() =>
+      relay.backend.tabs().some((tab) => tab.tabId === tabId),
+    );
+
+    // 1. nativeCaptureVisibleTab never calls attach
+    const shot = await relay.backend.nativeCaptureVisibleTab(tabId, {
+      format: "png",
+    });
+    expect(shot).toMatchObject({
+      ok: true,
+      mimeType: "image/png",
+      dpr: 2,
+      width: 800,
+      height: 600,
+    });
+    expect(extension.requests.some((r) => r.method === "attach")).toBe(false);
+
+    // 2. protectTab never calls attach
+    const protectedInfo = await relay.backend.protectTab(tabId, {
+      autoDiscardable: false,
+    });
+    expect(protectedInfo).toMatchObject({
+      tabId,
+      autoDiscardable: false,
+      windowState: "normal",
+    });
+    expect(extension.requests.some((r) => r.method === "attach")).toBe(false);
+
+    // 3. Attach via page(), then releaseTabDebugger drops local bridge/Playwright cache & detaches cleanly
+    const firstPage = await relay.backend.page(tabId);
+    expect(relay.backend.isClaimed(tabId)).toBe(true);
+    expect(relay.backend.attachedTabs().map((t) => t.tabId)).toContain(tabId);
+
+    const releasedRes = await relay.backend.releaseTabDebugger(tabId, {
+      reason: "idle-auto-detach",
+    });
+    expect(releasedRes).toEqual({ tabId, detached: true });
+    expect(relay.backend.isClaimed(tabId)).toBe(false);
+    await vi.waitUntil(() => firstPage.isClosed());
+
+    // Tab stays open and can be re-claimed cleanly
+    const secondPage = await relay.backend.page(tabId);
+    expect(secondPage).not.toBe(firstPage);
+
+    // 4. getDiagnostics pulls ring-buffer events
+    const diagnostics = await relay.backend.getDiagnostics({ maxEvents: 10 });
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({
+      instanceId,
+      connected: true,
+      diagnostics: expect.objectContaining({
+        instanceId,
+        recentEvents: expect.arrayContaining([
+          expect.objectContaining({ type: "debugger_released" }),
+        ]),
+      }),
+    });
+  });
+
   it("signs the extension's challenge with its key (verified with WebCrypto)", async () => {
     const extension = await connect();
     expect(await extension.verifyWelcome()).toBe(true);
-    expect(extension.welcome.protocol).toBe(1);
+    expect(extension.welcome.protocol).toBe(RELAY_PROTOCOL_VERSION);
   });
 
   it("signs the port it listens on, so a challenge relayed from another port fails verification", async () => {
@@ -209,7 +337,7 @@ describe("RelayBackend", () => {
   });
 
   it("closes an extension with an unsupported protocol and says to update it", async () => {
-    await expect(connect({ protocol: 0 })).rejects.toThrow(
+    await expect(connect({ protocol: 1 })).rejects.toThrow(
       `Closed ${RelayCloseCode.unsupportedProtocol} ${RelayUpdateReason.updateExtension}`,
     );
     expect(relay.backend.unavailableReason()).toBe(UPDATE_EXTENSION_MESSAGE);
@@ -328,7 +456,7 @@ describe("RelayBackend", () => {
     // The real extension sends `state` 100 ms after a change, after answering `createTab`
     await connect({ stateDelayMs: 150 });
     const tabId = await relay.backend.createTab({
-      app: { id: "claude-code", name: "Claude Code" },
+      session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
     });
     expect(relay.backend.tabs().map((tab) => tab.tabId)).toContain(tabId);
   });
@@ -336,30 +464,63 @@ describe("RelayBackend", () => {
   it("returns from closing a tab once the extension no longer reports it", async () => {
     await connect({ stateDelayMs: 150 });
     const tabId = await relay.backend.createTab({
-      app: { id: "claude-code", name: "Claude Code" },
+      session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
     });
     await relay.backend.closeTab(tabId);
     expect(relay.backend.tabs().map((tab) => tab.tabId)).not.toContain(tabId);
   });
 
-  it("forwards tab events and requests", async () => {
-    const extension = await connect();
+  it("forwards tab events, cleanupSession, and requests", async () => {
+    const instanceId = createInstanceId();
+    const extension = await connect({
+      instanceId,
+      cleanupPolicy: { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 15 },
+    });
+    await vi.waitUntil(
+      () => relay.backend.browsers()[0]?.cleanupPolicy !== undefined,
+    );
+    expect(relay.backend.browsers()[0]).toMatchObject({
+      instanceId,
+      cleanupPolicy: { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 15 },
+    });
+
     const assigned: BackendEvents["tabAssigned"][] = [];
     relay.backend.on("tabAssigned", (event) => assigned.push(event));
-    const tabId = [...extension.tabs.keys()][0]!;
-    extension.assign(tabId, "cursor");
+    const userTabId = [...extension.tabs.keys()][0]!;
+    extension.assign(userTabId, "task-2");
     await vi.waitUntil(() => assigned.length === 1);
-    expect(assigned[0]).toEqual({ tabId, appId: "cursor" });
+    expect(assigned[0]).toEqual({ tabId: userTabId, sessionId: "task-2" });
 
-    await relay.backend.groupTab(tabId, {
-      id: "claude-code",
-      name: "Claude Code",
+    await relay.backend.groupTab(
+      userTabId,
+      { id: "task-1", name: "task-1" },
+      "user",
+    );
+    expect(extension.tabs.get(userTabId)?.groupSessionId).toBe("task-1");
+    expect(extension.tabs.get(userTabId)?.origin).toBe("user");
+
+    const aiTabId = await relay.backend.createTab({
+      session: { id: "task-1", name: "task-1" },
     });
-    expect(extension.tabs.get(tabId)?.appId).toBe("claude-code");
-    relay.backend.noteActivity("claude-code");
+    expect(extension.tabs.get(aiTabId)?.origin).toBe("ai");
+
+    relay.backend.noteActivity("task-1");
     await vi.waitUntil(() =>
       extension.requests.some((request) => request.method === "activity"),
     );
+
+    const cleanupResult = await relay.backend.cleanupSession({
+      browser: instanceId,
+      sessionId: "task-1",
+      reason: "ended",
+    });
+    expect(cleanupResult).toEqual({
+      closedTabIds: [aiTabId],
+      ungroupedTabIds: [userTabId],
+    });
+    expect(extension.tabs.has(aiTabId)).toBe(false);
+    expect(extension.tabs.has(userTabId)).toBe(true);
+    expect(extension.tabs.get(userTabId)?.groupSessionId).toBeUndefined();
   });
 });
 
@@ -367,7 +528,7 @@ describe("RelayBackend with several browsers", () => {
   /** Reconnecting and reporting state can take a while when every test file runs at once */
   const waitUntil = <T>(check: () => T) =>
     vi.waitUntil(check, { timeout: 5000 });
-  const app = { id: "claude-code", name: "Claude Code" };
+  const session = { id: "task-1", name: "task-1", clientName: "Claude Code" };
 
   /** Two browsers (separate processes, so their Chrome tab IDs collide), each with a tab of its own */
   async function connectTwo(
@@ -491,6 +652,8 @@ describe("RelayBackend with several browsers", () => {
   });
 
   it("puts a browser that reconnects with its browserId back in its slot, with its tab IDs", async () => {
+    await relay.close();
+    relay = await startTestBackend({ reconnectGraceMs: 100 });
     const browserId = createBrowserId();
     const { second, firstId, secondId } = await connectTwo({
       first: { browserId: createBrowserId() },
@@ -599,7 +762,7 @@ describe("RelayBackend with several browsers", () => {
     );
     await expect(relay.backend.page(firstId)).resolves.toBeDefined();
     // New tabs open in the browser that isn't paused
-    const tabId = await relay.backend.createTab({ app });
+    const tabId = await relay.backend.createTab({ session });
     expect(
       relay.backend.tabs().find((tab) => tab.tabId === tabId)?.browser,
     ).toBe("b1");
@@ -609,12 +772,12 @@ describe("RelayBackend with several browsers", () => {
     const { first, second } = await connectTwo();
     const browserOf = (tabId: number) =>
       relay.backend.tabs().find((tab) => tab.tabId === tabId)?.browser;
-    expect(browserOf(await relay.backend.createTab({ app }))).toBe("b2");
+    expect(browserOf(await relay.backend.createTab({ session }))).toBe("b2");
     first.focus();
     await waitUntil(() => !!relay.backend.browsers()[0]!.lastFocusedAt);
-    expect(browserOf(await relay.backend.createTab({ app }))).toBe("b1");
+    expect(browserOf(await relay.backend.createTab({ session }))).toBe("b1");
     expect(
-      browserOf(await relay.backend.createTab({ app, browser: "b2" })),
+      browserOf(await relay.backend.createTab({ session, browser: "b2" })),
     ).toBe("b2");
     second.focus();
     await waitUntil(
@@ -622,7 +785,7 @@ describe("RelayBackend with several browsers", () => {
         relay.backend.browsers()[1]!.lastFocusedAt! >
         relay.backend.browsers()[0]!.lastFocusedAt!,
     );
-    expect(browserOf(await relay.backend.createTab({ app }))).toBe("b2");
+    expect(browserOf(await relay.backend.createTab({ session }))).toBe("b2");
   });
 
   it("releases only the disconnecting browser's tabs, and waits for a browser expected back", async () => {
@@ -655,9 +818,9 @@ describe("RelayBackend with several browsers", () => {
     const { first, second } = await connectTwo();
     const activity = (extension: FakeExtension) =>
       extension.requests.filter((r) => r.method === "activity").length;
-    relay.backend.noteActivity("claude-code", "b1");
+    relay.backend.noteActivity("task-1", "b1");
     await waitUntil(() => activity(first) === 1);
-    relay.backend.noteActivity("claude-code");
+    relay.backend.noteActivity("task-1");
     await waitUntil(() => activity(second) === 1);
     expect(activity(first)).toBe(1);
   });
@@ -718,5 +881,302 @@ describe("RelayBackend with several browsers", () => {
     await expect(
       relay.backend.activateTab([...first.tabs.keys()][0]!),
     ).resolves.toBeUndefined();
+  });
+
+  it("matches reconnecting browsers by instanceId, refuses duplicate live instanceId, and resolves findBrowser by priority", async () => {
+    await relay.close();
+    relay = await startTestBackend({ pingTimeoutMs: 300 });
+    const instance1 = createInstanceId();
+    const instance2 = createInstanceId();
+    const { second, secondId } = await connectTwo({
+      first: { instanceId: instance1, label: "b2" },
+      second: { instanceId: instance2, label: "Work" },
+    });
+    expect(
+      relay.backend.browsers().map((b) => ({
+        id: b.id,
+        instanceId: b.instanceId,
+        label: b.label,
+      })),
+    ).toEqual([
+      { id: "b1", instanceId: instance1, label: "b2" },
+      { id: "b2", instanceId: instance2, label: "Work" },
+    ]);
+    expect(relay.backend.tabs().every((t) => Boolean(t.instanceId))).toBe(true);
+
+    // findBrowser priority: exact instanceId > slot id > case-insensitive label
+    expect(relay.backend.findBrowser(instance2)?.id).toBe("b2");
+    expect(relay.backend.findBrowser("b2")?.id).toBe("b2");
+    expect(relay.backend.findBrowser("work")?.id).toBe("b2");
+
+    // Duplicate live instanceId is refused with anotherBrowser
+    const dup = await connect({
+      chromium: chromium2,
+      windowId: 9,
+      instanceId: instance1,
+    });
+    expect(await dup.closed).toMatchObject({
+      code: RelayCloseCode.anotherBrowser,
+    });
+
+    // Disconnect and reconnect second browser with instanceId (even on different windowId & browserId)
+    await second.disconnect();
+    await waitUntil(() => !relay.backend.browsers()[1]!.connected);
+    await connect({
+      chromium: chromium2,
+      windowId: 99,
+      instanceId: instance2,
+      browserId: createBrowserId(),
+    });
+    await waitUntil(() => relay.backend.browsers()[1]!.connected);
+    expect(relay.backend.browsers()).toHaveLength(2);
+    await waitUntil(() =>
+      relay.backend.tabs().some((tab) => tab.tabId === secondId),
+    );
+  });
+
+  it("tracks stateReceived independently per BrowserSlot so a second reconnecting browser is not misreported as Click Allow", async () => {
+    const instance1 = createInstanceId();
+    const instance2 = createInstanceId();
+    const { second } = await connectTwo({
+      first: { instanceId: instance1, label: "Primary" },
+      second: { instanceId: instance2, label: "Secondary" },
+    });
+
+    await second.disconnect();
+    await waitUntil(() => !relay.backend.browsers()[1]!.connected);
+
+    // Browser 2 reconnects with a delayed first `state` while Browser 1 already has `stateReceived === true`
+    await connect({
+      chromium: chromium2,
+      windowId: 2,
+      instanceId: instance2,
+      label: "Secondary",
+      firstStateDelayMs: 500,
+    });
+
+    // Targeting browser 2 must wait for browser 2's own `stateReceived` instead of failing immediately with `Click Allow`
+    const tabId = await relay.backend.createTab({
+      url: "about:blank",
+      session,
+      browser: instance2,
+    });
+    expect(
+      relay.backend.tabs().find((tab) => tab.tabId === tabId)?.instanceId,
+    ).toBe(instance2);
+  });
+
+  it("enforces globally unique default instance with atomic persistence, real-time broadcasts, and offline fallback", async () => {
+    const tmpHome = mkdtempSync(path.join(tmpdir(), "browsermcp-def-inst-"));
+    const defaultInstanceFile = path.join(tmpHome, "default-instance.json");
+    try {
+      await relay.close();
+      relay = await startTestBackend({ defaultInstanceFile });
+      const instanceA = createInstanceId();
+      const instanceB = createInstanceId();
+      const { first, second } = await connectTwo({
+        first: { instanceId: instanceA, label: "Profile A" },
+        second: { instanceId: instanceB, label: "Profile B" },
+      });
+
+      // Initially no persisted default
+      expect(relay.backend.getDefaultInstance().instanceId).toBeNull();
+      expect(relay.backend.resolveDefaultBrowser()?.source).toBe("fallback");
+
+      // Extension A requests to become global default -> both extensions receive broadcast
+      first.setDefaultInstance(instanceA);
+      await waitUntil(
+        () => relay.backend.getDefaultInstance().instanceId === instanceA,
+      );
+      await waitUntil(
+        () =>
+          first.defaultInstance?.defaultInstanceId === instanceA &&
+          second.defaultInstance?.defaultInstanceId === instanceA,
+      );
+      expect(
+        relay.backend.browsers().map((b) => ({
+          instanceId: b.instanceId,
+          isDefault: b.isDefault,
+          default: b.default,
+        })),
+      ).toEqual([
+        { instanceId: instanceA, isDefault: true, default: true },
+        { instanceId: instanceB, isDefault: false, default: false },
+      ]);
+      expect(relay.backend.resolveDefaultBrowser()).toMatchObject({
+        instanceId: instanceA,
+        source: "default",
+      });
+
+      // Switching default to B from extension B cancels A atomically and broadcasts to all
+      second.setDefaultInstance(instanceB);
+      await waitUntil(
+        () => relay.backend.getDefaultInstance().instanceId === instanceB,
+      );
+      await waitUntil(
+        () =>
+          first.defaultInstance?.defaultInstanceId === instanceB &&
+          second.defaultInstance?.defaultInstanceId === instanceB,
+      );
+      expect(
+        relay.backend.browsers().map((b) => ({
+          instanceId: b.instanceId,
+          isDefault: b.isDefault,
+        })),
+      ).toEqual([
+        { instanceId: instanceA, isDefault: false },
+        { instanceId: instanceB, isDefault: true },
+      ]);
+
+      // Renaming B broadcasts updated defaultBrowserName to all connected extensions
+      second.setLabel("Work Main");
+      await waitUntil(
+        () => first.defaultInstance?.defaultBrowserName === "Work Main",
+      );
+
+      // Disconnecting B retains the persisted default but falls back to A with offlineDefaultInstanceId
+      await second.disconnect();
+      await waitUntil(() => !relay.backend.browsers()[1]!.connected);
+      expect(relay.backend.getDefaultInstance()).toMatchObject({
+        instanceId: instanceB,
+        online: false,
+      });
+      expect(relay.backend.resolveDefaultBrowser()).toMatchObject({
+        instanceId: instanceA,
+        source: "fallback",
+        offlineDefaultInstanceId: instanceB,
+      });
+
+      // Restarting RelayBackend reloads default-instance.json and syncs via welcome.defaultInstance
+      await first.close();
+      extensions.length = 0;
+      await relay.close();
+      relay = await startTestBackend({ defaultInstanceFile });
+      expect(relay.backend.getDefaultInstance().instanceId).toBe(instanceB);
+
+      const reconnectedA = await connect({
+        windowId: 1,
+        instanceId: instanceA,
+        label: "Profile A",
+      });
+      await waitUntil(
+        () => reconnectedA.defaultInstance?.defaultInstanceId === instanceB,
+      );
+      expect(reconnectedA.defaultInstance?.defaultOnline).toBe(false);
+      expect(relay.backend.resolveDefaultBrowser()).toMatchObject({
+        instanceId: instanceA,
+        source: "fallback",
+        offlineDefaultInstanceId: instanceB,
+      });
+
+      const reconnectedB = await connect({
+        chromium: chromium2,
+        windowId: 2,
+        instanceId: instanceB,
+        label: "Work Main",
+      });
+      await waitUntil(
+        () =>
+          reconnectedA.defaultInstance?.defaultOnline === true &&
+          reconnectedB.defaultInstance?.defaultInstanceId === instanceB,
+      );
+      expect(relay.backend.resolveDefaultBrowser()).toMatchObject({
+        instanceId: instanceB,
+        source: "default",
+      });
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back chrome.debugger claim when page() times out waiting for Playwright Page", async () => {
+    await relay.close();
+    relay = await startTestBackend({ pageTimeoutMs: 120 });
+    const extension = await connect();
+    const tabId = await extension.openTab("about:blank");
+    const currentSlot = slot() as unknown as {
+      identify(page: unknown): Promise<void>;
+    };
+    currentSlot.identify = async () => {};
+
+    await expect(relay.backend.page(tabId)).rejects.toThrow(
+      "didn't become ready",
+    );
+    expect(relay.backend.isClaimed(tabId)).toBe(false);
+    expect(extension.requests.some((r) => r.method === "detach")).toBe(true);
+    await vi.waitUntil(() => relay.backend.attachedTabs().length === 0);
+  });
+
+  it("closes idle Playwright CDP connection after all tabs are released and lazily reconnects cleanly", async () => {
+    await relay.close();
+    relay = await startTestBackend({ browserIdleCloseMs: 120 });
+    const extension = await connect();
+    const tabId = await extension.openTab("data:text/html,<title>Idle</title>");
+
+    const firstPage = await relay.backend.page(tabId);
+    expect(slot().hasBrowser).toBe(true);
+    expect(await firstPage.title()).toBe("Idle");
+
+    await relay.backend.release(tabId);
+    await vi.waitUntil(() => !slot().hasBrowser, { timeout: 3000 });
+    expect(slot().hasBrowser).toBe(false);
+
+    // Next CDP demand lazily creates a fresh Playwright connection without 1008 collisions
+    const secondPage = await relay.backend.page(tabId);
+    expect(slot().hasBrowser).toBe(true);
+    expect(secondPage).not.toBe(firstPage);
+    expect(await secondPage.title()).toBe("Idle");
+  });
+
+  it("closes Playwright CDP connection when the extension disconnects and reconnects cleanly", async () => {
+    const instanceId = createInstanceId();
+    const extension = await connect({ instanceId });
+    const tabId = await extension.openTab("data:text/html,<title>Drop</title>");
+    await relay.backend.page(tabId);
+    expect(slot().hasBrowser).toBe(true);
+
+    await extension.disconnect();
+    await vi.waitUntil(() => !relay.backend.connected);
+    await vi.waitUntil(() => !slot().hasBrowser, { timeout: 3000 });
+
+    await connect({ instanceId });
+    await vi.waitUntil(() =>
+      relay.backend.tabs().some((tab) => tab.tabId === tabId),
+    );
+    const page = await relay.backend.page(tabId);
+    expect(slot().hasBrowser).toBe(true);
+    expect(await page.title()).toBe("Drop");
+  });
+
+  it("prunes oldest closed tab refs when exceeding maxClosedTabRefs while keeping open tabs", async () => {
+    await relay.close();
+    relay = await startTestBackend({ maxClosedTabRefs: 2 });
+    const extension = await connect();
+    const keptTab = await extension.openTab("about:blank");
+
+    const closedTabs: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = await extension.openTab(`data:text/html,tab-${i}`);
+      closedTabs.push(id);
+    }
+    await vi.waitUntil(() =>
+      closedTabs.every((id) =>
+        relay.backend.tabs().some((t) => t.tabId === id),
+      ),
+    );
+
+    for (const id of closedTabs) {
+      await relay.backend.closeTab(id);
+    }
+
+    const refsMap = (relay.backend as unknown as { refs: Map<number, unknown> })
+      .refs;
+    const openCount = relay.backend.tabs().length;
+    await vi.waitUntil(() => refsMap.size <= openCount + 2);
+    expect(refsMap.has(keptTab)).toBe(true);
+    // Oldest closed tabs were pruned while up to maxClosedTabRefs newest remain
+    expect(
+      closedTabs.filter((id) => refsMap.has(id)).length,
+    ).toBeLessThanOrEqual(2);
   });
 });

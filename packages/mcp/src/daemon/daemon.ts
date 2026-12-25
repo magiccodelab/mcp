@@ -1,31 +1,48 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { rmSync } from "node:fs";
 import net from "node:net";
 import WebSocket from "ws";
 
-import { RELAY_PORTS, RelayPaths } from "@browsermcp/protocol";
+import {
+  RELAY_PORTS,
+  RELAY_PROTOCOL_VERSION,
+  RelayPaths,
+  type RelayStatus,
+} from "@browsermcp/protocol";
 
 import {
   CLIENT_PROTOCOL_VERSION,
   type ClientHello,
-  type ClientToDaemonMethods,
   type CommandEngine,
   type CreateCommandEngine,
+  type DaemonInfo,
   type DaemonToClientMethods,
   type DaemonWelcome,
+  type ExtendedClientToDaemonMethods,
+  type InstanceResolutionSource,
+  type SessionIO,
+  type SessionInfo,
 } from "@/contracts";
-import { appFromClient } from "@/daemon/app-info";
+import { clientDisplayName } from "@/daemon/app-info";
 import { loadIdentity } from "@/daemon/identity";
 import {
+  cleanupStaleStartingFiles,
   fetchStatus,
+  isProcessAlive,
   readDaemonInfo,
   removeDaemonInfo,
   writeDaemonInfo,
 } from "@/daemon/info";
 import {
   daemonInfoPath,
+  defaultInstancePath,
   devExtensionIdsPath,
   ensureHome,
+  isDefaultRelayPort,
+  legacyDefaultDaemonInfoPath,
 } from "@/daemon/paths";
+import { TaskSessionRegistry } from "@/daemon/session-registry";
+import { ApiTokenStore } from "@/relay/api-token";
 import { RelayBackend } from "@/relay/backend";
 import { RELAY_HOST } from "@/relay/constants";
 import {
@@ -33,6 +50,7 @@ import {
   extensionIdsFromEnv,
   readDevExtensionIds,
 } from "@/relay/extension-ids";
+import { createOpenApiHandler } from "@/relay/open-api";
 import { RelayServer } from "@/relay/server";
 import type { Logger } from "@/utils/log";
 import {
@@ -41,6 +59,7 @@ import {
   TOOL_CALL_TIMEOUT_MS,
   withTimeout,
 } from "@/utils/rpc";
+import { compareVersions } from "@/version";
 
 export type DaemonOptions = {
   /** `~/.browsermcp` (or a test's temp directory) */
@@ -52,11 +71,19 @@ export type DaemonOptions = {
   version: string;
   createEngine: CreateCommandEngine;
   log: Logger;
-  /** Exits this long after the last session leaves (10 minutes) */
-  idleExitMs?: number;
+  /** Exits this long after the last session leaves (10 minutes); `null` or `<= 0` disables idle exit */
+  idleExitMs?: number | null;
+  /** Keep the daemon alive indefinitely even when no WS clients or sessions are active */
+  noIdleExit?: boolean;
+  /** Optional environment overrides (used for `BROWSERMCP_API_TOKEN` in tests) */
+  env?: NodeJS.ProcessEnv;
   extensionIds?: readonly string[];
   /** How long one `tools/call` may run (`TOOL_CALL_TIMEOUT_MS`) */
   toolCallTimeoutMs?: number;
+  /** Override `whenReady()` reconnect grace window (tests) */
+  reconnectGraceMs?: number;
+  /** Optional process-level `unhandledRejection` counter for diagnostics */
+  getUnhandledRejectionCount?: () => number;
 };
 
 /** Another daemon already holds the port: this one exits and the thin processes use that one */
@@ -70,6 +97,8 @@ export type Daemon = {
   port: number;
   backend: RelayBackend;
   engine: CommandEngine;
+  registry: TaskSessionRegistry;
+  tokenStore: ApiTokenStore;
   /** Resolves with the reason once the daemon stopped */
   stopped: Promise<string>;
   stop(reason: string): Promise<void>;
@@ -77,16 +106,22 @@ export type Daemon = {
 
 const IDLE_EXIT_MS = 10 * 60 * 1000;
 const SHUTDOWN_BUSY_WAIT_MS = 60_000;
+const SHUTDOWN_WAIT_TIMEOUT_MS = SHUTDOWN_BUSY_WAIT_MS + 5_000;
 
 /**
- * The daemon: binds the first free port of 9010–9012 (skipping ports other programs hold, never killing them), writes `daemon.json`, serves the relay, and runs one session per thin process over `/client`. Exits 10 minutes after the last session leaves, or when a newer thin process asks (`POST /shutdown`)
+ * The daemon: tries `RELAY_PORTS` (9010, 9011, 9012) in order by default (or only `--port` when specified), skipping ports held by other programs without killing them, writes `daemon.json`, serves the relay, and runs one session per thin/CLI process over `/client`. Exits 10 minutes after the last session leaves (unless `--no-idle-exit`), or when a newer client asks (`POST /shutdown`)
  */
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const { home, log } = options;
   ensureHome(home);
+  cleanupStaleStartingFiles(home, log);
+  const startedAt = Date.now();
   const token = randomBytes(32).toString("base64url");
+  const tokenStore = new ApiTokenStore(home, token, options.env);
   const identity = loadIdentity(home);
-  const sessions = new Map<string, WebSocket>();
+  const clientSockets = new Set<WebSocket>();
+  let draining = false;
+  let inFlightRequests = 0;
   const extensionIds = new Set(options.extensionIds ?? allowedExtensionIds());
   // An ID that isn't allowed yet is looked up in the `dev-extension-ids` file, which dev tooling appends to, so a new dev build connects without a config edit (read only on a miss, so ordinary connections cost nothing)
   const allowedExtensions = {
@@ -106,24 +141,51 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     daemonVersion: options.version,
     identity,
     log,
+    defaultInstanceFile: defaultInstancePath(home),
+    ...(options.reconnectGraceMs !== undefined
+      ? { reconnectGraceMs: options.reconnectGraceMs }
+      : {}),
   });
   const engine = options.createEngine({ backend, log });
+  const registry = new TaskSessionRegistry({ engine, backend });
   let idleTimer: NodeJS.Timeout | undefined;
+  let idleWatcher: NodeJS.Timeout | undefined;
   let stopping: Promise<void> | null = null;
   let resolveStopped: (reason: string) => void = () => {};
   const stopped = new Promise<string>((resolve) => (resolveStopped = resolve));
 
-  const startIdleTimer = () => {
+  const maybeStartIdleTimer = () => {
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      if (sessions.size === 0) {
-        void stop("idle");
-      }
-    }, options.idleExitMs ?? IDLE_EXIT_MS);
-    idleTimer.unref?.();
+    clearTimeout(idleWatcher);
+    if (
+      stopping ||
+      clientSockets.size > 0 ||
+      options.noIdleExit ||
+      options.idleExitMs === null ||
+      (options.idleExitMs !== undefined && options.idleExitMs <= 0)
+    ) {
+      return;
+    }
+    const delayMs = options.idleExitMs ?? IDLE_EXIT_MS;
+    if (engine.activeSessionCount() === 0) {
+      idleTimer = setTimeout(() => {
+        if (clientSockets.size === 0 && engine.activeSessionCount() === 0) {
+          void stop("idle");
+        }
+      }, delayMs);
+      idleTimer.unref?.();
+      return;
+    }
+    // Persistent CLI/API sessions keep the daemon alive; watch lightly in case an idle-reclaim timer closes the last one
+    idleWatcher = setTimeout(() => maybeStartIdleTimer(), delayMs);
+    idleWatcher.unref?.();
   };
 
   const onClient = (ws: WebSocket) => {
+    if (draining) {
+      ws.close(4003, "The daemon is shutting down");
+      return;
+    }
     const timeout = setTimeout(() => ws.close(1008, "Expected hello"), 10_000);
     ws.once("close", () => clearTimeout(timeout));
     ws.once("message", (data) => {
@@ -157,81 +219,480 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
           );
         }
       }
-      const sessionId = randomUUID();
+
+      const clientName = clientDisplayName(hello.client);
+      const isControlOnly =
+        hello.session?.kind === "cli" &&
+        hello.session.persistent === false &&
+        !hello.session.id;
+
+      const peerRef: {
+        current?: RpcPeer<DaemonToClientMethods, ExtendedClientToDaemonMethods>;
+      } = {};
+      const io: SessionIO = {
+        async readFile(path) {
+          const file = await peerRef.current!.request("readFile", { path });
+          return {
+            name: file.name,
+            mimeType: file.mimeType,
+            buffer: Buffer.from(file.base64, "base64"),
+          };
+        },
+        async writeFile(path, data, fileOptions) {
+          const result = await peerRef.current!.request("writeFile", {
+            path,
+            base64: data.toString("base64"),
+            ...(fileOptions?.exclusive ? { exclusive: true } : {}),
+            ...(fileOptions?.mode !== undefined
+              ? { mode: fileOptions.mode }
+              : {}),
+            ...(fileOptions?.dirMode !== undefined
+              ? { dirMode: fileOptions.dirMode }
+              : {}),
+          });
+          return result.path;
+        },
+      };
+
+      let boundSession: SessionInfo | undefined;
+      if (!isControlOnly) {
+        const kind = hello.session?.kind ?? "mcp";
+        const persistent = hello.session?.persistent ?? kind === "cli";
+        boundSession = registry.allocate({
+          requestedId: hello.session?.id,
+          kind,
+          mode: hello.session?.mode,
+          persistent,
+          clientName,
+          capabilities: hello.capabilities ?? [],
+          instanceId: hello.session?.instanceId,
+          io,
+        });
+        if (
+          hello.session?.instanceId &&
+          backend.findBrowser(hello.session.instanceId)
+        ) {
+          try {
+            engine.setSessionInstance(
+              boundSession.id,
+              hello.session.instanceId,
+            );
+          } catch (error) {
+            log(
+              `Couldn't bind session ${boundSession.id} to instance ${hello.session.instanceId}:`,
+              error,
+            );
+          }
+        }
+      }
+
+      const callTimeoutMs = options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS;
+      const timeoutMessage = `The call didn't finish within ${seconds(callTimeoutMs)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`;
+
+      peerRef.current = new RpcPeer<
+        DaemonToClientMethods,
+        ExtendedClientToDaemonMethods
+      >(ws, {
+        "tools/list": async () => {
+          if (!boundSession) {
+            throw new Error("No session bound to this connection");
+          }
+          return { tools: engine.tools(boundSession.id) };
+        },
+        "tools/call": async ({ name, arguments: args }) => {
+          if (draining) {
+            throw new Error("The Browser MCP daemon is shutting down");
+          }
+          if (!boundSession) {
+            throw new Error("No session bound to this connection");
+          }
+          inFlightRequests++;
+          try {
+            return await withTimeout(
+              engine.callTool(boundSession.id, name, args),
+              callTimeoutMs,
+              timeoutMessage,
+            );
+          } finally {
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+          }
+        },
+        "command/run": async (params) => {
+          if (draining) {
+            throw new Error("The Browser MCP daemon is shutting down");
+          }
+          const targetId = params.sessionId?.trim() || boundSession?.id;
+          if (!targetId) {
+            throw new Error("No sessionId specified for command/run");
+          }
+          const existingBefore = registry.get(targetId);
+          if (!existingBefore) {
+            registry.allocate({
+              requestedId: targetId,
+              kind: "cli",
+              mode: params.mode ?? hello.session?.mode,
+              persistent: true,
+              clientName,
+              capabilities: params.capabilities ?? hello.capabilities ?? [],
+              instanceId: params.instanceId ?? hello.session?.instanceId,
+              io,
+            });
+          } else {
+            registry.bindIO(targetId, io);
+          }
+          inFlightRequests++;
+          try {
+            const result = await withTimeout(
+              engine.runCommands(targetId, params.commands, {
+                bail: params.bail,
+                instanceId: params.instanceId,
+                ...(params.mode ? { mode: params.mode } : {}),
+                ...(params.full ? { full: params.full } : {}),
+              }),
+              callTimeoutMs,
+              timeoutMessage,
+            );
+            // Enrich instance context so CLI/AI clearly sees which browser profile handled the command
+            const sessionAfter = registry.get(targetId);
+            const explicitSelector =
+              params.instanceId ?? hello.session?.instanceId;
+            const resolvedDefault = backend.resolveDefaultBrowser();
+            const sessionPinned =
+              Boolean(sessionAfter?.instanceId) &&
+              (sessionAfter?.instanceSource === undefined ||
+                sessionAfter.instanceSource === "session" ||
+                sessionAfter.instanceSource === "explicit");
+            const effectiveSelector =
+              result.instanceId ??
+              explicitSelector ??
+              (sessionPinned ? sessionAfter?.instanceId : undefined) ??
+              resolvedDefault?.instanceId;
+            const matchedBrowser = effectiveSelector
+              ? backend.findBrowser(effectiveSelector)
+              : undefined;
+            const source: InstanceResolutionSource | undefined =
+              result.instanceSource ??
+              (explicitSelector
+                ? "explicit"
+                : sessionPinned
+                  ? "session"
+                  : resolvedDefault?.source);
+            const effectiveId =
+              matchedBrowser?.effectiveInstanceId ?? effectiveSelector;
+            const effectiveLabel =
+              result.instanceLabel ??
+              matchedBrowser?.label ??
+              (effectiveId && resolvedDefault?.instanceId === effectiveId
+                ? resolvedDefault.name
+                : undefined);
+            return {
+              ...result,
+              ...(effectiveId ? { instanceId: effectiveId } : {}),
+              ...(effectiveLabel ? { instanceLabel: effectiveLabel } : {}),
+              ...(source ? { instanceSource: source } : {}),
+            };
+          } finally {
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+          }
+        },
+        "session/new": async (params) => {
+          const noWait = Boolean(
+            (params as { noWait?: boolean } | undefined)?.noWait,
+          );
+          if (!noWait && params.instanceId) {
+            await backend.whenReady(undefined, { browser: params.instanceId });
+          } else if (!noWait && !params.id) {
+            await backend.whenReady();
+          }
+          const resolvedDefault = params.instanceId
+            ? null
+            : backend.resolveDefaultBrowser();
+          // Only pin SessionInfo.instanceId / call setSessionInstance when the caller explicitly passed
+          // `--instance`; otherwise keep the session unbound so commands naturally inherit
+          // `backend.resolveDefaultBrowser()` (preserving `default` / `fallback` & offline warnings).
+          const existedBefore = Boolean(params.id && registry.get(params.id));
+          const info = registry.allocate({
+            requestedId: params.id,
+            kind: "cli",
+            mode: params.mode ?? hello.session?.mode,
+            persistent: true,
+            clientName: params.clientName ?? clientName,
+            capabilities: hello.capabilities ?? [],
+            ...(params.instanceId ? { instanceId: params.instanceId } : {}),
+            io,
+          });
+          if (params.instanceId && backend.findBrowser(params.instanceId)) {
+            try {
+              engine.setSessionInstance(info.id, params.instanceId);
+            } catch (error) {
+              log(
+                `Couldn't bind session ${info.id} to instance ${params.instanceId}:`,
+                error,
+              );
+              if (!existedBefore) {
+                await engine.closeSession(info.id, { reason: "ended" });
+                registry.forget(info.id);
+              }
+              throw error;
+            }
+          }
+          const summary = registry.get(info.id)!;
+          const effectiveInstanceId =
+            summary.instanceId ?? resolvedDefault?.instanceId;
+          const matched = effectiveInstanceId
+            ? backend.findBrowser(effectiveInstanceId)
+            : undefined;
+          const instanceSource: InstanceResolutionSource | undefined =
+            params.instanceId ? "explicit" : resolvedDefault?.source;
+          const instanceLabel = matched?.label ?? resolvedDefault?.name;
+          return {
+            ...summary,
+            ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+            ...(instanceLabel ? { instanceLabel } : {}),
+            ...(instanceSource ? { instanceSource } : {}),
+          };
+        },
+        "session/list": async () => ({
+          sessions: registry.list(),
+        }),
+        "session/info": async (params) => {
+          const targetId = params.sessionId?.trim() || boundSession?.id;
+          if (!targetId) {
+            throw new Error("No session specified");
+          }
+          const summary = registry.get(targetId);
+          if (!summary) {
+            throw new Error(`No such session: ${targetId}`);
+          }
+          return summary;
+        },
+        "session/close": async (params) => {
+          if (params.all) {
+            const current = registry.list();
+            const closed: string[] = [];
+            let closedTabs = 0;
+            let ungroupedTabs = 0;
+            for (const session of current) {
+              const result = await engine.closeSession(session.id, {
+                reason: "ended",
+              });
+              registry.forget(session.id);
+              closed.push(session.id);
+              closedTabs += result.closedTabIds.length;
+              ungroupedTabs += result.ungroupedTabIds.length;
+            }
+            maybeStartIdleTimer();
+            return { closed, closedTabs, ungroupedTabs };
+          }
+          const targetId = params.sessionId?.trim() || boundSession?.id;
+          if (!targetId || !registry.get(targetId)) {
+            return { closed: [], closedTabs: 0, ungroupedTabs: 0 };
+          }
+          const result = await engine.closeSession(targetId, {
+            reason: "ended",
+          });
+          registry.forget(targetId);
+          maybeStartIdleTimer();
+          return {
+            closed: [targetId],
+            closedTabs: result.closedTabIds.length,
+            ungroupedTabs: result.ungroupedTabIds.length,
+          };
+        },
+        "instance/list": async (params) => {
+          const noWait = Boolean(params?.noWait);
+          if (!noWait) {
+            await backend.whenReady();
+          }
+          return {
+            instances: backend.browsers(),
+            defaultInstance: backend.getDefaultInstance(),
+          };
+        },
+        "instance/use": async (params) => {
+          const targetId = params.sessionId?.trim() || boundSession?.id;
+          if (!targetId) {
+            throw new Error("No session specified");
+          }
+          await backend.whenReady(undefined, { browser: params.instance });
+          if (!registry.get(targetId)) {
+            registry.allocate({
+              requestedId: targetId,
+              kind: "cli",
+              mode: hello.session?.mode,
+              persistent: true,
+              clientName,
+              capabilities: hello.capabilities ?? [],
+              io,
+            });
+          } else {
+            registry.bindIO(targetId, io);
+          }
+          // Strictly session-scoped: never mutates ~/.browsermcp/default-instance.json
+          const instance = engine.setSessionInstance(targetId, params.instance);
+          return { sessionId: targetId, instance, source: "session" as const };
+        },
+        "instance/default": async (params) => {
+          const action =
+            params.action ??
+            (params.instance === null || params.instanceId === null
+              ? "clear"
+              : params.instance !== undefined || params.instanceId !== undefined
+                ? "set"
+                : "get");
+          if (action === "get") {
+            if (!params.noWait) {
+              await backend.whenReady();
+            }
+            return {
+              defaultInstance: backend.getDefaultInstance(),
+              instances: backend.browsers(),
+            };
+          }
+          if (action === "clear") {
+            const defaultInstance = await backend.setDefaultInstance(null, {
+              updatedBy: params.updatedBy ?? "cli",
+            });
+            return {
+              defaultInstance,
+              instances: backend.browsers(),
+            };
+          }
+          const target = params.instance ?? params.instanceId ?? null;
+          if (!target || !target.trim()) {
+            throw new Error(
+              "Missing instance ID or label for instance/default",
+            );
+          }
+          if (!params.noWait) {
+            await backend.whenReady(undefined, { browser: target });
+          }
+          const defaultInstance = await backend.setDefaultInstance(target, {
+            updatedBy: params.updatedBy ?? "cli",
+          });
+          return {
+            defaultInstance,
+            instances: backend.browsers(),
+          };
+        },
+      });
+
+      const sessionSummary = boundSession
+        ? registry.get(boundSession.id)
+        : undefined;
+      const targetInstanceSelector =
+        sessionSummary?.instanceId ??
+        boundSession?.instanceId ??
+        hello.session?.instanceId;
+      const resolvedBrowser = targetInstanceSelector
+        ? backend.findBrowser(targetInstanceSelector)
+        : undefined;
+      const resolvedDefault = backend.resolveDefaultBrowser();
+      const resolvedInstanceId =
+        resolvedBrowser?.effectiveInstanceId ??
+        targetInstanceSelector ??
+        resolvedDefault?.instanceId;
+      const resolvedInstanceLabel =
+        resolvedBrowser?.label ??
+        (resolvedInstanceId &&
+        resolvedDefault?.instanceId === resolvedInstanceId
+          ? resolvedDefault.name
+          : undefined);
+      const resolvedInstanceSource: InstanceResolutionSource | undefined = hello
+        .session?.instanceId
+        ? "explicit"
+        : sessionSummary?.instanceId
+          ? "session"
+          : resolvedDefault?.source;
+
       const welcome: DaemonWelcome = {
         type: "welcome",
         protocol: CLIENT_PROTOCOL_VERSION,
         version: options.version,
-        sessionId,
+        sessionId: boundSession?.id ?? "",
+        ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+        ...(resolvedInstanceLabel
+          ? { instanceLabel: resolvedInstanceLabel }
+          : {}),
+        ...(resolvedInstanceSource
+          ? { instanceSource: resolvedInstanceSource }
+          : {}),
+        defaultInstance: backend.getDefaultInstance(),
       };
       ws.send(JSON.stringify(welcome));
-      const peer = new RpcPeer<DaemonToClientMethods, ClientToDaemonMethods>(
-        ws,
-        {
-          "tools/list": async () => ({ tools: engine.tools(sessionId) }),
-          "tools/call": async ({ name, arguments: args }) =>
-            await withTimeout(
-              engine.callTool(sessionId, name, args),
-              options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS,
-              `The call didn't finish within ${seconds(options.toolCallTimeoutMs ?? TOOL_CALL_TIMEOUT_MS)}. The page or the browser may be stuck: try again with fewer steps, or ask the user to check the browser`,
-            ),
-        },
-      );
-      const app = appFromClient(hello.client);
-      log(
-        `Session ${sessionId} opened: ${app.name} (${hello.client.name} ${hello.client.version ?? ""}, thin ${hello.version}, pid ${hello.pid})`,
-      );
-      sessions.set(sessionId, ws);
+
+      clientSockets.add(ws);
       clearTimeout(idleTimer);
-      engine.openSession({
-        id: sessionId,
-        app,
-        capabilities: hello.capabilities ?? [],
-        io: {
-          async readFile(path) {
-            const file = await peer.request("readFile", { path });
-            return {
-              name: file.name,
-              mimeType: file.mimeType,
-              buffer: Buffer.from(file.base64, "base64"),
-            };
-          },
-          async writeFile(path, data, options) {
-            const result = await peer.request("writeFile", {
-              path,
-              base64: data.toString("base64"),
-              ...(options?.exclusive ? { exclusive: true } : {}),
-            });
-            return result.path;
-          },
-        },
-      });
+      clearTimeout(idleWatcher);
+      if (boundSession) {
+        log(
+          `Session ${boundSession.id} (${boundSession.kind}, ${boundSession.persistent ? "persistent" : "transient"}) opened: ${clientName} (${hello.client.name} ${hello.client.version ?? ""}, client ${hello.version}, pid ${hello.pid})`,
+        );
+      }
+
       ws.on("close", () => {
-        sessions.delete(sessionId);
-        log(`Session ${sessionId} closed`);
-        engine
-          .closeSession(sessionId)
-          .catch((error) => log(`Closing session ${sessionId}:`, error));
-        if (sessions.size === 0 && !stopping) {
-          startIdleTimer();
+        clientSockets.delete(ws);
+        if (boundSession) {
+          const current = registry.getInfo(boundSession.id);
+          if (current && !current.persistent && current.io === io) {
+            log(`Session ${boundSession.id} closed`);
+            registry.forget(boundSession.id);
+            engine
+              .closeSession(boundSession.id, { reason: "ended" })
+              .then(() => maybeStartIdleTimer())
+              .catch((error) => {
+                log(`Closing session ${boundSession.id}:`, error);
+                maybeStartIdleTimer();
+              });
+            return;
+          }
+          log(
+            `Client disconnected from ${boundSession.persistent ? "persistent " : ""}session ${boundSession.id}`,
+          );
         }
+        maybeStartIdleTimer();
       });
     });
   };
 
   const infoFile = daemonInfoPath(home, options.port);
+  let boundPort = options.port ?? 0;
+  const onApiRequest = createOpenApiHandler({
+    version: options.version,
+    getPort: () => boundPort,
+    startedAt,
+    backend,
+    engine,
+    registry,
+    tokenStore,
+    log,
+    toolCallTimeoutMs: options.toolCallTimeoutMs,
+    onActivity: () => maybeStartIdleTimer(),
+    onSessionsChanged: () => maybeStartIdleTimer(),
+    isDraining: () => draining,
+    getUnhandledRejectionCount: options.getUnhandledRejectionCount,
+    onRequestStart: () => {
+      inFlightRequests++;
+    },
+    onRequestEnd: () => {
+      inFlightRequests = Math.max(0, inFlightRequests - 1);
+    },
+  });
   const relay = await listenOnFirstFreePort(options, infoFile, {
     token,
     version: options.version,
     extensionIds: allowedExtensions,
     log,
+    isDraining: () => draining,
     onRejectedExtension: (id) => backend.noteRejectedExtension(id),
     onExtension: (ws, port) => void backend.acceptExtension(ws, port),
     onCdp: (ws, browserId) => backend.acceptCdp(ws, browserId),
     onClient,
+    onApiRequest,
     onShutdown: async () => {
+      draining = true;
       const deadline = Date.now() + SHUTDOWN_BUSY_WAIT_MS;
-      while (engine.busy() && Date.now() < deadline) {
+      while ((engine.busy() || inFlightRequests > 0) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       // After the response is sent
@@ -239,6 +700,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     },
   });
   const port = relay.port;
+  boundPort = port;
   backend.setCdpUrl(
     `ws://${RELAY_HOST}:${port}${RelayPaths.cdp}?token=${encodeURIComponent(token)}`,
   );
@@ -248,17 +710,32 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     version: options.version,
     token,
   });
+  if (isDefaultRelayPort(options.port)) {
+    const legacyFile = legacyDefaultDaemonInfoPath(home);
+    if (legacyFile !== infoFile) {
+      const legacyInfo = readDaemonInfo(legacyFile);
+      if (
+        legacyInfo &&
+        (legacyInfo.pid === process.pid || !isProcessAlive(legacyInfo.pid))
+      ) {
+        rmSync(legacyFile, { force: true });
+      }
+    }
+  }
   log(`Daemon ${options.version} listening on ${RELAY_HOST}:${port}`);
-  startIdleTimer();
+  maybeStartIdleTimer();
 
   async function stop(reason: string) {
+    draining = true;
     stopping ??= (async () => {
       log(`Stopping: ${reason}`);
       clearTimeout(idleTimer);
+      clearTimeout(idleWatcher);
       removeDaemonInfo(infoFile);
-      for (const ws of sessions.values()) {
+      for (const ws of clientSockets) {
         ws.close(4003, "The daemon is exiting");
       }
+      engine.dispose?.();
       await backend
         .close()
         .catch((error) => log("Closing the backend:", error));
@@ -268,7 +745,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     return stopping;
   }
 
-  return { port, backend, engine, stopped, stop };
+  return { port, backend, engine, registry, tokenStore, stopped, stop };
 }
 
 async function listenOnFirstFreePort(
@@ -278,10 +755,21 @@ async function listenOnFirstFreePort(
 ): Promise<RelayServer> {
   const ports = options.port ? [options.port] : (options.ports ?? RELAY_PORTS);
   for (const port of ports) {
-    if (await isOurDaemon(port, infoFile)) {
-      throw new DaemonAlreadyRunningError(port);
-    }
-    if (await isPortAnswering(port)) {
+    const existing = await probeOurDaemon(port, options.home, infoFile);
+    if (existing) {
+      const takenOver = await handleExistingOurDaemon(
+        port,
+        options,
+        infoFile,
+        existing,
+      );
+      if (!takenOver) {
+        options.log(
+          `Older daemon on port ${port} did not exit in time; skipping it`,
+        );
+        continue;
+      }
+    } else if (await isPortAnswering(port)) {
       options.log(`Port ${port} is held by another program; skipping it`);
       continue;
     }
@@ -292,8 +780,23 @@ async function listenOnFirstFreePort(
         throw error;
       }
       // Lost a race to another daemon starting at the same moment (which writes daemon.json before it answers anything), or another program
-      if (await isOurDaemon(port, infoFile)) {
-        throw new DaemonAlreadyRunningError(port);
+      const raced = await probeOurDaemon(port, options.home, infoFile);
+      if (raced) {
+        const takenOver = await handleExistingOurDaemon(
+          port,
+          options,
+          infoFile,
+          raced,
+        );
+        if (takenOver) {
+          try {
+            return await RelayServer.listen(port, serverOptions);
+          } catch (retryError) {
+            if ((retryError as NodeJS.ErrnoException).code !== "EADDRINUSE") {
+              throw retryError;
+            }
+          }
+        }
       }
       options.log(`Port ${port} is held by another program; skipping it`);
     }
@@ -303,19 +806,109 @@ async function listenOnFirstFreePort(
   );
 }
 
+type ProbedDaemon = {
+  status: RelayStatus;
+  info: DaemonInfo;
+  sourceFile: string;
+};
+
 /**
- * Whether one of our daemons serves the port: our `daemon.json` (for this port setting) names the port and the pid that `/browsermcp/status` reports, and the token in it opens `/client`. Any program can answer `/status` as `browsermcp`; one that isn't ours is skipped like any other program on the port
+ * Probes `/browsermcp/status` on `port` and verifies it belongs to this `home` (checking `infoFile`, `daemon.json`, and legacy `daemon-9010.json` tokens via `/client`).
+ * Any other program or another home's daemon returns `null` and is never touched.
  */
-async function isOurDaemon(port: number, infoFile: string): Promise<boolean> {
-  const status = await fetchStatus(port, 500);
+async function probeOurDaemon(
+  port: number,
+  home: string,
+  infoFile: string,
+): Promise<ProbedDaemon | null> {
+  const status = await fetchStatus(port, 500, { retries: 1 });
   if (!status) {
-    return false;
+    return null;
   }
-  const info = readDaemonInfo(infoFile);
-  if (!info || info.port !== port || info.pid !== status.pid) {
-    return false;
+  const candidateFiles = [
+    ...new Set([
+      infoFile,
+      daemonInfoPath(home),
+      ...(isDefaultRelayPort(port)
+        ? [legacyDefaultDaemonInfoPath(home)]
+        : [daemonInfoPath(home, port)]),
+    ]),
+  ];
+  const seenTokens = new Set<string>();
+  for (const file of candidateFiles) {
+    const info = readDaemonInfo(file);
+    if (
+      !info ||
+      info.port !== port ||
+      info.pid !== status.pid ||
+      seenTokens.has(info.token)
+    ) {
+      continue;
+    }
+    seenTokens.add(info.token);
+    if (await opensClient(port, info.token)) {
+      return { status, info, sourceFile: file };
+    }
   }
-  return await opensClient(port, info.token);
+  return null;
+}
+
+/**
+ * If an existing daemon of ours is running on `port`:
+ * - Same or newer version & compatible protocol: self-heals `infoFile` and throws `DaemonAlreadyRunningError` so callers reuse it cleanly.
+ * - Older version or older protocol: sends `POST /shutdown` to gracefully drain and returns whether it exited so we can take over `port`.
+ */
+async function handleExistingOurDaemon(
+  port: number,
+  options: DaemonOptions,
+  infoFile: string,
+  existing: ProbedDaemon,
+): Promise<boolean> {
+  const needsReplace =
+    compareVersions(options.version, existing.status.version) > 0 ||
+    (typeof existing.status.protocol === "number" &&
+      existing.status.protocol < RELAY_PROTOCOL_VERSION);
+
+  if (!needsReplace) {
+    const currentInfo = readDaemonInfo(infoFile);
+    if (
+      existing.sourceFile !== infoFile ||
+      !currentInfo ||
+      currentInfo.port !== existing.info.port ||
+      currentInfo.pid !== existing.info.pid ||
+      currentInfo.token !== existing.info.token
+    ) {
+      writeDaemonInfo(infoFile, existing.info);
+      options.log(
+        `Self-healed ${infoFile} for running daemon ${existing.status.version} on port ${port} (pid ${existing.status.pid})`,
+      );
+    }
+    if (isDefaultRelayPort(port) && existing.sourceFile !== infoFile) {
+      rmSync(existing.sourceFile, { force: true });
+    }
+    throw new DaemonAlreadyRunningError(port);
+  }
+
+  options.log(
+    `Draining older daemon ${existing.status.version} (protocol ${existing.status.protocol}, pid ${existing.status.pid}) on port ${port} before taking over with ${options.version}`,
+  );
+  await fetch(
+    `http://${RELAY_HOST}:${port}${RelayPaths.shutdown}?token=${encodeURIComponent(existing.info.token)}`,
+    { method: "POST", signal: AbortSignal.timeout(SHUTDOWN_WAIT_TIMEOUT_MS) },
+  ).catch(() => {});
+
+  const deadline = Date.now() + SHUTDOWN_WAIT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const status = await fetchStatus(port, 300, { retries: 0 });
+    if (!status || status.pid !== existing.status.pid) {
+      if (existing.sourceFile !== infoFile) {
+        rmSync(existing.sourceFile, { force: true });
+      }
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
 }
 
 /** Whether `/client?token=` accepts the token (closing at once: without a hello, no session starts) */

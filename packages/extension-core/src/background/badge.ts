@@ -12,7 +12,7 @@ export type BadgeState = {
   legacyServer: boolean;
   /** How many tabs the debugger is attached to */
   attachedCount: number;
-  /** The color of the app that acted last */
+  /** The color of the task session that acted last */
   color: TabGroupColor | null;
 };
 
@@ -29,7 +29,7 @@ export function getBadge(state: BadgeState): { text: string; color: string } {
   };
 }
 
-/** Shows on the toolbar icon how many tabs agents are using, in the color of the app that acted last, or "?" (Allow) or "!" (an old server) */
+/** Shows on the toolbar icon how many tabs agents are using, in the color of the task session that acted last, or "?" (Allow) or "!" (an old server) */
 export async function updateBadge(state: BadgeState): Promise<void> {
   const { text, color } = getBadge(state);
   await Promise.all([

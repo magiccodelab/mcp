@@ -1,26 +1,21 @@
 /**
- * The one MCP tool, `browser`. Every turn pays for its definition again, so the description lists the everyday commands with short syntax and only names the rest, whose syntax `help` prints (`eval/RESULTS.md` measured what the definition costs)
+ * The one MCP tool, `browser`. Every turn pays for its definition again, so the description lists
+ * everyday commands concisely and names the rest for `help <command>`.
  */
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 import type { Capability } from "@/contracts";
 
-/** Listed with their syntax */
 const EVERYDAY = [
   "goto <url> | back | forward | reload",
-  "click <target>",
-  'fill <target> "<text>" [--submit]',
-  'type "<text>"   # key by key, into the focused field (autocomplete)',
-  "press <key>",
-  'select <target> "<value>"',
-  "check <target> | uncheck <target>",
-  'wait <ms> | wait --text "<text>" | wait <target>',
-  "tab list | tab new [<url>] | tab select <id> | tab close",
-  "snapshot [<target>] [-i] [--depth N]",
-  'find "<text>"',
-  "get text|value|count|url|title [<target>]",
-  "screenshot [<target>]",
-  'eval "<js function>"   # runs in the page',
+  'click <t> [--force] | press <key> | select <t> "<v>"',
+  'fill <t> "<text>" [--submit] | type "<text>" | check | uncheck',
+  "wait <ms>|--text|--gone|--gone-target|--url|--response|--network|--load|--quiet|--fn|<t>",
+  "tab list|new [--instance <id>] [<url>]|select <id>|close",
+  "instance list|use <id|label>|default  # alias: browser",
+  "snapshot [<t>] [-i] [--depth N] [--path <f>|--save]",
+  'find "<text>" | get text|html|markdown|links|meta|value|attr|count|box|url|title [<t>] [--outer]',
+  'screenshot [<t>] [--full] [--path <f>] | eval [--raw|--pretty] "<js>"',
 ];
 
 /** Named only; `help <command>` prints their syntax */
@@ -35,6 +30,9 @@ export const MORE_COMMANDS = [
   "console",
   "requests",
   "request",
+  "cookies",
+  "storage",
+  "session",
 ];
 
 /** Named only, and only for sessions with the capability */
@@ -48,11 +46,10 @@ export function browserDescription(
     ...capabilities.map((capability) => CAPABILITY_COMMANDS[capability]),
   ];
   return [
-    "Controls the user's Chrome. Runs one command per line, stopping at the first error. Actions print one ✓ line, reads print their output. Do many steps per call.",
+    "Controls Chrome; one cmd/line, batch steps. Cap 10k (75k --max all); --path <f>|--save for full output.",
     ...EVERYDAY,
-    `More (help <command>): ${more.join(", ")}`,
-    "Targets: e12 (a snapshot ref), getByRole('button', { name: 'Go' }), getByLabel/getByText/getByPlaceholder('…'), or CSS.",
-    'Quote text with spaces: "like this".',
+    `More (help <cmd>): ${more.join(", ")}`,
+    "Targets: ref (e12), getByRole/Label/Text('…'), CSS. Instance = profile; Session = tab group.",
   ].join("\n");
 }
 

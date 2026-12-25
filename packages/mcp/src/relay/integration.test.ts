@@ -9,11 +9,9 @@ import {
   vi,
 } from "vitest";
 
-import { NO_EXTENSION_MESSAGE } from "@browsermcp/protocol";
-
 import { createCommandEngine } from "@/commands/engine";
 import type { BackendEvents } from "@/contracts";
-import { PAUSED_MESSAGE } from "@/relay/messages";
+import { PAUSED_MESSAGE, RECONNECTING_MESSAGE } from "@/relay/messages";
 import { FakeChromium, FakeExtension } from "@/testing/fake-extension";
 import { startFixtureServer } from "@/testing/fixture-server";
 import { startTestBackend } from "@/testing/test-backend";
@@ -91,9 +89,10 @@ describe("the bridge with Playwright", () => {
   it("opens agents' tabs with createTab and closes them", async () => {
     const tabId = await relay.backend.createTab({
       url: fixtures.url("/form"),
-      app: { id: "claude-code", name: "Claude Code" },
+      session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
     });
-    expect(extension.tabs.get(tabId)?.appId).toBe("claude-code");
+    expect(extension.tabs.get(tabId)?.groupSessionId).toBe("task-1");
+    expect(extension.tabs.get(tabId)?.origin).toBe("ai");
     // createTab doesn't attach the debugger
     expect(relay.backend.isClaimed(tabId)).toBe(false);
     expect(
@@ -181,7 +180,8 @@ describe("the bridge with Playwright", () => {
     await extension.disconnect();
     await vi.waitUntil(() => !relay.backend.connected);
     expect(released).toContainEqual({ tabId, reason: "disconnected" });
-    expect(relay.backend.unavailableReason()).toBe(NO_EXTENSION_MESSAGE);
+    // The extension reconnects by itself, so the model is told that rather than to install it
+    expect(relay.backend.unavailableReason()).toBe(RECONNECTING_MESSAGE);
     await vi.waitUntil(() => page.isClosed());
 
     // Reconnecting (e.g. after a service-worker restart) works again
@@ -216,7 +216,9 @@ describe("the engine through the relay", () => {
     };
     engine.openSession({
       id: "s1",
-      app: { id: "claude-code", name: "Claude Code" },
+      group: { id: "s1", name: "s1", clientName: "Claude Code" },
+      kind: "mcp",
+      persistent: false,
       capabilities: [],
       io,
     });
@@ -240,7 +242,9 @@ describe("the engine through the relay", () => {
     const engine = createCommandEngine({ backend: relay.backend });
     engine.openSession({
       id: "s1",
-      app: { id: "claude-code", name: "Claude Code" },
+      group: { id: "s1", name: "s1", clientName: "Claude Code" },
+      kind: "mcp",
+      persistent: false,
       capabilities: [],
       io: {
         readFile: () => Promise.reject(new Error("no files")),
@@ -277,7 +281,9 @@ describe("one browser through the relay", () => {
     const engine = createCommandEngine({ backend: relay.backend });
     engine.openSession({
       id: "s1",
-      app: { id: "claude-code", name: "Claude Code" },
+      group: { id: "s1", name: "s1", clientName: "Claude Code" },
+      kind: "mcp",
+      persistent: false,
       capabilities: [],
       io: {
         readFile: () => Promise.reject(new Error("no files")),
@@ -296,8 +302,7 @@ describe("one browser through the relay", () => {
     expect(out).toMatch(
       new RegExp(`\\* ${tabId} "Home" — ${fixtures.url("/")} \\(yours\\)`),
     );
-    expect(out).not.toMatch(/\[Chrome\]|browser list|Several browsers/);
-    expect(engine.tools("s1")[0]!.description).not.toContain("browser list");
+    expect(out).not.toMatch(/\[Chrome\]|Several browsers/);
     (engine as unknown as { dispose(): void }).dispose();
   });
 });
@@ -371,7 +376,9 @@ describe("several browsers through the relay", () => {
     for (const id of ["s1", "s2"]) {
       engine.openSession({
         id,
-        app: { id: "claude-code", name: "Claude Code" },
+        group: { id, name: id, clientName: "Claude Code" },
+        kind: "mcp",
+        persistent: false,
         capabilities: [],
         io,
       });
@@ -393,7 +400,7 @@ describe("several browsers through the relay", () => {
     expect(browserOf(await newTab("s1"))).toBe("b2");
     // s2 chooses the first browser; s1 keeps opening where its tab is
     expect(await run("s2", "browser use Chrome")).toContain(
-      "new tabs open in Chrome",
+      'new tabs open in b1 ("Chrome")',
     );
     expect(browserOf(await newTab("s2"))).toBe("b1");
     expect(browserOf(await newTab("s1"))).toBe("b2");
@@ -415,7 +422,7 @@ describe("several browsers through the relay", () => {
     expect(list).toContain("your new tabs open in Chrome");
     expect(list).toMatch(/\* b1 "Chrome" — \d+ tabs/);
     expect(list).toMatch(/ {2}b2 "Work" — \d+ tabs/);
-    expect(await run("s1", "help")).toContain("browser list | browser use");
+    expect(await run("s1", "help")).toContain("instance list | instance use");
     expect(await run("s1", "browser use Nope")).toContain(
       `There's no browser "Nope"`,
     );

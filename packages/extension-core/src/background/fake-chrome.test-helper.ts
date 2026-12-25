@@ -29,8 +29,18 @@ type FakeTab = {
   incognito: boolean;
   discarded: boolean;
   groupId: number;
+  status?: "loading" | "complete";
   pendingUrl?: string;
   openerTabId?: number;
+  autoDiscardable?: boolean;
+  frozen?: boolean;
+};
+
+type FakeWindow = {
+  id: number;
+  type: "normal" | "popup";
+  incognito: boolean;
+  state: "normal" | "minimized" | "maximized" | "fullscreen";
 };
 
 type FakeGroup = {
@@ -45,10 +55,9 @@ type FakeGroup = {
  */
 export function installFakeChrome() {
   const tabs = new Map<number, FakeTab>();
-  const windows = new Map<
-    number,
-    { id: number; type: "normal" | "popup"; incognito: boolean }
-  >([[1, { id: 1, type: "normal", incognito: false }]]);
+  const windows = new Map<number, FakeWindow>([
+    [1, { id: 1, type: "normal", incognito: false, state: "normal" }],
+  ]);
   const groups = new Map<number, FakeGroup>();
   let nextTabId = 100;
   let nextGroupId = 500;
@@ -158,6 +167,15 @@ export function installFakeChrome() {
       }
       return { ...group };
     },
+    query: async (query: Browser.tabGroups.QueryInfo = {}) =>
+      [...groups.values()]
+        .filter(
+          (group) =>
+            (query.windowId === undefined ||
+              group.windowId === query.windowId) &&
+            (query.title === undefined || group.title === query.title),
+        )
+        .map((group) => ({ ...group })),
     update: async (groupId: number, update: Partial<FakeGroup>) => {
       Object.assign(groups.get(groupId)!, update);
       return groups.get(groupId);
@@ -196,16 +214,48 @@ export function installFakeChrome() {
     },
     update: async (tabId: number, update: Partial<FakeTab>) => {
       const tab = tabs.get(tabId)!;
+      if (update.url !== undefined && update.status === undefined) {
+        Object.assign(tab, update, { status: "loading" as const });
+        await onTabUpdated.trigger(
+          tabId,
+          { ...update, status: "loading" },
+          toTab(tab),
+        );
+        tab.status = "complete";
+        await onTabUpdated.trigger(tabId, { status: "complete" }, toTab(tab));
+        return toTab(tab);
+      }
       Object.assign(tab, update);
       await onTabUpdated.trigger(tabId, update, toTab(tab));
       return toTab(tab);
     },
+    reload: async (tabId: number) => {
+      const tab = tabs.get(tabId)!;
+      tab.status = "loading";
+      await onTabUpdated.trigger(tabId, { status: "loading" }, toTab(tab));
+      tab.status = "complete";
+      await onTabUpdated.trigger(tabId, { status: "complete" }, toTab(tab));
+    },
     remove: async (tabId: number) => {
+      const existing = tabs.get(tabId);
+      const previousGroupId = existing?.groupId ?? -1;
       tabs.delete(tabId);
       await fakeBrowser.tabs.onRemoved.trigger(tabId, {
-        windowId: 1,
+        windowId: existing?.windowId ?? 1,
         isWindowClosing: false,
       });
+      if (
+        previousGroupId !== -1 &&
+        ![...tabs.values()].some((other) => other.groupId === previousGroupId)
+      ) {
+        const group = groups.get(previousGroupId);
+        groups.delete(previousGroupId);
+        if (group) {
+          await tabGroupsOnRemoved.trigger(
+            group as unknown as Browser.tabGroups.TabGroup,
+          );
+        }
+      }
     },
     move: async (tabId: number, { windowId }: { windowId: number }) => {
       if (windows.get(tabs.get(tabId)!.windowId)?.type !== "normal") {
@@ -241,23 +291,57 @@ export function installFakeChrome() {
         await setGroup(tabId, -1);
       }
     },
+    captureVisibleTab: vi.fn(
+      async (
+        _windowId?: number,
+        options?: { format?: "png" | "jpeg"; quality?: number },
+      ) =>
+        options?.format === "jpeg"
+          ? "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+          : "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAADklEQVR42mNk+M9QzwAEAAgAAf/7B1IAAAAASUVORK5CYII=",
+    ),
   });
   Object.assign(fakeBrowser.windows, {
     get: async (windowId: number) => windows.get(windowId),
     getAll: async () => [...windows.values()],
     getLastFocused: async () => windows.get(1),
-    update: async (windowId: number) => windows.get(windowId),
-    create: async ({ tabId }: { tabId?: number }) => {
-      const window = {
+    update: async (windowId: number, update?: Partial<FakeWindow>) => {
+      const win = windows.get(windowId);
+      if (win && update) {
+        Object.assign(win, update);
+      }
+      return win;
+    },
+    create: async ({
+      tabId,
+      url,
+      state,
+      type,
+    }: {
+      tabId?: number;
+      url?: string | string[];
+      focused?: boolean;
+      state?: FakeWindow["state"];
+      type?: "normal" | "popup";
+    }) => {
+      const window: FakeWindow = {
         id: nextWindowId++,
-        type: "normal" as const,
+        type: type ?? "normal",
         incognito: false,
+        state: state ?? "normal",
       };
       windows.set(window.id, window);
       if (tabId !== undefined) {
         tabs.get(tabId)!.windowId = window.id;
+        return { ...window, tabs: [toTab(tabs.get(tabId)!)] };
       }
-      return window;
+      const firstUrl = Array.isArray(url) ? url[0] : url;
+      const created = addTab({
+        url: firstUrl ?? "about:blank",
+        windowId: window.id,
+        active: true,
+      });
+      return { ...window, tabs: [toTab(created)] };
     },
   });
 
@@ -272,8 +356,13 @@ export function installFakeChrome() {
       incognito: tab.incognito ?? false,
       discarded: tab.discarded ?? false,
       groupId: tab.groupId ?? -1,
+      status: tab.status ?? "complete",
       ...(tab.pendingUrl !== undefined && { pendingUrl: tab.pendingUrl }),
       ...(tab.openerTabId !== undefined && { openerTabId: tab.openerTabId }),
+      ...(tab.autoDiscardable !== undefined && {
+        autoDiscardable: tab.autoDiscardable,
+      }),
+      ...(tab.frozen !== undefined && { frozen: tab.frozen }),
     };
     tabs.set(created.id, created);
     return created;
@@ -291,19 +380,21 @@ export function installFakeChrome() {
       incognitoAccess = allowed;
     },
     addIncognitoWindow() {
-      const window = {
+      const window: FakeWindow = {
         id: nextWindowId++,
-        type: "normal" as const,
+        type: "normal",
         incognito: true,
+        state: "normal",
       };
       windows.set(window.id, window);
       return window.id;
     },
     addPopupWindow() {
-      const window = {
+      const window: FakeWindow = {
         id: nextWindowId++,
-        type: "popup" as const,
+        type: "popup",
         incognito: false,
+        state: "normal",
       };
       windows.set(window.id, window);
       return window.id;

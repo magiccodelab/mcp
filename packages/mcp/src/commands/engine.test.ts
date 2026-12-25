@@ -1,5 +1,11 @@
 /** The engine against real headless Chromium (`LaunchedBackend`) and the fixture pages */
-import { readFileSync, writeFileSync } from "node:fs";
+import {
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import {
   afterAll,
@@ -14,6 +20,7 @@ import {
 import { openedTabWait, stepLimits } from "@/commands/engine";
 import { HIDDEN_TAB_MESSAGE, hiddenTabs } from "@/commands/hidden-tabs";
 import { type Harness, startHarness } from "@/commands/testing/harness";
+import { createFileAccess } from "@/thin/files";
 
 let h: Harness;
 const escapeRegExp = (text: string) =>
@@ -21,7 +28,7 @@ const escapeRegExp = (text: string) =>
 const u = (p: string) => h.fixtures.url(p);
 /** A new session (so a new tab) per test */
 const session = (capabilities: "cdp"[] = []) =>
-  h.openSession("test-app", capabilities);
+  h.openSession(undefined, capabilities);
 
 beforeAll(async () => {
   h = await startHarness();
@@ -34,6 +41,326 @@ afterEach(() => {
 });
 
 describe("output policy", () => {
+  it("saves complete HTML and JSON results when reads are larger than the inline cap", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    const page = h.backend.pageOf(await currentTabId(s));
+    await page.evaluate(() => {
+      const large = document.createElement("div");
+      large.id = "large-export";
+      large.textContent = "x".repeat(100_000);
+      document.body.replaceChildren(large);
+    });
+
+    const htmlOutput = await h.run(
+      s,
+      "get html #large-export --outer --path complete.html",
+    );
+    const html = readFileSync(path.join(h.root, "complete.html"), "utf8");
+    expect(htmlOutput).toContain("Saved 100029 bytes to");
+    expect(html).toBe(`<div id="large-export">${"x".repeat(100_000)}</div>`);
+
+    const innerOutput = await h.run(
+      s,
+      "get html #large-export --path inner.html",
+    );
+    const innerHtml = readFileSync(path.join(h.root, "inner.html"), "utf8");
+    expect(innerOutput).toContain("Saved 100000 bytes to");
+    expect(innerHtml).toBe("x".repeat(100_000));
+
+    const jsonOutput = await h.run(
+      s,
+      "eval \"() => ({ value: 'x'.repeat(100000) })\" --path result.json",
+    );
+    const json = JSON.parse(
+      readFileSync(path.join(h.root, "result.json"), "utf8"),
+    );
+    expect(jsonOutput).toContain("Saved 100012 bytes to");
+    expect(json.value).toBe("x".repeat(100_000));
+
+    const rawOutput = await h.run(
+      s,
+      "eval \"() => '<div>' + 'a'.repeat(50) + '</div>'\" --raw --path raw.html",
+    );
+    expect(rawOutput).toContain("Saved 61 bytes to");
+    expect(readFileSync(path.join(h.root, "raw.html"), "utf8")).toBe(
+      `<div>${"a".repeat(50)}</div>`,
+    );
+
+    const fileAccess = createFileAccess(async () => [h.root]);
+    const saveTestRoot = path.join(h.root, "secure-home");
+    const prevHome = process.env.BROWSER_MCP_HOME;
+    process.env.BROWSER_MCP_HOME = saveTestRoot;
+    h.engine.openSession({
+      id: "task-save-secure",
+      group: { id: "task-save-secure", name: "task-save-secure" },
+      kind: "cli",
+      mode: "debugger",
+      persistent: false,
+      capabilities: [],
+      io: {
+        async readFile(file) {
+          const res = await fileAccess.readFile({ path: file });
+          return {
+            name: res.name,
+            mimeType: res.mimeType,
+            buffer: Buffer.from(res.base64, "base64"),
+          };
+        },
+        async writeFile(file, data, opts) {
+          const res = await fileAccess.writeFile({
+            path: file,
+            base64: data.toString("base64"),
+            ...opts,
+          });
+          return res.path;
+        },
+      },
+    });
+    try {
+      await h.engine.runCommands("task-save-secure", {
+        kind: "lines",
+        input: `goto ${u("/misc")}`,
+      });
+      const savePage = h.backend.pageOf(
+        h.engine.getSession("task-save-secure")!.currentTabId!,
+      );
+      await savePage.evaluate(() => {
+        const large = document.createElement("div");
+        large.id = "large-export";
+        large.textContent = "x".repeat(100_000);
+        document.body.replaceChildren(large);
+      });
+      const saved = await h.engine.runCommands("task-save-secure", {
+        kind: "argv",
+        argv: ["get", "html", "#large-export", "--outer", "--save"],
+      });
+      expect(saved.ok, saved.error).toBe(true);
+      const savedPath = saved.steps[0]!.savedPath!;
+      expect(savedPath).toMatch(
+        /(browsermcp-outputs-[^/]+|outputs)\/get-[^/]+\.html$/,
+      );
+      expect(saved.steps[0]?.bytes).toBe(100_029);
+      expect(readFileSync(savedPath, "utf8")).toBe(
+        `<div id="large-export">${"x".repeat(100_000)}</div>`,
+      );
+      expect(statSync(path.dirname(savedPath)).mode & 0o777).toBe(0o700);
+      expect(statSync(savedPath).mode & 0o777).toBe(0o600);
+
+      // Symlinked private output directory must be rejected when dirMode === 0o700
+      const realTarget = path.join(h.root, "real-out");
+      const symOut = path.join(h.root, "sym-out");
+      symlinkSync(realTarget, symOut);
+      await expect(
+        fileAccess.writeFile({
+          path: path.join(symOut, "x.txt"),
+          base64: Buffer.from("secret").toString("base64"),
+          exclusive: true,
+          mode: 0o600,
+          dirMode: 0o700,
+        }),
+      ).rejects.toThrow(/Unsafe output directory/);
+      rmSync(symOut, { force: true });
+    } finally {
+      if (prevHome === undefined) delete process.env.BROWSER_MCP_HOME;
+      else process.env.BROWSER_MCP_HOME = prevHome;
+      await h.engine.closeSession("task-save-secure");
+    }
+
+    const emptyPath = await h.engine.runCommands(s, {
+      kind: "argv",
+      argv: ["get", "html", "--path", "   "],
+    });
+    expect(emptyPath.ok).toBe(false);
+    expect(emptyPath.error).toContain("--path takes a non-empty file path");
+
+    const bothFlags = await h.engine.runCommands(s, {
+      kind: "argv",
+      argv: ["get", "html", "--path", "x.html", "--save"],
+    });
+    expect(bothFlags.ok).toBe(false);
+    expect(bothFlags.error).toContain("either --path <file> or --save");
+
+    const fullCli = await h.engine.runCommands(
+      s,
+      { kind: "argv", argv: ["get", "html", "#large-export"] },
+      { full: true },
+    );
+    expect(fullCli.ok).toBe(true);
+    expect(fullCli.steps[0]?.output?.length).toBe(100_000);
+  });
+
+  it("supports get markdown|links|meta|--all|--offset, eval --pretty, console/requests filters, request --body-only, storage keys, and cdp --peek", async () => {
+    const s = session(["cdp"]);
+    await h.run(s, `goto ${u("/misc")}`);
+    const page = h.backend.pageOf(await currentTabId(s));
+    await page.evaluate(() => {
+      document.title = "Extract Test";
+      document.head.insertAdjacentHTML(
+        "beforeend",
+        '<meta name="description" content="Demo desc"><meta property="og:title" content="OG Title">',
+      );
+      document.body.innerHTML = `
+        <main>
+          <h1>Hello World</h1>
+          <p>Visit <a href="/docs">Docs</a> and <a href="https://example.org/x">Ext</a></p>
+          <ul><li class="item">One</li><li class="item">Two</li><li class="item">Three</li></ul>
+          <div id="hidden-box" aria-hidden="true" style="display:none">Hidden</div>
+        </main>`;
+    });
+
+    const md = await h.run(s, "get markdown");
+    expect(md).toContain("# Hello World");
+    expect(md).toContain("[Docs](");
+
+    const links = await h.run(s, "get links");
+    expect(links).toContain('"text":"Docs"');
+    expect(links).toContain("https://example.org/x");
+
+    const meta = await h.run(s, "get meta");
+    expect(meta).toContain('"description":"Demo desc"');
+    expect(meta).toContain('"title":"OG Title"');
+
+    const allItems = await h.run(s, "get text .item --all --limit 2");
+    expect(allItems).toContain('["One","Two"]');
+
+    const sliced = await h.run(s, "get text h1 --offset 6");
+    expect(sliced).toContain("World");
+
+    const pretty = await h.run(s, 'eval "() => ({ a: 1 })" --pretty');
+    expect(pretty).toContain('{\n  "a": 1\n}');
+
+    // snapshot <hidden target> must error instead of dumping the whole page
+    const hiddenSnap = await h.call(s, "snapshot #hidden-box");
+    expect(hiddenSnap.isError).toBe(true);
+    expect(hiddenSnap.text).toContain("accessibility tree");
+
+    // eval --world isolated with a ref/locator must refuse instead of silently running in MAIN world
+    const isolatedRefErr = await h.call(
+      s,
+      `eval --world isolated "el => el.tagName" getByRole('heading', { name: 'Hello World' })`,
+    );
+    expect(isolatedRefErr.isError).toBe(true);
+    expect(isolatedRefErr.text).toContain("MAIN world");
+
+    // find -i --role link --limit 1
+    const foundLink = await h.run(s, 'find "Docs" -i --role link --limit 1');
+    expect(foundLink).toContain('link "Docs"');
+
+    // console --filter & --format json & empty export sanitization
+    await h.run(
+      s,
+      'eval "() => { console.warn(\\"needle-warn\\"); console.log(\\"other-log\\"); }"',
+    );
+    const filteredConsole = await h.run(
+      s,
+      'console --level warn --filter "needle" --format json',
+    );
+    expect(filteredConsole).toContain("needle-warn");
+    expect(filteredConsole).not.toContain("other-log");
+
+    await h.run(
+      s,
+      'console --filter "no-such-xyz" --path empty-console.json --format json',
+    );
+    expect(readFileSync(path.join(h.root, "empty-console.json"), "utf8")).toBe(
+      "[]",
+    );
+
+    await h.run(s, 'console --filter "no-such-xyz" --path empty-console.txt');
+    expect(readFileSync(path.join(h.root, "empty-console.txt"), "utf8")).toBe(
+      "",
+    );
+
+    // requests --method --status --format json
+    const reqJson = await h.run(
+      s,
+      "requests --method GET --status 2xx --format json",
+    );
+    expect(reqJson).toContain('"method":"GET"');
+
+    // request --body-only --path
+    const reqList = await h.run(s, 'requests --filter "api/data"');
+    const apiId = /#(\d+)/.exec(reqList)?.[1];
+    expect(apiId).toBeTruthy();
+    await h.run(s, `request ${apiId} --body-only --path api-body.json`);
+    const bodyRaw = readFileSync(path.join(h.root, "api-body.json"), "utf8");
+    expect(bodyRaw).not.toContain("Request headers:");
+    expect(() => JSON.parse(bodyRaw)).not.toThrow();
+
+    // storage keys
+    await h.run(s, 'storage local set k1 "hello"');
+    const keysOut = await h.run(s, "storage local keys");
+    expect(keysOut).toContain('"key":"k1"');
+    expect(keysOut).toContain('"bytes":5');
+
+    // cdp events --peek keeps buffer intact
+    await h.run(s, "cdp Network.enable\ncdp on Network.requestWillBeSent");
+    await h.run(s, `goto ${u("/misc")}`);
+    const peek1 = await h.run(s, "cdp events Network.requestWillBeSent --peek");
+    const peek2 = await h.run(s, "cdp events Network.requestWillBeSent --peek");
+    expect(peek1).toContain("Network.requestWillBeSent");
+    expect(peek2).toContain("Network.requestWillBeSent");
+    // extra unquoted args on cdp raw call fail explicitly instead of silently dropping
+    const cdpExtra = await h.call(s, "cdp Runtime.evaluate foo bar");
+    expect(cdpExtra.isError).toBe(true);
+    expect(cdpExtra.text).toContain("at most 1 extra argument");
+
+    // cdp on --save and storage set --save fail explicitly instead of creating 0-byte files
+    const cdpOnSave = await h.call(s, "cdp on Network.loadingFinished --save");
+    expect(cdpOnSave.isError).toBe(true);
+    expect(cdpOnSave.text).toContain("doesn't produce output");
+    const storageSetSave = await h.call(
+      s,
+      "storage local set tmp_k tmp_v --save",
+    );
+    expect(storageSetSave.isError).toBe(true);
+    expect(storageSetSave.text).toContain("storage keys");
+
+    // cdp events --path write failure must NOT drop buffered events
+    h.engine.openSession({
+      id: "task-fail-write",
+      group: { id: "task-fail-write", name: "task-fail-write" },
+      kind: "cli",
+      mode: "debugger",
+      persistent: false,
+      capabilities: ["cdp"],
+      io: {
+        readFile: async () => {
+          throw new Error("no read");
+        },
+        writeFile: async () => {
+          throw new Error("disk full");
+        },
+      },
+    });
+    await h.engine.runCommands("task-fail-write", {
+      kind: "lines",
+      input: `goto ${u("/misc")}\ncdp Network.enable\ncdp on Network.requestWillBeSent\nreload`,
+    });
+    const failedExport = await h.engine.runCommands("task-fail-write", {
+      kind: "lines",
+      input: "cdp events Network.requestWillBeSent --path /cannot/write.txt",
+    });
+    expect(failedExport.ok).toBe(false);
+    expect(failedExport.error).toContain("disk full");
+    const stillBuffered = await h.engine.runCommands("task-fail-write", {
+      kind: "lines",
+      input: "cdp events Network.requestWillBeSent --peek",
+    });
+    expect(stillBuffered.ok).toBe(true);
+    expect(stillBuffered.steps[0]?.output).toContain(
+      "Network.requestWillBeSent",
+    );
+    await h.engine.closeSession("task-fail-write");
+
+    // requests --status validates even when buffer is empty
+    await h.run(s, "requests --clear");
+    const badStatus = await h.call(s, "requests --status bogus");
+    expect(badStatus.isError).toBe(true);
+    expect(badStatus.text).toContain("Invalid --status filter");
+  });
+
   it("prints one line per action, read output inline and a trailer", async () => {
     const s = session();
     const text = await h.run(
@@ -45,7 +372,8 @@ click getByRole('button', { name: 'Submit order' })
 get text h1
 goto ${u("/dialogs")}`,
     );
-    expect(text).toBe(`✓ goto ${u("/form")}
+    expect(text).toBe(`[instance: instance-testb1 "Chrome" (default)]
+✓ goto ${u("/form")}
 ✓ fill getByLabel('Customer name')
 ✓ check getByLabel('Medium')
 ✓ click getByRole('button', { name: 'Submit order' }) — → /post
@@ -113,13 +441,15 @@ Page: ${u("/dialogs")} — "Dialogs"`);
     const text = await h.run(s, `goto ${u("/big")}\nsnapshot`);
     expect(text.length).toBeLessThan(10_400);
     expect(text).toMatch(
-      /… cut at \d+ of \d+ characters: --max all reads the first 75000, or narrow it with `find/,
+      /… cut at \d+ of \d+ characters: --max all reads the first 75000, or narrow with a target or --depth, or use --path <file> \/ --save to export completely/,
     );
     const more = await h.run(s, "snapshot --max 30000");
     expect(more.length).toBeGreaterThan(20_000);
     const all = await h.run(s, "snapshot --max all");
     expect(all.length).toBeGreaterThan(70_000);
-    expect(all).toMatch(/… cut at \d+ of \d+ characters: narrow it with/);
+    expect(all).toMatch(
+      /… cut at \d+ of \d+ characters: narrow with a target or --depth, or use --path <file> \/ --save to export completely/,
+    );
     const small = await h.run(s, "get text --max 200");
     expect(small.length).toBeLessThan(500);
   });
@@ -568,21 +898,70 @@ get text getByRole('listitem').first()`,
     expect(await h.run(s, 'requests --filter "api"')).not.toContain("/misc");
   });
 
-  it("takes JPEG screenshots that fit, and saves them", async () => {
+  it("takes full-resolution stitched PNG screenshots on ultra-tall pages and bounded JPEGs with --max-side", async () => {
     const s = session();
-    await h.run(s, `goto ${u("/big")}`);
-    const { result, text } = await h.call(
+    await h.run(s, `goto ${u("/scroll")}`);
+    const bounded = await h.call(
       s,
-      "screenshot --full --path shot.jpg",
+      "screenshot --full --max-side 1568 --path shot.jpg",
     );
-    const image = result.content.find((item) => item.type === "image") as {
-      data: string;
-      mimeType: string;
-    };
-    expect(image.mimeType).toBe("image/jpeg");
-    const [, width, height] = /(\d+)×(\d+) JPEG/.exec(text) ?? [];
-    expect(Math.max(Number(width), Number(height))).toBeLessThanOrEqual(1568);
-    expect(text).toContain(`saved to ${path.join(h.root, "shot.jpg")}`);
+    const boundedImg = bounded.result.content.find(
+      (item) => item.type === "image",
+    ) as { data: string; mimeType: string };
+    expect(boundedImg.mimeType).toBe("image/jpeg");
+    const [, bw, bh] = /(\d+)×(\d+) JPEG/.exec(bounded.text) ?? [];
+    expect(Math.max(Number(bw), Number(bh))).toBeLessThanOrEqual(1568);
+    expect(bounded.text).toContain(`saved to ${path.join(h.root, "shot.jpg")}`);
+
+    // Ultra-tall page (>16,384px): --path preserves full native resolution via lossless tiled PNG
+    await h.run(s, `goto ${u("/big")}`);
+    const beforeScroll = await h.run(s, 'eval "() => [scrollX, scrollY]"');
+    const tall = await h.call(s, "screenshot --full --path full-big.png");
+    const tallImg = tall.result.content.find(
+      (item) => item.type === "image",
+    ) as { data: string; mimeType: string };
+    expect(tallImg.mimeType).toBe("image/png");
+    const [, tw, th] = /(\d+)×(\d+) PNG/.exec(tall.text) ?? [];
+    expect(Number(tw)).toBeGreaterThanOrEqual(800);
+    expect(Number(th)).toBeGreaterThan(16_384);
+    expect(tall.text).toMatch(/\d+ tiles/);
+    expect(tall.text).toContain(
+      `saved to ${path.join(h.root, "full-big.png")}`,
+    );
+    const savedBytes = readFileSync(path.join(h.root, "full-big.png"));
+    expect(savedBytes.subarray(1, 4).toString()).toBe("PNG");
+    expect(savedBytes.readUInt32BE(16)).toBe(Number(tw));
+    expect(savedBytes.readUInt32BE(20)).toBe(Number(th));
+    // Scroll position and DOM styles restored after tiled capture
+    expect(await h.run(s, 'eval "() => [scrollX, scrollY]"')).toBe(
+      beforeScroll,
+    );
+  });
+
+  it("leaves zero cursor DOM or window.__browsermcp_* globals on click and target eval", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    await h.run(s, 'click #far\neval "el => el.textContent" h1');
+    const leaks = await h.run(
+      s,
+      `eval "() => ({ cursor: !!document.getElementById('__browsermcp_cursor'), globals: Object.keys(window).filter(k => k.includes('browsermcp')) })"`,
+    );
+    expect(leaks).toContain('{"cursor":false,"globals":[]}');
+  });
+
+  it("supports eval --world isolated and wait --quiet", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    await h.run(s, `eval "() => { window.__mainOnly = 'secret'; }"`);
+    const isolated = await h.run(
+      s,
+      `eval --world isolated "() => ({ title: document.title, seen: typeof window.__mainOnly })"`,
+    );
+    expect(isolated).toContain('"title":"Misc"');
+    expect(isolated).toContain('"seen":"undefined"');
+    expect(await h.run(s, "wait --quiet 100 --timeout 2000")).not.toContain(
+      "✗",
+    );
   });
 
   it("saves the page as a PDF, without overwriting a file it named itself", async () => {
@@ -708,14 +1087,16 @@ describe("tabs", () => {
     );
     expect(list).toContain(`${userTab} "acme/widget: Widgets for everyone"`);
     const own = Number(/\* (\d+)/.exec(list)?.[1]);
-    expect(h.backend.appOf(own)).toBe("test-app");
+    expect(h.backend.sessionOf(own)).toBe(s);
+    expect(h.backend.originOf(own)).toBe("ai");
     expect(await h.run(s, `tab close ${userTab}`)).toContain(
       `Tab ${userTab} isn't one you opened`,
     );
     expect(await h.run(s, `tab select ${userTab}\nget title`)).toContain(
       "acme/widget",
     );
-    expect(h.backend.appOf(userTab)).toBe("test-app");
+    expect(h.backend.sessionOf(userTab)).toBe(s);
+    expect(h.backend.originOf(userTab)).toBe("user");
     expect(await h.run(s, `tab close ${own}`)).toContain(`✓ tab close ${own}`);
     expect(h.backend.tabs().some((tab) => tab.tabId === own)).toBe(false);
     expect(await h.run(s, "tab new\ntab list")).toMatch(
@@ -733,7 +1114,8 @@ describe("tabs", () => {
     expect(text).toMatch(/opened tab \d+ "Pizza order"/);
     const tabId = /opened tab (\d+)/.exec(text)?.[1];
     expect(tabId).toBeTruthy();
-    expect(h.backend.appOf(Number(tabId))).toBe("test-app");
+    expect(h.backend.sessionOf(Number(tabId))).toBe(s);
+    expect(h.backend.originOf(Number(tabId))).toBe("ai");
     expect(await h.run(s, `tab select ${tabId}\nget title`)).toContain(
       "Pizza order",
     );
@@ -775,11 +1157,11 @@ describe("tabs", () => {
     expect(Date.now() - started).toBeLessThan(15_000);
   });
 
-  it("uses a tab dragged into the app's group", async () => {
+  it("uses a tab dragged into the session's group", async () => {
     const s = session();
     await h.run(s, `goto ${u("/misc")}`);
     const dragged = await h.backend.openUserTab(u("/repo"));
-    h.backend.assign(dragged, "test-app");
+    h.backend.assign(dragged, s);
     expect(await h.run(s, "get title")).toContain("acme/widget");
     h.backend.assign(dragged, null);
     // Releasing the tab takes a few CDP round trips, which a loaded machine slows
@@ -805,14 +1187,34 @@ describe("tabs", () => {
     expect(order).toEqual(["s1", "s2"]);
   });
 
-  it("releases tabs when the session closes, keeping them open", async () => {
+  it("cleans up AI tabs on session close while keeping user tabs open", async () => {
     const s = session();
     await h.run(s, `goto ${u("/misc")}`);
-    const tabId = Number(/\* (\d+)/.exec(await h.run(s, "tab list"))?.[1]);
-    expect(h.backend.isClaimed(tabId)).toBe(true);
-    await h.engine.closeSession(s);
-    expect(h.backend.isClaimed(tabId)).toBe(false);
-    expect(h.backend.tabs().some((tab) => tab.tabId === tabId)).toBe(true);
+    const aiTab = Number(/\* (\d+)/.exec(await h.run(s, "tab list"))?.[1]);
+    const userTab = await h.backend.openUserTab(u("/repo"));
+    h.backend.assign(userTab, s);
+    await h.run(s, "get title");
+    expect(h.backend.isClaimed(aiTab)).toBe(true);
+    expect(h.backend.isClaimed(userTab)).toBe(true);
+
+    // Default close-ai-tabs closes AI tab and ungroups user tab without closing it
+    const res = await h.engine.closeSession(s);
+    expect(h.backend.isClaimed(aiTab)).toBe(false);
+    expect(h.backend.isClaimed(userTab)).toBe(false);
+    expect(res.closedTabIds).toEqual([aiTab]);
+    expect(res.ungroupedTabIds).toEqual([userTab]);
+    expect(h.backend.tabs().some((tab) => tab.tabId === aiTab)).toBe(false);
+    expect(h.backend.tabs().some((tab) => tab.tabId === userTab)).toBe(true);
+    expect(h.backend.sessionOf(userTab)).toBeUndefined();
+
+    // ungroup-only keeps AI tabs open and ungrouped
+    const s2 = session();
+    await h.run(s2, `goto ${u("/misc")}`);
+    const aiTab2 = Number(/\* (\d+)/.exec(await h.run(s2, "tab list"))?.[1]);
+    const res2 = await h.engine.closeSession(s2, { action: "ungroup-only" });
+    expect(res2.closedTabIds).toEqual([]);
+    expect(res2.ungroupedTabIds).toEqual([aiTab2]);
+    expect(h.backend.tabs().some((tab) => tab.tabId === aiTab2)).toBe(true);
   });
 
   it("passes on the backend's pause and unavailable messages", async () => {
@@ -880,7 +1282,7 @@ cdp events Network.requestWillBeSent --max 2000`,
     expect(await paused).toContain("⏸ The debugger is paused");
     expect(await h.run(s, "cdp Debugger.resume")).not.toContain("⏸");
 
-    await h.engine.closeSession(s);
+    await h.engine.closeSession(s, { action: "ungroup-only" });
     const page = h.backend.pageOf(tabId);
     expect(await page.evaluate(() => matchMedia("print").matches)).toBe(false);
     const headers = await Promise.all([
@@ -1088,5 +1490,229 @@ describe("zoom", () => {
     } finally {
       await zoomed.close();
     }
+  });
+});
+
+describe("v2 commands & CLI execution", () => {
+  it("supports instance list|use|current, browser alias, tab new --instance, and session info|list", async () => {
+    const s1 = session();
+    const s2 = session();
+
+    // instance is always visible in help even with 1 browser
+    const helpText = await h.run(s1, "help");
+    expect(helpText).toContain("instance list | instance use");
+    expect(helpText).toContain("cookies");
+    expect(helpText).toContain("storage");
+    expect(helpText).toContain("session list | session info");
+
+    // help --json and help <cmd> --json return structured metadata
+    const helpJsonOut = await h.cli(s1, {
+      kind: "argv",
+      argv: ["help", "--json"],
+    });
+    expect(helpJsonOut.ok).toBe(true);
+    expect(helpJsonOut.exitCode).toBe(0);
+    const catalog = JSON.parse(helpJsonOut.steps[0].output!);
+    expect(catalog.concepts.instance).toContain("Chrome profile");
+    expect(catalog.concepts.session).toContain("tab group");
+    expect(
+      catalog.commands.some((c: { name: string }) => c.name === "cookies"),
+    ).toBe(true);
+
+    const waitJsonOut = await h.cli(s1, {
+      kind: "argv",
+      argv: ["help", "wait", "--json"],
+    });
+    const waitMeta = JSON.parse(waitJsonOut.steps[0].output!);
+    expect(waitMeta.name).toBe("wait");
+    expect(waitMeta.flags.network).toBe("boolean");
+    expect(waitMeta.flags.fn).toBe("string");
+
+    // instance list / use / current and browser alias
+    const instList = await h.run(s1, "instance list");
+    expect(instList).toContain('* instance-testb1 "Chrome"');
+    expect(await h.run(s1, "instance current")).toContain(
+      'instance-testb1 "Chrome"',
+    );
+    expect(await h.run(s1, "instance use Chrome")).toContain(
+      'new tabs open in instance-testb1 ("Chrome")',
+    );
+    expect(await h.run(s1, "browser use instance-testb1")).toContain(
+      'new tabs open in instance-testb1 ("Chrome")',
+    );
+    expect(await h.run(s1, "instance use Missing")).toContain(
+      'There\'s no browser "Missing"',
+    );
+
+    // tab new --instance and --browser
+    const tabRes = await h.run(
+      s1,
+      `tab new --instance instance-testb1 ${u("/misc")}`,
+    );
+    expect(tabRes).toMatch(/✓ tab new --instance instance-testb1 .* — tab \d+/);
+    expect(await h.run(s2, `tab new --browser Chrome ${u("/form")}`)).toMatch(
+      /✓ tab new --browser Chrome .* — tab \d+/,
+    );
+
+    // session info and session list
+    const infoOut = await h.run(s1, "session info");
+    expect(infoOut).toContain(`id: ${s1}`);
+    expect(infoOut).toContain("instance: instance-testb1");
+    const listOut = await h.run(s1, "session list");
+    expect(listOut).toContain(`* ${s1}`);
+    expect(listOut).toContain(`  ${s2}`);
+  });
+
+  it("supports cookies get|set|clear with flags and value masking", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+    const setOut = await h.run(
+      s,
+      'cookies set session_tok "secret-val" --httpOnly --sameSite Lax --path /',
+    );
+    expect(setOut).toContain("✓ cookies set session_tok");
+    expect(setOut).not.toContain("secret-val");
+
+    const getOut = await h.run(s, "cookies get --name session_tok");
+    expect(getOut).toContain('"name":"session_tok"');
+    expect(getOut).toContain('"value":"secret-val"');
+    expect(getOut).toContain('"httpOnly":true');
+    expect(getOut).toContain('"sameSite":"Lax"');
+
+    const headerOut = await h.run(
+      s,
+      "cookies get --name session_tok --format header",
+    );
+    expect(headerOut).toContain("session_tok=secret-val");
+
+    const savedCookies = await h.run(
+      s,
+      "cookies get --name session_tok --path cookies.json",
+    );
+    expect(savedCookies).toContain("Saved ");
+    expect(
+      JSON.parse(readFileSync(path.join(h.root, "cookies.json"), "utf8")),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "session_tok", value: "secret-val" }),
+      ]),
+    );
+
+    const badSave = await h.call(s, "cookies set bad_k bad_v --save");
+    expect(badSave.isError).toBe(true);
+    expect(badSave.text).toContain("cookies get");
+
+    // Sessions with supportsWrite: false reject --path/--save upfront
+    h.engine.openSession({
+      id: "task-ro-io",
+      group: { id: "task-ro-io", name: "task-ro-io" },
+      kind: "api",
+      mode: "debugger",
+      persistent: false,
+      capabilities: [],
+      io: {
+        supportsWrite: false,
+        readFile: async () => {
+          throw new Error("no read");
+        },
+        writeFile: async () => {
+          throw new Error("no write");
+        },
+      },
+    });
+    const noWrite = await h.engine.runCommands("task-ro-io", {
+      kind: "argv",
+      argv: ["get", "title", "--path", "out.txt"],
+    });
+    expect(noWrite.ok).toBe(false);
+    expect(noWrite.error).toContain("not available on this session");
+    await h.engine.closeSession("task-ro-io");
+
+    await h.run(s, "cookies clear session_tok");
+    const afterClear = await h.run(s, "cookies get --name session_tok");
+    expect(afterClear).toContain("\n[]");
+  });
+
+  it("supports storage local|session get|set|delete|clear", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+
+    const setOut = await h.run(
+      s,
+      'storage local set theme dark\nstorage session set draft "hello world"',
+    );
+    expect(setOut).toContain("✓ storage local set theme");
+    expect(setOut).toContain("✓ storage session set draft");
+    expect(setOut).not.toContain("dark");
+
+    expect(await h.run(s, "storage local get theme")).toContain("\ndark");
+    expect(await h.run(s, "storage session get")).toContain(
+      '{"draft":"hello world"}',
+    );
+
+    await h.run(s, "storage local delete theme\nstorage session clear");
+    expect(await h.run(s, "storage local get theme")).toContain("\n(none)");
+    expect(await h.run(s, "storage session get")).toContain("\n{}");
+  });
+
+  it("supports wait --network, --load, --fn and get html|box", async () => {
+    const s = session();
+    const out = await h.run(
+      s,
+      `goto ${u("/misc")}
+wait --load
+wait --network
+wait --fn "() => document.getElementById('late').textContent === 'Loaded later'" --timeout 3000
+get html #late
+get html #late --outer
+get box #far`,
+    );
+    expect(out).toContain("✓ wait --load");
+    expect(out).toContain("✓ wait --network");
+    expect(out).toContain("✓ wait --fn");
+    expect(out).toContain("Loaded later");
+    expect(out).toContain('<p id="late">Loaded later</p>');
+    const boxLine = out.split("\n").find((l) => l.startsWith('{"x":'));
+    expect(boxLine).toBeTruthy();
+    const box = JSON.parse(boxLine!);
+    expect(box.width).toBeGreaterThan(0);
+    expect(box.height).toBeGreaterThan(0);
+
+    expect(await h.run(s, 'wait --fn "() => false" --timeout 250')).toContain(
+      "Timed out after 250 ms waiting for condition",
+    );
+  });
+
+  it("supports multiline eval in DSL and argv/batch via runCommands", async () => {
+    const s = session();
+    await h.run(s, `goto ${u("/misc")}`);
+
+    const dslOut = await h.run(
+      s,
+      `eval "() => {
+  const heading = document.querySelector('h1').textContent;
+  return heading + ':' + (2 + 3);
+}"`,
+    );
+    expect(dslOut).toContain('"Misc:5"');
+
+    const cliOut = await h.cli(s, {
+      kind: "batch",
+      steps: [
+        {
+          kind: "argv",
+          argv: [
+            "eval",
+            `() => {\n  const a = 'ok';\n  const b = "!";\n  return a + b;\n}`,
+          ],
+        },
+        { kind: "lines", input: "get title" },
+      ],
+    });
+    expect(cliOut.ok).toBe(true);
+    expect(cliOut.exitCode).toBe(0);
+    expect(cliOut.steps[0].output).toBe('"ok!"');
+    expect(cliOut.steps[1].output).toBe("Misc");
+    expect(cliOut.page?.title).toBe("Misc");
   });
 });

@@ -1,6 +1,70 @@
 import type { Browser } from "wxt/browser";
 
-/** Chrome's tab group colors, in the order apps get them */
+import {
+  type CleanupPolicy,
+  type ConnectedInstanceSummary,
+  type DefaultInstanceState,
+  MAX_IDLE_TIMEOUT_MINUTES,
+  type SessionCleanupAction,
+  type TabOrigin,
+} from "@browsermcp/protocol";
+
+export type {
+  CleanupPolicy,
+  ConnectedInstanceSummary,
+  DefaultInstanceState,
+  SessionCleanupAction,
+  TabOrigin,
+};
+
+/** Supported cleanup behaviors when a task session ends or is idle-reclaimed */
+export const SESSION_CLEANUP_ACTIONS = [
+  "close-ai-tabs",
+  "ungroup-only",
+  "keep",
+] as const satisfies readonly SessionCleanupAction[];
+
+export function isValidSessionCleanupAction(
+  value: unknown,
+): value is SessionCleanupAction {
+  return (
+    typeof value === "string" &&
+    (SESSION_CLEANUP_ACTIONS as readonly string[]).includes(value)
+  );
+}
+
+export function isValidIdleTimeoutMinutes(
+  value: unknown,
+): value is number | null {
+  return (
+    value === null ||
+    (typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 1 &&
+      value <= MAX_IDLE_TIMEOUT_MINUTES)
+  );
+}
+
+export function validateCleanupPolicy(policy: unknown): CleanupPolicy {
+  if (typeof policy !== "object" || policy === null) {
+    throw new Error("Invalid cleanup policy");
+  }
+  const { onSessionEnd, idleTimeoutMinutes } = policy as {
+    onSessionEnd?: unknown;
+    idleTimeoutMinutes?: unknown;
+  };
+  if (!isValidSessionCleanupAction(onSessionEnd)) {
+    throw new Error(`Invalid cleanup action: ${String(onSessionEnd)}`);
+  }
+  if (!isValidIdleTimeoutMinutes(idleTimeoutMinutes)) {
+    throw new Error(
+      `Invalid idle timeout minutes: ${String(idleTimeoutMinutes)} (expected null or integer 1..${MAX_IDLE_TIMEOUT_MINUTES})`,
+    );
+  }
+  return { onSessionEnd, idleTimeoutMinutes };
+}
+
+/** Chrome's tab group colors, in the order sessions get them */
 export const TAB_GROUP_COLORS = [
   "blue",
   "red",
@@ -14,7 +78,7 @@ export const TAB_GROUP_COLORS = [
 ] as const satisfies readonly `${Browser.tabGroups.Color}`[];
 export type TabGroupColor = (typeof TAB_GROUP_COLORS)[number];
 
-/** Roughly how Chrome draws each group color, for the toolbar badge and the popup */
+/** Roughly how Chrome draws each group color in light mode, for the toolbar badge and the popup */
 export const TAB_GROUP_HEX: Record<TabGroupColor, string> = {
   blue: "#1a73e8",
   red: "#d93025",
@@ -27,7 +91,7 @@ export const TAB_GROUP_HEX: Record<TabGroupColor, string> = {
   grey: "#5f6368",
 };
 
-/** Chrome's text color on each group color: dark on the light ones */
+/** Chrome's text color on each light-mode group color: dark on the light ones */
 export const TAB_GROUP_TEXT: Record<TabGroupColor, string> = {
   blue: "#fff",
   red: "#fff",
@@ -38,6 +102,32 @@ export const TAB_GROUP_TEXT: Record<TabGroupColor, string> = {
   cyan: "#fff",
   orange: "#202124",
   grey: "#fff",
+};
+
+/** Roughly how Chrome draws each group color in dark mode, for dark-mode badge parity */
+export const TAB_GROUP_HEX_DARK: Record<TabGroupColor, string> = {
+  blue: "#8ab4f8",
+  red: "#f28b82",
+  yellow: "#fdd663",
+  green: "#81c995",
+  pink: "#ff8bcb",
+  purple: "#c58af9",
+  cyan: "#78d9ec",
+  orange: "#fcad70",
+  grey: "#dadce0",
+};
+
+/** Chrome's text color on each dark-mode group color */
+export const TAB_GROUP_TEXT_DARK: Record<TabGroupColor, string> = {
+  blue: "#202124",
+  red: "#202124",
+  yellow: "#202124",
+  green: "#202124",
+  pink: "#202124",
+  purple: "#202124",
+  cyan: "#202124",
+  orange: "#202124",
+  grey: "#202124",
 };
 
 /**
@@ -66,12 +156,22 @@ export type ConnectionStatus =
   /** The daemon refused this browser (close code 4002): too many browsers are connected (`MAX_BROWSERS`), or, with daemons before 2.4, another browser or profile holds its connection */
   | { state: "anotherBrowser" };
 
-/** An AI app using the browser, with its tabs, for the popup */
-export type BrowserControlApp = {
+/** A tab inside an active task session, for the popup */
+export type BrowserControlTab = {
+  tabId: number;
+  title: string;
+  url: string;
+  attached: boolean;
+  origin: TabOrigin;
+};
+
+/** An isolated AI task session using the browser, with its tabs, for the popup */
+export type BrowserControlSession = {
   id: string;
   name: string;
+  clientName?: string;
   color: TabGroupColor;
-  tabs: { tabId: number; title: string; url: string; attached: boolean }[];
+  tabs: BrowserControlTab[];
 };
 
 /** What the popup shows (`getBrowserControl`) */
@@ -84,5 +184,16 @@ export type BrowserControlView = {
   relayPort: number | null;
   /** The name the user gave this browser profile (`ExtensionState.label`), or `null` */
   label: string | null;
-  apps: BrowserControlApp[];
+  /** Fixed human-/AI-selectable browser instance ID (`instance-xxxxxx`) */
+  instanceId: string;
+  /** Daemon version reported by `connection` (`connected`, `updateServer`, or `updateExtension`), when known */
+  daemonVersion?: string;
+  /** User-configured session cleanup and idle auto-reclaim policy */
+  cleanupPolicy: CleanupPolicy;
+  /** Global unique default browser instance state synced from the daemon, or null when disconnected/unknown */
+  defaultInstance?: DefaultInstanceState | null;
+  sessions: BrowserControlSession[];
 };
+
+/** Alias for `BrowserControlView` */
+export type BrowserControlState = BrowserControlView;

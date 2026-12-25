@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 
 import { KeyRoundIcon, PauseIcon, PlayIcon } from "lucide-react";
 
@@ -6,15 +6,28 @@ import {
   type ConnectionStatus,
   sendBrowserControlMessage,
   TAB_GROUP_HEX,
+  TAB_GROUP_HEX_DARK,
   TAB_GROUP_TEXT,
+  TAB_GROUP_TEXT_DARK,
+  type TabGroupColor,
   useBrowserControl,
 } from "@browsermcp/extension-core/popup";
 
+import { InstanceBadge } from "./instance-badge";
 import { APP_NAME, UPDATE_EXTENSION_URL, UPDATE_SERVER_URL } from "./links";
 import { Alert, Button, ErrorAlert, openPage } from "./ui";
 
+function groupStyle(color: TabGroupColor): CSSProperties {
+  return {
+    "--group-bg": TAB_GROUP_HEX[color],
+    "--group-fg": TAB_GROUP_TEXT[color],
+    "--group-dark-bg": TAB_GROUP_HEX_DARK[color],
+    "--group-dark-fg": TAB_GROUP_TEXT_DARK[color],
+  } as CSSProperties;
+}
+
 /**
- * The popup's browser control: the connection to the Browser MCP server (or what to update), **Allow** for a new server, the AI apps using the browser with their tabs, and **Stop** / **Resume**
+ * The popup's browser control: the fixed instance ID, the connection to the Browser MCP server (or what to update), **Allow** for a new server, active task sessions with their tabs, and **Stop** / **Resume**
  */
 export function BrowserControlPanel() {
   const [view, refresh] = useBrowserControl();
@@ -40,78 +53,112 @@ export function BrowserControlPanel() {
 
   return (
     <div className="flex flex-col">
+      <InstanceBadge
+        instanceId={view.instanceId}
+        label={view.label}
+        defaultInstance={view.defaultInstance}
+        connected={paired}
+        onSetDefault={(targetId) =>
+          run(() =>
+            sendBrowserControlMessage("setDefaultInstance", {
+              instanceId: targetId,
+            }),
+          )()
+        }
+        className="border-t"
+      />
       {error && (
-        <div className="px-4 pb-3">
+        <div className="px-4 py-2">
           <ErrorAlert>{error}</ErrorAlert>
         </div>
       )}
       <ConnectionAlert
         connection={connection}
         legacyServer={view.legacyServer}
+        daemonVersion={view.daemonVersion}
         onAllow={(publicKey) =>
           run(() => sendBrowserControlMessage("allowDaemon", { publicKey }))()
         }
+        onRetry={run(() => sendBrowserControlMessage("ping"))}
       />
 
       {paired && (
         <section
-          aria-labelledby="browser-control-apps"
+          aria-labelledby="browser-control-sessions"
           className="space-y-3 px-4 py-3"
         >
           <h2
-            id="browser-control-apps"
+            id="browser-control-sessions"
             className="text-xs font-medium text-muted-foreground"
           >
-            AI apps
+            Task sessions
           </h2>
-          {view.apps.length === 0 ? (
-            <p className="text-muted-foreground">
-              No AI apps are using this browser.
-            </p>
+          {view.sessions.length === 0 ? (
+            <p className="text-muted-foreground">No active task sessions.</p>
           ) : (
             <ul className="space-y-3">
-              {view.apps.map((app) => (
-                <li key={app.id}>
-                  {/* The app's tab group as Chrome draws it: its name on its color, and a line in that color by its tabs */}
-                  <span
-                    className="inline-block max-w-full truncate rounded-md px-1.5 py-px text-xs font-medium"
-                    style={{
-                      backgroundColor: TAB_GROUP_HEX[app.color],
-                      color: TAB_GROUP_TEXT[app.color],
-                    }}
-                  >
-                    {app.name}
-                  </span>
-                  <ul
-                    className="ms-1 mt-1 border-s-2 ps-1"
-                    style={{ borderColor: TAB_GROUP_HEX[app.color] }}
-                  >
-                    {app.tabs.map((tab) => (
-                      <li key={tab.tabId}>
-                        <button
-                          type="button"
-                          title={tab.url}
-                          className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-start outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                          onClick={run(() =>
-                            sendBrowserControlMessage("switchToTab", {
-                              tabId: tab.tabId,
-                            }),
-                          )}
-                        >
-                          <span className="min-w-0 flex-1 truncate">
-                            {tab.title}
+              {view.sessions.map((session) => {
+                const vars = groupStyle(session.color);
+                return (
+                  <li key={session.id} data-testid={`session-${session.id}`}>
+                    {/* The session's tab group as Chrome draws it in light/dark mode: its name on its color, and a line in that color by its tabs */}
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="tab-group-badge inline-block max-w-full truncate rounded-md px-1.5 py-px text-xs font-medium"
+                        style={vars}
+                      >
+                        {session.name}
+                      </span>
+                      {session.clientName &&
+                        session.clientName !== session.name && (
+                          <span className="min-w-0 truncate text-xs text-muted-foreground">
+                            {session.clientName}
                           </span>
-                          {tab.attached && (
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              In use
+                        )}
+                    </div>
+                    <ul
+                      className="tab-group-rail ms-1 mt-1 border-s-2 ps-1"
+                      style={vars}
+                    >
+                      {session.tabs.map((tab) => (
+                        <li
+                          key={tab.tabId}
+                          data-testid={`session-tab-${tab.tabId}`}
+                          data-origin={tab.origin}
+                        >
+                          <button
+                            type="button"
+                            title={tab.url}
+                            className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-start outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                            onClick={run(() =>
+                              sendBrowserControlMessage("switchToTab", {
+                                tabId: tab.tabId,
+                              }),
+                            )}
+                          >
+                            <span className="min-w-0 flex-1 truncate">
+                              {tab.title || tab.url}
                             </span>
-                          )}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </li>
-              ))}
+                            {tab.origin === "user" && (
+                              <span
+                                data-testid="user-tab-badge"
+                                className="shrink-0 rounded border border-border bg-muted px-1.5 py-px text-[10px] font-medium text-muted-foreground"
+                              >
+                                User tab
+                              </span>
+                            )}
+                            {tab.attached && (
+                              <span className="shrink-0 text-xs font-medium text-success">
+                                In use
+                              </span>
+                            )}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
@@ -152,33 +199,59 @@ export function BrowserControlPanel() {
 function ConnectionAlert({
   connection,
   legacyServer,
+  daemonVersion,
   onAllow,
+  onRetry,
 }: {
   connection: ConnectionStatus;
   legacyServer: boolean;
+  daemonVersion?: string;
   onAllow: (publicKey: string) => void;
+  onRetry: () => void;
 }) {
   if (connection.state === "connected") {
     return connection.pairing === "pending" ? (
       <AllowAlert connection={connection} onAllow={onAllow} />
     ) : (
       <>
-        {legacyServer && <UpdateAlert kind="server" />}
+        {legacyServer && (
+          <UpdateAlert kind="server" daemonVersion={daemonVersion} />
+        )}
         <p className="flex items-center gap-2 border-y bg-muted/60 px-4 py-2">
           <span
             aria-hidden
             className="size-2 shrink-0 rounded-full bg-success"
           />
-          Connected to the {APP_NAME} server
+          <span className="min-w-0 flex-1 truncate">
+            Connected to the {APP_NAME} server
+          </span>
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">
+            :{connection.port}
+          </span>
         </p>
       </>
     );
   }
   if (connection.state === "updateExtension") {
-    return <UpdateAlert kind="extension" />;
+    return (
+      <UpdateAlert
+        kind="extension"
+        daemonVersion={daemonVersion ?? connection.daemonVersion}
+      />
+    );
   }
   if (connection.state === "updateServer" || legacyServer) {
-    return <UpdateAlert kind="server" />;
+    return (
+      <UpdateAlert
+        kind="server"
+        daemonVersion={
+          daemonVersion ??
+          (connection.state === "updateServer"
+            ? connection.daemonVersion
+            : undefined)
+        }
+      />
+    );
   }
   // Searching, the server refused this browser (too many connected, or another one in use with servers before 2.4), or the program on the port couldn't be verified
   if (connection.state === "untrusted") {
@@ -190,24 +263,29 @@ function ConnectionAlert({
         >
           The program on its port couldn't prove it's the {APP_NAME} server.
           Restart your AI app, and if this stays, check what else runs on ports
-          9010 to 9012.
+          9010–9012.
         </Alert>
       </div>
     );
   }
   return (
-    <div role="alert" className="space-y-1 border-y bg-muted/60 px-4 py-2.5">
-      <p className="flex items-center gap-2 font-medium">
-        <span
-          aria-hidden
-          className="size-2 shrink-0 animate-pulse rounded-full bg-muted-foreground/60 motion-reduce:animate-none"
-        />
-        Waiting for the {APP_NAME} server
-      </p>
+    <div role="alert" className="space-y-1.5 border-y bg-muted/60 px-4 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <p className="flex items-center gap-2 font-medium">
+          <span
+            aria-hidden
+            className="size-2 shrink-0 animate-pulse rounded-full bg-muted-foreground/60 motion-reduce:animate-none"
+          />
+          Waiting for the {APP_NAME} server
+        </p>
+        <Button type="button" variant="link" size="inline" onClick={onRetry}>
+          Reconnect
+        </Button>
+      </div>
       <p className="ps-4 text-muted-foreground">
         {connection.state === "anotherBrowser"
           ? `Another browser is using ${APP_NAME}, or too many are connected. This one connects once there's room.`
-          : `Start an AI app that uses ${APP_NAME}. The extension connects on its own.`}
+          : `Start an AI app that uses ${APP_NAME}. The extension reconnects automatically.`}
       </p>
     </div>
   );
@@ -250,13 +328,32 @@ function AllowAlert({
   );
 }
 
-function UpdateAlert({ kind }: { kind: "server" | "extension" }) {
+function UpdateAlert({
+  kind,
+  daemonVersion,
+}: {
+  kind: "server" | "extension";
+  daemonVersion?: string;
+}) {
   return (
-    <div className="px-4 pb-3">
+    <div className="px-4 py-3">
       <Alert variant="destructive" title={`Update the ${APP_NAME} ${kind}`}>
-        {kind === "server"
-          ? "Use @browsermcp/mcp@latest in your AI app's MCP config, then restart the AI app."
-          : "Get the latest source and build it again, then click Reload for it in chrome://extensions."}
+        {kind === "server" ? (
+          <>
+            {daemonVersion ? `Detected server v${daemonVersion}. ` : ""}
+            Update your local{" "}
+            <code className="font-mono text-xs">mcp-server-browsermcp</code> and
+            run{" "}
+            <code className="font-mono text-xs">browsermcp daemon restart</code>
+            , or update your AI app&apos;s MCP config and restart it.
+          </>
+        ) : (
+          <>
+            {daemonVersion ? `Connected server is v${daemonVersion}. ` : ""}
+            Get the latest source and build it again, then click Reload for it
+            in chrome://extensions.
+          </>
+        )}
         <div className="mt-3">
           <Button
             size="sm"

@@ -9,7 +9,13 @@ import {
   LaunchedBackend,
   type LaunchOptions,
 } from "@/commands/testing/launched-backend";
-import type { Capability, CommandEngine, SessionIO } from "@/contracts";
+import type {
+  Capability,
+  CommandEngine,
+  CommandInput,
+  SessionIO,
+  SessionKind,
+} from "@/contracts";
 
 /** File access like the thin process's, with relative paths resolved against one root directory */
 export function rootedIO(root: string): SessionIO {
@@ -48,14 +54,25 @@ export async function startHarness(
   let sessions = 0;
 
   function openSession(
-    appId = "test-app",
+    sessionId?: string,
     capabilities: Capability[] = [],
+    sessionOptions?: {
+      kind?: SessionKind;
+      persistent?: boolean;
+      instanceId?: string;
+    },
   ): string {
-    const id = `s${++sessions}`;
+    const id =
+      sessionId && sessionId !== "test-app" ? sessionId : `task-${++sessions}`;
     engine.openSession({
       id,
-      app: { id: appId, name: appId },
+      group: { id, name: id },
+      kind: sessionOptions?.kind ?? "mcp",
+      persistent: sessionOptions?.persistent ?? false,
       capabilities,
+      ...(sessionOptions?.instanceId
+        ? { instanceId: sessionOptions.instanceId }
+        : {}),
       io: rootedIO(root),
     });
     return id;
@@ -70,6 +87,14 @@ export async function startHarness(
     return { text, result, isError: !!result.isError };
   }
 
+  async function cli(
+    session: string,
+    commands: CommandInput,
+    opts?: { bail?: boolean; instanceId?: string },
+  ) {
+    return engine.runCommands(session, commands, opts);
+  }
+
   return {
     backend,
     fixtures,
@@ -77,6 +102,7 @@ export async function startHarness(
     root,
     openSession,
     call,
+    cli,
     /** Runs commands in a session and returns the text */
     async run(session: string, commands: string | string[]) {
       return (await call(session, commands)).text;

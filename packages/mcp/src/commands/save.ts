@@ -7,11 +7,14 @@ import type { Locator, Page } from "playwright-core";
 
 import { ACTION_TIMEOUT_MS, resolveOne } from "@/commands/actions";
 import type { StepContext } from "@/commands/commands";
+import { timeoutFlag } from "@/commands/handlers/shared";
 import { StepError } from "@/commands/output";
 import { parseTarget } from "@/commands/targets";
+import { TIMEOUT_MAX_MS } from "@/commands/types";
 
 /** The largest file `download` fetches. Its bytes cross CDP and the relay as one base64 string, which stays well under Chrome's 64 MiB message limit */
 export const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
 
 const EXTENSIONS: Record<string, string> = {
   "application/pdf": ".pdf",
@@ -143,27 +146,38 @@ type Fetched =
       url: string;
     }
   | { ok: false; reason: "fetch"; message: string; url: string }
+  | { ok: false; reason: "timeout"; url: string }
   | { ok: false; reason: "status"; status: number; text: string; url: string }
   | { ok: false; reason: "size"; size: number; url: string };
 
-type FetchArgs = { url: string; max: number };
+type FetchArgs = { url: string; max: number; timeoutMs: number };
 
 /**
  * Fetches in the page, as its own scripts would, reading at most `max` bytes. For a target, it runs in the target's frame (an iframe's file is fetched as that frame would fetch it). Playwright serializes the function alone, so it takes its arguments either as `page.evaluate`'s only argument or as `locator.evaluate`'s second, after the element
  */
-function fetchInPage(
+async function fetchInPage(
   where: Page | Locator,
   url: string,
   max: number,
+  timeoutMs: number,
 ): Promise<Fetched> {
   const run = async (first: unknown, second?: FetchArgs): Promise<Fetched> => {
-    const { url, max } = (second ?? first) as FetchArgs;
-    {
-      const absolute = new URL(url, document.baseURI).href;
+    const { url, max, timeoutMs } = (second ?? first) as FetchArgs;
+    const absolute = new URL(url, document.baseURI).href;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
       let response: Response;
       try {
-        response = await fetch(absolute);
+        response = await fetch(absolute, { signal: controller.signal });
       } catch (error) {
+        if (timedOut) {
+          return { ok: false, reason: "timeout", url: absolute };
+        }
         return {
           ok: false,
           reason: "fetch",
@@ -188,15 +202,31 @@ function fetchInPage(
       const chunks: Uint8Array[] = [];
       let size = 0;
       const reader = response.body?.getReader();
-      while (reader) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > max) {
-          void reader.cancel();
-          return { ok: false, reason: "size", size, url: response.url };
+      try {
+        while (reader) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > max) {
+            void reader.cancel();
+            return { ok: false, reason: "size", size, url: response.url };
+          }
+          chunks.push(value);
         }
-        chunks.push(value);
+      } catch (error) {
+        if (timedOut) {
+          return {
+            ok: false,
+            reason: "timeout",
+            url: response.url || absolute,
+          };
+        }
+        return {
+          ok: false,
+          reason: "fetch",
+          message: String((error as Error)?.message ?? error),
+          url: response.url || absolute,
+        };
       }
       let binary = "";
       for (const chunk of chunks) {
@@ -212,12 +242,34 @@ function fetchInPage(
         disposition: response.headers.get("content-disposition"),
         url: response.url || absolute,
       };
+    } finally {
+      clearTimeout(timer);
     }
   };
-  const args: FetchArgs = { url, max };
-  return "goto" in where
-    ? where.evaluate(run, args)
-    : where.evaluate(run, args, { timeout: ACTION_TIMEOUT_MS });
+  const args: FetchArgs = { url, max, timeoutMs };
+  const evaluatePromise =
+    "goto" in where
+      ? where.evaluate(run, args)
+      : where.evaluate(run, args, {
+          timeout: Math.max(ACTION_TIMEOUT_MS, timeoutMs + 2_000),
+        });
+  // Absorb late rejections if fallbackTimer wins the race after the page closes or disconnects.
+  evaluatePromise.catch(() => {});
+  let fallbackTimer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      evaluatePromise,
+      new Promise<Fetched>((resolve) => {
+        fallbackTimer = setTimeout(
+          () => resolve({ ok: false, reason: "timeout", url }),
+          timeoutMs + 2_000,
+        );
+        fallbackTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+  }
 }
 
 /** The URL a link or media element points at, and a link's `download` name */
@@ -260,6 +312,7 @@ export async function download(ctx: StepContext): Promise<void> {
   const arg = ctx.args.positional[0]?.text;
   if (!arg) throw new StepError("Missing <url> or <target>");
   const path = pathArg(ctx.args.flags.path);
+  const timeoutMs = timeoutFlag(ctx.args, DEFAULT_DOWNLOAD_TIMEOUT_MS);
   const {
     url,
     name: linkName,
@@ -267,20 +320,30 @@ export async function download(ctx: StepContext): Promise<void> {
   } = isUrlArgument(arg)
     ? { url: arg, name: null, locator: undefined }
     : await targetUrl(page, arg);
-  const result = await fetchInPage(locator ?? page, url, DOWNLOAD_MAX_BYTES);
+  const result = await fetchInPage(
+    locator ?? page,
+    url,
+    DOWNLOAD_MAX_BYTES,
+    timeoutMs,
+  );
   if (!result.ok) {
+    if (result.reason === "timeout") {
+      throw new StepError(
+        `Timed out after ${timeoutMs} ms fetching ${result.url}. Retry with a higher --timeout <ms> (up to ${TIMEOUT_MAX_MS}), check the real URL or auth with \`requests\` / \`request <id>\`, or use \`cdp Page.setDownloadBehavior\` for browser-managed downloads`,
+      );
+    }
     if (result.reason === "status") {
       throw new StepError(
-        `${result.url} answered ${result.status}${result.text ? ` ${result.text}` : ""}`,
+        `${result.url} answered ${result.status}${result.text ? ` ${result.text}` : ""}. Check the real URL or auth headers with \`requests\` / \`request <id>\` (401/403/404 often need a signed URL or cookie), or try \`cdp Page.setDownloadBehavior\` and click the link`,
       );
     }
     if (result.reason === "size") {
       throw new StepError(
-        `${result.url} is over ${formatBytes(DOWNLOAD_MAX_BYTES)}${result.size > DOWNLOAD_MAX_BYTES ? ` (${formatBytes(result.size)})` : ""}, the most download fetches`,
+        `${result.url} is over ${formatBytes(DOWNLOAD_MAX_BYTES)}${result.size > DOWNLOAD_MAX_BYTES ? ` (${formatBytes(result.size)})` : ""}, the most download fetches. For larger files, use \`cdp Page.setDownloadBehavior\` and click the link, or inspect the URL with \`requests\``,
       );
     }
     throw new StepError(
-      `The page couldn't fetch ${result.url}: ${result.message}. download fetches as the page's scripts do, so the network, the page's CSP and, for another site's file, CORS apply: to get another site's file, \`goto\` a page on that site first`,
+      `The page couldn't fetch ${result.url}: ${result.message}. download fetches as the page's scripts do, so the network, the page's CSP and, for another site's file, CORS apply: to get another site's file, \`goto\` a page on that site first. You can also check the real URL/auth with \`requests\` or use \`cdp Page.setDownloadBehavior\``,
     );
   }
   const data = Buffer.from(result.base64, "base64");

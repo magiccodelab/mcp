@@ -16,6 +16,21 @@ export type AriaNode = {
   [key: string]: unknown;
 };
 
+type RawAriaNode =
+  | string
+  | (Omit<AriaNode, "children"> & { children?: RawAriaNode[] });
+
+export function normalizeAriaNodes(nodes: RawAriaNode[]): AriaNode[] {
+  return nodes.map((node) => {
+    if (typeof node === "string") return { role: "text", text: node };
+    if (!node.children) return node as AriaNode;
+    return {
+      ...node,
+      children: normalizeAriaNodes(node.children),
+    } as AriaNode;
+  });
+}
+
 /**
  * Playwright prefixes refs with their document's frame number (`f2e12`), and a page's main document gets a new number when it navigates. We show the main document's refs without it (`e12`) and add back the prefix seen at the last snapshot when resolving them, so a ref from before a navigation fails instead of hitting the new page's `f3e12`
  */
@@ -32,12 +47,26 @@ export function shortRef(page: Page, ref: string): string {
     : ref;
 }
 
+function findMainFramePrefix(nodes: AriaNode[]): string {
+  for (const node of nodes) {
+    const match = /^(f\d+)e\d+$/.exec(node.ref ?? "");
+    if (match) return match[1];
+    const role = node.role.toLowerCase();
+    if (role === "iframe" || role === "frame") continue;
+    const nested = findMainFramePrefix(node.children ?? []);
+    if (nested) return nested;
+  }
+  return "";
+}
+
 export async function takeSnapshot(page: Page): Promise<AriaNode[]> {
-  const nodes = (await page.ariaSnapshotJSON({
-    mode: "ai",
-    timeout: 10_000,
-  })) as AriaNode[];
-  const prefix = /^(f\d+)e\d+$/.exec(nodes[0]?.ref ?? "")?.[1] ?? "";
+  const nodes = normalizeAriaNodes(
+    (await page.ariaSnapshotJSON({
+      mode: "ai",
+      timeout: 10_000,
+    })) as RawAriaNode[],
+  );
+  const prefix = findMainFramePrefix(nodes);
   mainPrefixes.set(page, prefix);
   if (prefix) {
     const strip = (list: AriaNode[]) => {

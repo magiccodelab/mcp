@@ -147,6 +147,7 @@ try {
     expect(result.isError && result.text === NO_EXTENSION_MESSAGE, result.text);
   });
 
+  let firstInstanceId = "";
   let pairingCode = "";
   await section(
     "pairing: the tool asks for Allow with the popup's code",
@@ -156,6 +157,26 @@ try {
         await chrome.storage.local.set({ relayPort: port });
       }, relayPort);
       const popup = await openPopup();
+      const instanceText = await popup
+        .getByTestId("instance-id")
+        .textContent({ timeout: 20_000 });
+      firstInstanceId = instanceText?.trim() ?? "";
+      expect(
+        /^instance-[a-z0-9]{6,12}$/.test(firstInstanceId),
+        `instanceId: ${JSON.stringify(firstInstanceId)}`,
+      );
+      const storedInstanceId = await inWorker(async () => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return (await chrome.storage.local.get("instanceId")).instanceId;
+      });
+      expect(
+        storedInstanceId === firstInstanceId,
+        `stored ${storedInstanceId} vs popup ${firstInstanceId}`,
+      );
+      await popup.getByTestId("copy-instance-id").click();
+      await popup
+        .locator('[data-testid="copy-instance-id"]', { hasText: "Copied" })
+        .waitFor();
       const codeText = await popup.getByText(/^Code: /).textContent({
         timeout: 20_000,
       });
@@ -179,6 +200,138 @@ try {
     },
   );
 
+  await section("dark mode popup and session cleanup settings", async () => {
+    const popup = await openPopup();
+    await popup.emulateMedia({ colorScheme: "dark" });
+    await popup
+      .getByText(/^Connected/)
+      .first()
+      .waitFor();
+    // Wait for `transition-colors` (150ms) to settle after media emulation flips
+    await sleep(250);
+    const styles = await popup.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d")!;
+      const toRgb = (css: string) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = css;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return [r ?? 0, g ?? 0, b ?? 0];
+      };
+      const luminance = ([r, g, b]: number[]) => {
+        const channel = (c: number) => {
+          const s = (c ?? 0) / 255;
+          return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        };
+        return (
+          0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!)
+        );
+      };
+      const contrast = (a: string, b: string) => {
+        const l1 = luminance(toRgb(a));
+        const l2 = luminance(toRgb(b));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const bodyBg = getComputedStyle(document.body).backgroundColor;
+      const bodyFg = getComputedStyle(document.body).color;
+      const stopBtn = Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.includes("Stop"),
+      );
+      const stopStyle = stopBtn ? getComputedStyle(stopBtn) : null;
+      return {
+        bodyBg,
+        bodyLuminance: luminance(toRgb(bodyBg)),
+        bodyContrast: contrast(bodyBg, bodyFg),
+        stopBg: stopStyle?.backgroundColor ?? "",
+        stopFg: stopStyle?.color ?? "",
+        stopContrast: stopStyle
+          ? contrast(stopStyle.backgroundColor, stopStyle.color)
+          : 0,
+      };
+    });
+    expect(
+      styles.bodyLuminance < 0.1 && styles.bodyContrast >= 4.5,
+      `dark body theme/contrast: ${JSON.stringify(styles)}`,
+    );
+    expect(
+      styles.stopContrast >= 4.5,
+      `dark Stop button contrast >= 4.5: ${JSON.stringify(styles)}`,
+    );
+    await shot(popup, "popup-connected-dark");
+
+    await popup.getByRole("button", { name: "Settings" }).click();
+    await popup.getByTestId("cleanup-action-select").waitFor();
+    const versionText = await popup.getByTestId("version-info").textContent();
+    expect(
+      versionText?.includes("Extension v") && versionText?.includes("Server v"),
+      `version-info: ${JSON.stringify(versionText)}`,
+    );
+    expect(
+      (await popup.getByTestId("cleanup-action-select").inputValue()) ===
+        "close-ai-tabs",
+      "default cleanup action is close-ai-tabs",
+    );
+    expect(
+      (await popup.getByTestId("idle-timeout-select").inputValue()) === "30m",
+      "default idle timeout is 30m",
+    );
+    await popup
+      .getByTestId("cleanup-action-select")
+      .selectOption("ungroup-only");
+    await waitFor("cleanup action saved", async () => {
+      const stored = await inWorker(async () => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return (await chrome.storage.local.get("sessionCleanupAction"))
+          .sessionCleanupAction;
+      });
+      return stored === "ungroup-only";
+    });
+    await popup.getByTestId("idle-timeout-select").selectOption("custom");
+    await popup.getByTestId("idle-timeout-custom").fill("12");
+    await popup
+      .locator("form")
+      .filter({ has: popup.getByTestId("idle-timeout-custom") })
+      .getByRole("button", { name: "Save" })
+      .click();
+    await waitFor("custom idle timeout saved", async () => {
+      const stored = await inWorker(async () => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return (await chrome.storage.local.get("sessionIdleTimeoutMinutes"))
+          .sessionIdleTimeoutMinutes;
+      });
+      return stored === 12;
+    });
+    await shot(popup, "popup-settings-dark");
+
+    // Restore defaults for the rest of the smoke run
+    await popup
+      .getByTestId("cleanup-action-select")
+      .selectOption("close-ai-tabs");
+    await popup.getByTestId("idle-timeout-select").selectOption("30m");
+    await waitFor("defaults restored", async () => {
+      const stored = await inWorker(async () => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return await chrome.storage.local.get([
+          "sessionCleanupAction",
+          "sessionIdleTimeoutMinutes",
+        ]);
+      });
+      return (
+        stored.sessionCleanupAction === "close-ai-tabs" &&
+        stored.sessionIdleTimeoutMinutes === 30
+      );
+    });
+    await popup.getByRole("button", { name: "Back" }).click();
+    await popup
+      .getByText(/^Connected/)
+      .first()
+      .waitFor();
+    await popup.close();
+  });
+
   let alphaTab = 0;
   await section("the form flow in one call, under 600 characters", async () => {
     const result = await call(
@@ -201,7 +354,8 @@ get text body --max 1500`,
     expect(result.text.includes("Thanks, order received"), result.text);
     expect(result.text.includes('"custname":"Jane Doe"'), result.text);
     expect(result.text.includes('"topping":["bacon","mushroom"]'), result.text);
-    expect(result.text.length < 600, `${result.text.length} characters`);
+    const bodyText = result.text.replace(/^\[instance: [^\n]+\]\n/, "");
+    expect(bodyText.length < 600, `${bodyText.length} characters`);
   });
 
   await section(
@@ -215,16 +369,19 @@ get text body --max 1500`,
       }, alphaTab);
       expect(!info.tab.active, "the agent's tab must not be the active tab");
       const group = info.groups.find((g) => g.id === info.tab.groupId);
-      expect(group?.title === "Smoke Alpha", `group ${JSON.stringify(group)}`);
+      expect(
+        /^task-\d+$/.test(group?.title ?? ""),
+        `group ${JSON.stringify(group)}`,
+      );
       expect(!!group?.color, "the group has a color");
       // The extension updates the badge a moment after the agent's tab changes
       await waitFor("a badge of 1", async () => (await badge()) === "1");
-      // Hidden-tab spike: focus emulation makes the background tab render, so clicks and lazy loading work there
+      // Scoped focus emulation activates during interactive CDP commands so clicks and lazy loading render in a background tab without activating it
       const result = await call(
         alpha,
         `goto ${fixtures.url("/lazy")}
-eval "() => document.visibilityState"
 click #more
+eval "() => document.visibilityState"
 wait --text "Item 40"
 scroll bottom
 get count li`,
@@ -396,7 +553,7 @@ get text #out`,
     await page.goto(fixtures.url("/ext-frame"));
     await page.locator("iframe").waitFor({ state: "attached" });
     const tabId = await tabIdOf(page.url());
-    const result = await call(alpha, `tab select ${tabId}\nget title`);
+    const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
     // The extension removes the other extension's frame, which can block `debugger.attach()`, and attaches
     expect(!result.isError, result.text);
     expect(
@@ -414,21 +571,8 @@ get text #out`,
       await page.goto(fixtures.url("/ext-frame-shadow"));
       await page.locator("#ext-host").waitFor({ state: "attached" });
       const tabId = await tabIdOf(page.url());
-      // The manifest's content script answers, and can look into the closed shadow root (`chrome.dom`)
-      const scan = await inWorker(async (id) => {
-        const { chrome } = globalThis as unknown as { chrome: Chrome };
-        const reply = await chrome.tabs.sendMessage(
-          id,
-          { type: "browsermcp:removeExtensionFrames" },
-          { frameId: 0 },
-        );
-        return JSON.stringify(reply);
-      }, tabId);
-      expect(
-        scan.includes('"hasDom":true') && scan.includes('"removed":1'),
-        `content script reply ${scan}`,
-      );
-      const result = await call(alpha, `tab select ${tabId}\nget title`);
+      // On-demand `scripting.executeScript` in ISOLATED world has `chrome.dom.openOrClosedShadowRoot`, removing the blocked frame and its empty shadow host without needing a static `<all_urls>` content script
+      const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
       expect(!result.isError, result.text);
       // The frame is in a closed shadow root, so only its host shows: it goes with the frame
       expect(
@@ -447,8 +591,36 @@ get text #out`,
       await page.goto(fixtures.url("/ext-frame-sticky"));
       await page.locator("iframe").waitFor({ state: "attached" });
       const tabId = await tabIdOf(page.url());
-      const result = await call(alpha, `tab select ${tabId}\nget title`);
+      const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
       expect(!result.isError, result.text);
+      await call(alpha, `tab select ${alphaTab}`);
+      await page.close();
+    },
+  );
+
+  await section(
+    "a chrome-extension:// frame the page adds, which makes Chrome refuse commands without detaching",
+    async () => {
+      const page = await context.newPage();
+      await page.goto(fixtures.url("/ext-frame-invalid"));
+      const tabId = await tabIdOf(page.url());
+      // The frame's URL doesn't load, so Chrome keeps the session but refuses every command: the extension removes the frame, detaches and the daemon attaches again
+      const result = await call(
+        alpha,
+        `tab select ${tabId}\nclick #add\nget title\nfill #name "Jane"\nget value #name`,
+      );
+      log(result.text);
+      expect(!result.isError, result.text);
+      expect(result.text.includes("Invalid frame page"), result.text);
+      expect(result.text.includes("Jane"), result.text);
+      expect(
+        (await page.locator("iframe").count()) === 0,
+        "the chrome-extension://invalid/ frame should be gone",
+      );
+      expect(
+        (await page.locator("#name").inputValue()) === "Jane",
+        "the fill should land",
+      );
       await call(alpha, `tab select ${alphaTab}`);
       await page.close();
     },
@@ -559,9 +731,11 @@ get text #out`,
   await section(
     "two AI apps, each with its own group in its own color",
     async () => {
+      // Ensure both apps have active debugger attachments (auto mode keeps plain goto/get title zero-CDP)
+      await call(alpha, "snapshot -i");
       const result = await call(
         beta,
-        `goto ${fixtures.url("/second")}\nget title`,
+        `goto ${fixtures.url("/second")}\nsnapshot -i`,
       );
       expect(!result.isError, result.text);
       const betaTab = await currentTabId(beta);
@@ -576,11 +750,75 @@ get text #out`,
         [alphaTab, betaTab],
       );
       expect(
-        groups[0]!.title === "Smoke Alpha" && groups[1]!.title === "Smoke Beta",
+        /^task-\d+$/.test(groups[0]!.title ?? "") &&
+          /^task-\d+$/.test(groups[1]!.title ?? "") &&
+          groups[0]!.title !== groups[1]!.title,
         JSON.stringify(groups),
       );
       expect(groups[0]!.color !== groups[1]!.color, JSON.stringify(groups));
       await waitFor("a badge of 2", async () => (await badge()) === "2");
+    },
+  );
+
+  await section(
+    "session cleanup closes AI tabs and preserves user-dragged tabs",
+    async () => {
+      const delta = await connectClient("smoke-delta", "Smoke Delta", { home });
+      const started = await call(
+        delta,
+        `goto ${fixtures.url("/second")}\nget title`,
+      );
+      expect(!started.isError, started.text);
+      const deltaTab = await currentTabId(delta);
+      const deltaGroupId = await inWorker(async (tabId) => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return (await chrome.tabs.get(tabId)).groupId;
+      }, deltaTab);
+      expect(deltaGroupId !== -1, `deltaGroupId: ${deltaGroupId}`);
+
+      const userPage = await context.newPage();
+      await userPage.goto(fixtures.url("/reads"));
+      const userTabId = await tabIdOf(userPage.url());
+      await inWorker(
+        async ({ tabId, groupId }) => {
+          const { chrome } = globalThis as unknown as { chrome: Chrome };
+          await chrome.tabs.group({ tabIds: [tabId], groupId });
+        },
+        { tabId: userTabId, groupId: deltaGroupId },
+      );
+
+      const popup = await openPopup();
+      const userTabRow = popup.getByTestId(`session-tab-${userTabId}`);
+      await userTabRow.waitFor({ timeout: 15_000 });
+      expect(
+        (await userTabRow.getAttribute("data-origin")) === "user",
+        "dragged tab has user origin",
+      );
+      await userTabRow.getByTestId("user-tab-badge").waitFor();
+      await shot(popup, "popup-mixed-session");
+      await popup.close();
+
+      await delta.close();
+      await waitFor("AI tab closed on session end", async () => {
+        return await inWorker(async (tabId) => {
+          const { chrome } = globalThis as unknown as { chrome: Chrome };
+          try {
+            await chrome.tabs.get(tabId);
+            return false;
+          } catch {
+            return true;
+          }
+        }, deltaTab);
+      });
+      const userTabAfter = await inWorker(async (tabId) => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return await chrome.tabs.get(tabId);
+      }, userTabId);
+      expect(
+        userTabAfter.groupId === -1,
+        `user tab must remain open and ungrouped, got groupId=${userTabAfter.groupId}`,
+      );
+      await userPage.close();
     },
   );
 
@@ -603,6 +841,8 @@ get text #out`,
   });
 
   await section("Stop and Resume in the popup", async () => {
+    // Attach debugger via CDP command so the popup shows "In use" before Stop detaches it
+    await call(alpha, "snapshot -i");
     const popup = await openPopup();
     const tabsBefore = await tabCount();
     // The popup marks the tabs the debugger is attached to
@@ -690,7 +930,7 @@ get text #out`,
           firstLabel && secondLabel && firstLabel !== secondLabel,
           list.text,
         );
-        expect(list.text.includes("`browser list`"), list.text);
+        expect(list.text.includes("`instance list`"), list.text);
         const secondTab = Number(/^[ *] (\d+) /.exec(line(url))?.[1]);
         expect(secondTab && secondTab !== firstTab, list.text);
 
@@ -708,9 +948,10 @@ get text #out`,
         );
         const back = await call(alpha, `tab select ${firstTab}\nget url`);
         expect(!back.isError, back.text);
-        const browsers = await call(alpha, "browser list");
+        const browsers = await call(alpha, "instance list");
         expect(
-          browsers.text.includes(`"${firstLabel}"`) &&
+          browsers.text.includes(firstInstanceId) &&
+            browsers.text.includes(`"${firstLabel}"`) &&
             browsers.text.includes(`"${secondLabel}"`),
           browsers.text,
         );
@@ -1402,6 +1643,11 @@ more.onclick = () => requestAnimationFrame(() => new IntersectionObserver((entri
     "/ext-frame-sticky": page(
       "Extension frame that comes back page",
       "<h1>A page where another extension puts its frame back</h1>",
+    ),
+    // Any page can add a frame like this one; it doesn't load, which makes Chrome refuse the debugger's commands rather than end its session
+    "/ext-frame-invalid": page(
+      "Invalid frame page",
+      `<label>Name <input id="name"></label><button id="add" onclick="const f = document.createElement('iframe'); f.src = 'chrome-extension://invalid/'; document.body.append(f)">Add a frame</button>`,
     ),
     "/ext-frame-shadow": page(
       "Extension frame in shadow page",

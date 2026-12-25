@@ -12,12 +12,19 @@ import {
 /** The parts of `BrowserControl` the messages call */
 function fakeBrowserControl() {
   return {
-    getView: vi.fn(async () => ({ paused: false })),
+    getView: vi.fn(async () => ({
+      paused: false,
+      instanceId: "instance-abc123",
+      cleanupPolicy: { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 30 },
+      sessions: [],
+    })),
     stop: vi.fn(async () => {}),
     resume: vi.fn(async () => {}),
     allow: vi.fn(async () => {}),
     setRelayPort: vi.fn(async () => {}),
     setLabel: vi.fn(async () => {}),
+    setCleanupPolicy: vi.fn(async () => {}),
+    setDefaultInstance: vi.fn(async () => {}),
     switchToTab: vi.fn(async () => {}),
     connection: { connectNow: vi.fn() },
   };
@@ -42,7 +49,12 @@ describe("browser control's messages", () => {
 
     await expect(
       sendBrowserControlMessage("getBrowserControl"),
-    ).resolves.toEqual({ paused: false });
+    ).resolves.toEqual({
+      paused: false,
+      instanceId: "instance-abc123",
+      cleanupPolicy: { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 30 },
+      sessions: [],
+    });
     await sendBrowserControlMessage("ping");
     expect(control.connection.connectNow).toHaveBeenCalled();
   });
@@ -62,6 +74,127 @@ describe("browser control's messages", () => {
       sendBrowserControlMessage("setBrowserLabel", { label: "Work" }),
     ).rejects.toThrow(/popup/);
     expect(control.setLabel).not.toHaveBeenCalled();
+    await expect(
+      sendBrowserControlMessage("setCleanupPolicy", {
+        onSessionEnd: "keep",
+        idleTimeoutMinutes: 15,
+      }),
+    ).rejects.toThrow(/popup/);
+    expect(control.setCleanupPolicy).not.toHaveBeenCalled();
+    await expect(
+      sendBrowserControlMessage("setDefaultInstance", {
+        instanceId: "instance-abc123",
+      }),
+    ).rejects.toThrow(/popup/);
+    expect(control.setDefaultInstance).not.toHaveBeenCalled();
+  });
+
+  it("validates and forwards setDefaultInstance messages from the popup", async () => {
+    const control = fakeBrowserControl();
+    let capturedListener:
+      | ((
+          m: unknown,
+          s: Browser.runtime.MessageSender,
+          r: (res: unknown) => void,
+        ) => boolean)
+      | undefined;
+    const spy = vi
+      .spyOn(fakeBrowser.runtime.onMessage, "addListener")
+      .mockImplementation((listener) => {
+        capturedListener = listener as typeof capturedListener;
+      });
+    removeListener = handleBrowserControlMessages(
+      control as unknown as BrowserControl,
+    );
+    spy.mockRestore();
+
+    const popupUrl = fakeBrowser.runtime.getURL("/popup.html");
+    const sendFromPopup = (input: unknown) =>
+      new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        capturedListener!(
+          { browserControl: "setDefaultInstance", input },
+          { url: popupUrl },
+          (res) => resolve(res as { ok: boolean; error?: string }),
+        );
+      });
+
+    expect(await sendFromPopup({ instanceId: "instance-abc123" })).toEqual({
+      ok: true,
+      output: undefined,
+    });
+    expect(control.setDefaultInstance).toHaveBeenCalledWith("instance-abc123");
+
+    expect(await sendFromPopup({ instanceId: null })).toEqual({
+      ok: true,
+      output: undefined,
+    });
+    expect(control.setDefaultInstance).toHaveBeenCalledWith(null);
+
+    for (const bad of [null, { instanceId: 123 }, {}]) {
+      const reply = await sendFromPopup(bad);
+      expect(reply.ok).toBe(false);
+    }
+    expect(control.setDefaultInstance).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates setCleanupPolicy inputs from the popup", async () => {
+    const control = fakeBrowserControl();
+    let capturedListener:
+      | ((
+          m: unknown,
+          s: Browser.runtime.MessageSender,
+          r: (res: unknown) => void,
+        ) => boolean)
+      | undefined;
+    const spy = vi
+      .spyOn(fakeBrowser.runtime.onMessage, "addListener")
+      .mockImplementation((listener) => {
+        capturedListener = listener as typeof capturedListener;
+      });
+    removeListener = handleBrowserControlMessages(
+      control as unknown as BrowserControl,
+    );
+    spy.mockRestore();
+
+    const popupUrl = fakeBrowser.runtime.getURL("/popup.html");
+    const sendFromPopup = (input: unknown) =>
+      new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        capturedListener!(
+          { browserControl: "setCleanupPolicy", input },
+          { url: popupUrl },
+          (res) => resolve(res as { ok: boolean; error?: string }),
+        );
+      });
+
+    // Valid policies
+    expect(
+      await sendFromPopup({
+        onSessionEnd: "ungroup-only",
+        idleTimeoutMinutes: 15,
+      }),
+    ).toEqual({ ok: true, output: undefined });
+    expect(control.setCleanupPolicy).toHaveBeenCalledWith({
+      onSessionEnd: "ungroup-only",
+      idleTimeoutMinutes: 15,
+    });
+    expect(
+      await sendFromPopup({ onSessionEnd: "keep", idleTimeoutMinutes: null }),
+    ).toEqual({ ok: true, output: undefined });
+
+    // Invalid policies
+    for (const bad of [
+      null,
+      { onSessionEnd: "delete-all", idleTimeoutMinutes: 30 },
+      { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 0 },
+      { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: -5 },
+      { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 1441 },
+      { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: 12.5 },
+      { onSessionEnd: "close-ai-tabs", idleTimeoutMinutes: "30" },
+    ]) {
+      const reply = await sendFromPopup(bad);
+      expect(reply.ok).toBe(false);
+    }
+    expect(control.setCleanupPolicy).toHaveBeenCalledTimes(2);
   });
 
   it("fails without browser control (Firefox), and ping does nothing", async () => {

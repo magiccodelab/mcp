@@ -3,16 +3,28 @@ import type { Browser } from "wxt/browser";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 
 import {
+  BG_PROTECT_CAPABILITY,
+  DEFAULT_INSTANCE_CAPABILITY,
+  DIAGNOSTICS_CAPABILITY,
+  type DefaultInstanceState,
+  type ExtensionDiagnostics,
   type ExtensionEvent,
   type ExtensionRequest,
   type ExtensionState,
+  NATIVE_CAPTURE_CAPABILITY,
+  NATIVE_TAB_OPS_CAPABILITY,
+  type ProtectTabResult,
+  type ReleaseTabDebuggerResult,
   isValidBrowserId,
+  isValidInstanceId,
   pairingRequiredMessage,
 } from "@browsermcp/protocol";
 
 import {
+  attachedTabIdsItem,
   browserIdItem,
   connectionStatusItem,
+  instanceIdItem,
   lastFocusedAtItem,
   pausedItem,
 } from "../storage";
@@ -21,6 +33,8 @@ import {
   BrowserControl,
   type BrowserControlOptions,
   PAUSED_MESSAGE,
+  WATCHDOG_ALARM,
+  ensureWatchdogAlarm,
 } from "./browser-control";
 import { type FakeChrome, installFakeChrome } from "./fake-chrome.test-helper";
 import {
@@ -139,6 +153,8 @@ describe("pairing", () => {
     const { control, ws } = await start();
 
     const [hello] = ws.messages("hello");
+    expect(isValidInstanceId(hello.instanceId)).toBe(true);
+    expect(hello.capabilities).toContain("sessionCleanup");
     expect(hello.state).toEqual({
       tabs: [],
       paused: false,
@@ -168,7 +184,11 @@ describe("pairing", () => {
       { method: "attach", params: { tabId: 1 } },
       { method: "cdp", params: { tabId: 1, method: "Page.reload" } },
       { method: "closeTab", params: { tabId: 1 } },
-      { method: "activity", params: { appId: "claude-code" } },
+      { method: "activity", params: { sessionId: "task-1" } },
+      {
+        method: "cleanupSession",
+        params: { sessionId: "task-1", reason: "ended" },
+      },
     ] as ExtensionRequest[]) {
       expect(await request(ws, req)).toMatchObject({
         error: pairingRequiredMessage(status.code),
@@ -308,17 +328,17 @@ describe("the tabs the extension reports", () => {
 });
 
 describe("where agents' new tabs open", () => {
-  it("skips an app's group in an incognito window", async () => {
+  it("skips a session's group in an incognito window", async () => {
     chrome.setIncognitoAccess(true);
     const { ws } = await startPaired(await createDaemonKey());
-    const app = { id: "claude-code", name: "Claude Code" };
-    await request(ws, { method: "createTab", params: { app } });
-    // The user dragged an incognito tab into the app's group
+    const session = { id: "task-1", name: "task-1" };
+    await request(ws, { method: "createTab", params: { session } });
+    // The user dragged an incognito tab into the session's group
     const [groupId] = chrome.groups.keys();
     chrome.groups.get(groupId)!.windowId = chrome.addIncognitoWindow();
 
     const { tabId } = (
-      await request(ws, { method: "createTab", params: { app } })
+      await request(ws, { method: "createTab", params: { session } })
     ).result as { tabId: number };
     expect(chrome.tabs.get(tabId)!.windowId).toBe(1);
   });
@@ -331,7 +351,7 @@ describe("attaching", () => {
     const { ws } = await startPaired(await createDaemonKey());
     await request(ws, {
       method: "createTab",
-      params: { app: { id: "claude-code", name: "Claude Code" } },
+      params: { session: { id: "task-1", name: "task-1" } },
     });
     const [groupId] = chrome.groups.keys();
 
@@ -358,7 +378,7 @@ describe("attaching", () => {
           method: "createTab",
           params: {
             url: "chrome://settings/x",
-            app: { id: "a", name: "A" },
+            session: { id: "task-1", name: "task-1" },
           },
         })
       ).error,
@@ -392,6 +412,27 @@ describe("attaching", () => {
     await vi.waitFor(async () =>
       expect((await latestState(ws)).tabs.map((tab) => tab.tabId)).toEqual([2]),
     );
+  });
+
+  it("reports ordinary navigation without checking for detaches when no debugger is attached", async () => {
+    chrome.addTab({ id: 1, url: "https://example.com/" });
+    const { ws } = await startPaired(await createDaemonKey());
+    const checkFileAccess = vi.spyOn(
+      fakeBrowser.extension,
+      "isAllowedFileSchemeAccess",
+    );
+    try {
+      const url = "https://example.com/next";
+      await chrome.updateTab(1, { url });
+      expect(checkFileAccess).not.toHaveBeenCalled();
+      await vi.waitFor(async () =>
+        expect((await latestState(ws)).tabs).toEqual([
+          expect.objectContaining({ tabId: 1, url }),
+        ]),
+      );
+    } finally {
+      checkFileAccess.mockRestore();
+    }
   });
 
   it("fails an Input command the tab doesn't answer, saying whether it's hidden, and runs the next one", async () => {
@@ -574,19 +615,14 @@ describe("another extension's frame blocking attaching", () => {
     expect(chrome.attached.has(1)).toBe(true);
   });
 
-  it("asks the content script in each frame first, and injects a script into the frames that didn't answer", async () => {
+  it("injects on-demand ISOLATED-world frame removal directly without requiring a static content script", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
     chrome.debugger.attach.mockRejectedValueOnce(blocked());
     Object.assign(fakeBrowser.webNavigation, {
       getAllFrames: async () => [{ frameId: 0 }, { frameId: 7 }],
     });
-    const sendMessage = vi.fn(async (_tabId, _message, { frameId }) => {
-      if (frameId === 0) {
-        return scan(1, { hasDom: true, shadowRoots: 1 }).result;
-      }
-      throw new Error("Could not establish connection");
-    });
+    const sendMessage = vi.fn(async () => scan(1).result);
     Object.assign(fakeBrowser.tabs, { sendMessage });
     const executeScript = vi.fn(async () => [scan(1)]);
     Object.assign(fakeBrowser.scripting, { executeScript });
@@ -595,64 +631,18 @@ describe("another extension's frame blocking attaching", () => {
       (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
     ).toBeUndefined();
 
-    expect(sendMessage).toHaveBeenCalledTimes(2);
-    expect(sendMessage).toHaveBeenCalledWith(
-      1,
-      { type: "browsermcp:removeExtensionFrames" },
-      { frameId: 7 },
-    );
+    expect(sendMessage).not.toHaveBeenCalled();
     expect(executeScript).toHaveBeenCalledTimes(1);
     expect(executeScript).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { tabId: 1, frameIds: [7] } }),
+      expect.objectContaining({
+        target: { tabId: 1, allFrames: true },
+        world: "ISOLATED",
+      }),
     );
     expect(chrome.attached.has(1)).toBe(true);
   });
 
-  it("doesn't inject a script when every frame's content script answered", async () => {
-    chrome.addTab({ id: 1 });
-    const { ws } = await startPaired(await createDaemonKey());
-    chrome.debugger.attach.mockRejectedValueOnce(blocked());
-    Object.assign(fakeBrowser.webNavigation, {
-      getAllFrames: async () => [{ frameId: 0 }, { frameId: 7 }],
-    });
-    Object.assign(fakeBrowser.tabs, {
-      sendMessage: vi.fn(async () => scan(1).result),
-    });
-    const executeScript = vi.fn(async () => [scan(1)]);
-    Object.assign(fakeBrowser.scripting, { executeScript });
-
-    expect(
-      (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
-    ).toBeUndefined();
-
-    expect(executeScript).not.toHaveBeenCalled();
-  });
-
-  it("doesn't wait for a frame that never answers, and injects a script into it", async () => {
-    chrome.addTab({ id: 1 });
-    const { ws } = await startPaired(await createDaemonKey());
-    chrome.debugger.attach.mockRejectedValueOnce(blocked());
-    Object.assign(fakeBrowser.webNavigation, {
-      getAllFrames: async () => [{ frameId: 0 }],
-    });
-    Object.assign(fakeBrowser.tabs, {
-      sendMessage: vi.fn(() => new Promise(() => {})),
-    });
-    const executeScript = vi.fn(async () => [scan(1)]);
-    Object.assign(fakeBrowser.scripting, { executeScript });
-
-    // The reply timeout is 2 s, longer than `vi.waitFor()`'s default
-    expect(
-      (await request(ws, { method: "attach", params: { tabId: 1 } }, 5000))
-        .error,
-    ).toBeUndefined();
-
-    expect(executeScript).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { tabId: 1, frameIds: [0] } }),
-    );
-  });
-
-  it("injects a script into every frame when the frames can't be listed", async () => {
+  it("injects a script into every frame even when webNavigation.getAllFrames fails", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
     chrome.debugger.attach.mockRejectedValueOnce(blocked());
@@ -661,9 +651,6 @@ describe("another extension's frame blocking attaching", () => {
         throw new Error("No frames during a navigation");
       },
     });
-    Object.assign(fakeBrowser.tabs, {
-      sendMessage: vi.fn(async () => scan(0).result),
-    });
     const executeScript = vi.fn(async () => [scan(1)]);
     Object.assign(fakeBrowser.scripting, { executeScript });
 
@@ -672,7 +659,10 @@ describe("another extension's frame blocking attaching", () => {
     ).toBeUndefined();
 
     expect(executeScript).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { tabId: 1, allFrames: true } }),
+      expect.objectContaining({
+        target: { tabId: 1, allFrames: true },
+        world: "ISOLATED",
+      }),
     );
   });
 
@@ -749,7 +739,7 @@ describe("another extension's frame blocking attaching", () => {
             schemes: ["blob"],
           }),
         ]),
-        /no content script answered \(asked 1 frames .*\), so an injected script ran in 1 frames \(1 answered\) and removed 0 of 3 iframes \(2 shadow roots, no chrome\.dom, other iframe URLs: blob\)/,
+        /an on-demand injected script ran in 1 frames \(1 answered\) and removed 0 of 3 iframes \(2 shadow roots, no chrome\.dom, other iframe URLs: blob\)/,
       ],
     ] as const) {
       chrome.debugger.attach.mockClear();
@@ -762,6 +752,189 @@ describe("another extension's frame blocking attaching", () => {
       expect(error).toMatch(explanation);
       expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("lets go of a tab whose commands Chrome refuses without ending the session, and reports it detached (5ea4d22)", async () => {
+    chrome.addTab({ id: 1 });
+    const { ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    const executeScript = vi.fn(async () => [scan(1)]);
+    Object.assign(fakeBrowser.scripting, { executeScript });
+    chrome.debugger.sendCommand.mockRejectedValueOnce(blocked());
+    // Chrome refuses to detach too, until the frame is gone
+    chrome.debugger.detach.mockRejectedValueOnce(blocked());
+
+    const { error } = await request(ws, {
+      method: "cdp",
+      params: { tabId: 1, method: "Runtime.evaluate" },
+    });
+    expect(error).toMatch(
+      /Chrome refused Runtime\.evaluate in tab 1 for another extension's frame/,
+    );
+    expect(executeScript).toHaveBeenCalledTimes(2);
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(2);
+    expect(chrome.attached.has(1)).toBe(false);
+    expect(events(ws, "detached")).toEqual([
+      { tabId: 1, reason: "target_closed" },
+    ]);
+    // Until the daemon attaches again, commands fail at once
+    expect(
+      (
+        await request(ws, {
+          method: "cdp",
+          params: { tabId: 1, method: "Runtime.evaluate" },
+        })
+      ).error,
+    ).toMatch(/isn't attached/);
+
+    expect(
+      (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+    ).toBeUndefined();
+    expect(chrome.attached.has(1)).toBe(true);
+  });
+
+  it("lets go of the tab once for commands refused at the same time (5ea4d22)", async () => {
+    chrome.addTab({ id: 1 });
+    const { ws } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    Object.assign(fakeBrowser.scripting, {
+      executeScript: vi.fn(async () => [scan(1)]),
+    });
+    chrome.debugger.sendCommand.mockRejectedValue(blocked());
+
+    const answers = await Promise.all(
+      ["Runtime.evaluate", "DOM.getDocument", "Input.insertText"].map(
+        (method) =>
+          request(ws, { method: "cdp", params: { tabId: 1, method } }),
+      ),
+    );
+    for (const { error } of answers) {
+      expect(error).toMatch(/Chrome refused .* another extension's frame/);
+    }
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1);
+    expect(events(ws, "detached")).toEqual([
+      { tabId: 1, reason: "target_closed" },
+    ]);
+  });
+
+  it("keeps trying to let go of a tab whose frame keeps coming back, so the debugging bar goes (5ea4d22)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      chrome.addTab({ id: 1 });
+      const { ws } = await startPaired(await createDaemonKey());
+      await request(ws, { method: "attach", params: { tabId: 1 } });
+      const executeScript = vi.fn(async () => [scan(1)]);
+      Object.assign(fakeBrowser.scripting, { executeScript });
+      chrome.debugger.sendCommand.mockRejectedValueOnce(blocked());
+      let frameThere = true;
+      chrome.debugger.detach.mockImplementation(async ({ tabId }) => {
+        if (frameThere) {
+          throw blocked();
+        }
+        chrome.attached.delete(tabId!);
+      });
+
+      expect(
+        (
+          await request(ws, {
+            method: "cdp",
+            params: { tabId: 1, method: "Runtime.evaluate" },
+          })
+        ).error,
+      ).toMatch(/Chrome refused/);
+      // Removing the frame and detaching, a bounded number of times (`MAX_DETACH_ATTEMPTS = 2`)
+      expect(chrome.debugger.detach).toHaveBeenCalledTimes(2);
+      expect(chrome.attached.has(1)).toBe(true);
+      // Do NOT falsely emit `detached` while Chrome still holds the stuck session (prevents daemon re-attach loops)
+      expect(events(ws, "detached")).toEqual([]);
+
+      // The daemon's attach tries again, and explains why it can't
+      const { error } = await request(ws, {
+        method: "attach",
+        params: { tabId: 1 },
+      });
+      expect(error).toMatch(/another extension's frame on the page blocks it/);
+      expect(error).toMatch(/kept the tab's earlier debugger session/);
+      expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
+
+      // Once the page stops adding the frame, the timer lets go and emits `detached`
+      frameThere = false;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(chrome.attached.has(1)).toBe(false);
+      expect(events(ws, "detached")).toEqual([
+        { tabId: 1, reason: "target_closed" },
+      ]);
+      expect(
+        (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+      ).toBeUndefined();
+      expect(chrome.attached.has(1)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("passes the original URL of a subframe redirected into another extension's page (PR #234)", async () => {
+    chrome.addTab({ id: 1, url: "https://app.example.com/" });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    const beforeNav = (frameId: number, url: string, parentFrameId = 0) =>
+      fakeBrowser.webNavigation.onBeforeNavigate.trigger({
+        tabId: 1,
+        frameId,
+        parentFrameId: frameId === 0 ? -1 : parentFrameId,
+        url,
+        processId: 1,
+        timeStamp: 1,
+      } as Browser.webNavigation.WebNavigationBaseCallbackDetails);
+    const committed = (frameId: number, url: string) =>
+      fakeBrowser.webNavigation.onCommitted.trigger({
+        tabId: 1,
+        frameId,
+        parentFrameId: frameId === 0 ? -1 : 0,
+        url,
+        processId: 1,
+        timeStamp: 2,
+        transitionType: "link",
+        transitionQualifiers: [],
+      } as unknown as Browser.webNavigation.WebNavigationTransitionCallbackDetails);
+
+    // Subframes from an earlier page are cleared only when a new top-level navigation commits
+    await beforeNav(9, "https://stale.example.com/");
+    await committed(0, "https://app.example.com/");
+    // Prerendered main frame (`parentFrameId === -1`) is ignored
+    await beforeNav(77, "https://prerender.example.com/", -1);
+
+    const widgetUrl = "https://widget.example.com/embed";
+    const foreignUrl =
+      "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/views/embed.html";
+    await beforeNav(42, widgetUrl);
+    // Uncommitted top-level nav (e.g. a download) must not clear tracked subframes
+    await beforeNav(0, "https://app.example.com/download.pdf");
+    // DNR redirect only surfaces the extension URL at `onCommitted`
+    await committed(42, foreignUrl);
+
+    chrome.debugger.attach.mockRejectedValueOnce(blocked());
+    Object.assign(fakeBrowser.webNavigation, {
+      getAllFrames: async () => [
+        { frameId: 0, url: "https://app.example.com/" },
+        { frameId: 42, url: foreignUrl },
+      ],
+    });
+    const executeScript = vi.fn(async () => [scan(1)]);
+    Object.assign(fakeBrowser.scripting, { executeScript });
+
+    expect(
+      (await request(ws, { method: "attach", params: { tabId: 1 } })).error,
+    ).toBeUndefined();
+
+    expect(executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 1, allFrames: true },
+        world: "ISOLATED",
+        args: [fakeBrowser.runtime.id, [widgetUrl]],
+      }),
+    );
+    expect(chrome.attached.has(1)).toBe(true);
   });
 });
 
@@ -943,11 +1116,11 @@ describe("Android Chromium browsers (BrowserMCP/mcp#223)", () => {
     chrome.addTab({ id: 1, active: true });
     chrome.simulateAndroid();
     const { ws } = await startPaired(await createDaemonKey());
-    const app = { id: "claude-code", name: "Claude Code" };
+    const session = { id: "task-1", name: "task-1", clientName: "Claude Code" };
 
     const created = await request(ws, {
       method: "createTab",
-      params: { url: "https://a.example/", app },
+      params: { url: "https://a.example/", session },
     });
     expect(created.error).toBeUndefined();
     const { tabId } = created.result as { tabId: number };
@@ -956,18 +1129,22 @@ describe("Android Chromium browsers (BrowserMCP/mcp#223)", () => {
     expect(chrome.tabs.get(tabId)).toMatchObject({ windowId: 1, groupId: -1 });
     await vi.waitFor(async () =>
       expect(
-        (await latestState(ws)).tabs.find((tab) => tab.tabId === tabId)?.appId,
-      ).toBe("claude-code"),
+        (await latestState(ws)).tabs.find((tab) => tab.tabId === tabId),
+      ).toMatchObject({ sessionId: "task-1", origin: "ai" }),
     );
 
     expect(
-      (await request(ws, { method: "groupTab", params: { tabId: 1, app } }))
-        .error,
+      (
+        await request(ws, {
+          method: "groupTab",
+          params: { tabId: 1, session, origin: "user" },
+        })
+      ).error,
     ).toBeUndefined();
     await vi.waitFor(async () =>
       expect(
-        (await latestState(ws)).tabs.find((tab) => tab.tabId === 1)?.appId,
-      ).toBe("claude-code"),
+        (await latestState(ws)).tabs.find((tab) => tab.tabId === 1),
+      ).toMatchObject({ sessionId: "task-1", origin: "user" }),
     );
 
     expect(
@@ -978,24 +1155,28 @@ describe("Android Chromium browsers (BrowserMCP/mcp#223)", () => {
 });
 
 describe("tab groups", () => {
-  it("opens agents' tabs in the background in a named group per app, each app in its own color", async () => {
+  it("opens agents' tabs in the background in a named group per session, each session in its own color", async () => {
     chrome.addTab({ id: 1, active: true });
-    const { ws } = await startPaired(await createDaemonKey());
+    const { ws, control } = await startPaired(await createDaemonKey());
 
     const a = await request(ws, {
       method: "createTab",
       params: {
         url: "https://a.example/",
-        app: { id: "claude-code", name: "Claude Code" },
+        session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
       },
     });
     const b = await request(ws, {
       method: "createTab",
-      params: { app: { id: "cursor", name: "Cursor" } },
+      params: {
+        session: { id: "task-2", name: "task-2", clientName: "Cursor" },
+      },
     });
     const a2 = await request(ws, {
       method: "createTab",
-      params: { app: { id: "claude-code", name: "Claude Code" } },
+      params: {
+        session: { id: "task-1", name: "task-1", clientName: "Claude Code" },
+      },
     });
     const tabA = chrome.tabs.get((a.result as { tabId: number }).tabId)!;
     const tabB = chrome.tabs.get((b.result as { tabId: number }).tabId)!;
@@ -1005,11 +1186,11 @@ describe("tab groups", () => {
     expect(tabB.url).toBe("about:blank");
     expect(tabA2.groupId).toBe(tabA.groupId);
     expect(chrome.groups.get(tabA.groupId)).toMatchObject({
-      title: "Claude Code",
+      title: "task-1",
       color: "blue",
     });
     expect(chrome.groups.get(tabB.groupId)).toMatchObject({
-      title: "Cursor",
+      title: "task-2",
       color: "red",
     });
     // The extension's own grouping isn't a user's drag
@@ -1019,37 +1200,64 @@ describe("tab groups", () => {
       expect(state.tabs).toHaveLength(4);
       return state;
     });
-    expect(state.tabs.find((tab) => tab.tabId === tabB.id)?.appId).toBe(
-      "cursor",
-    );
+    expect(state.tabs.find((tab) => tab.tabId === tabB.id)).toMatchObject({
+      sessionId: "task-2",
+      origin: "ai",
+    });
+
+    const view = await control.getView();
+    expect(view.sessions).toHaveLength(2);
+    expect(view.sessions[0]).toMatchObject({
+      id: "task-1",
+      name: "task-1",
+      clientName: "Claude Code",
+      color: "blue",
+    });
+    expect(view.sessions[0].tabs.map((t) => t.origin)).toEqual(["ai", "ai"]);
   });
 
-  it("reports tabs the user drags into an app's group or out of it", async () => {
+  it("reports tabs the user drags into a session's group or out of it, marking user drags as user origin", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
-    await request(ws, {
+    const created = await request(ws, {
       method: "createTab",
-      params: { app: { id: "claude-code", name: "Claude Code" } },
+      params: { session: { id: "task-1", name: "task-1" } },
     });
+    const aiTabId = (created.result as { tabId: number }).tabId;
     const [groupId] = chrome.groups.keys();
 
     await chrome.dragTab(1, groupId);
     await vi.waitFor(() =>
       expect(events(ws, "tabAssigned")).toEqual([
-        { tabId: 1, appId: "claude-code" },
+        { tabId: 1, sessionId: "task-1" },
       ]),
     );
-    await chrome.dragTab(1, -1);
+    await vi.waitFor(async () =>
+      expect(
+        (await latestState(ws)).tabs.find((t) => t.tabId === 1),
+      ).toMatchObject({ sessionId: "task-1", origin: "user" }),
+    );
+
+    // Dragging an AI tab out clears its AI origin; dragging it back marks it "user"
+    await chrome.dragTab(aiTabId, -1);
     await vi.waitFor(() =>
       expect(events(ws, "tabAssigned")).toEqual([
-        { tabId: 1, appId: "claude-code" },
-        { tabId: 1, appId: null },
+        { tabId: 1, sessionId: "task-1" },
+        { tabId: aiTabId, sessionId: null },
       ]),
     );
-    // A group that isn't an app's is the user's own
+    await chrome.dragTab(aiTabId, groupId);
+    await vi.waitFor(async () =>
+      expect(
+        (await latestState(ws)).tabs.find((t) => t.tabId === aiTabId),
+      ).toMatchObject({ sessionId: "task-1", origin: "user" }),
+    );
+
+    await chrome.dragTab(1, -1);
+    // A group that isn't a session's is the user's own
     chrome.groups.set(999, { id: 999, windowId: 1 });
     await chrome.dragTab(1, 999);
-    expect(events(ws, "tabAssigned")).toHaveLength(2);
+    await vi.waitFor(() => expect(events(ws, "tabAssigned")).toHaveLength(4));
   });
 
   it("only assigns pinned tabs, since grouping unpins them, and keeps them assigned", async () => {
@@ -1058,45 +1266,53 @@ describe("tab groups", () => {
 
     await request(ws, {
       method: "groupTab",
-      params: { tabId: 1, app: { id: "claude-code", name: "Claude Code" } },
+      params: {
+        tabId: 1,
+        session: { id: "task-1", name: "task-1" },
+        origin: "user",
+      },
     });
     expect(chrome.tabs.get(1)).toMatchObject({ pinned: true, groupId: -1 });
     await vi.waitFor(async () =>
       expect((await latestState(ws)).tabs[0]).toMatchObject({
         tabId: 1,
-        appId: "claude-code",
+        sessionId: "task-1",
+        origin: "user",
       }),
     );
     await chrome.updateTab(1, { title: "Changed" });
     expect(events(ws, "tabAssigned")).toEqual([]);
 
-    await request(ws, { method: "groupTab", params: { tabId: 1, app: null } });
+    await request(ws, {
+      method: "groupTab",
+      params: { tabId: 1, session: null },
+    });
     await vi.waitFor(async () =>
-      expect((await latestState(ws)).tabs[0].appId).toBeUndefined(),
+      expect((await latestState(ws)).tabs[0].sessionId).toBeUndefined(),
     );
   });
 
-  it("gives every app a different color while Chrome's 9 last", async () => {
+  it("gives every session a different color while Chrome's 9 last", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
     for (let i = 0; i < 9; i++) {
       await request(ws, {
         method: "createTab",
-        params: { app: { id: `app-${i}`, name: `App ${i}` } },
+        params: { session: { id: `task-${i + 1}`, name: `task-${i + 1}` } },
       });
     }
     const colors = [...chrome.groups.values()].map((group) => group.color);
     expect(new Set(colors).size).toBe(9);
   });
 
-  it("puts tabs that an agent's page opens in its group, moving popups into a normal window", async () => {
+  it("puts tabs that an agent's AI page opens in its group with origin ai, while user-dragged openers produce origin user", async () => {
     chrome.addTab({ id: 1 });
     const { ws } = await startPaired(await createDaemonKey());
     const created = await request(ws, {
       method: "createTab",
       params: {
         url: "https://shop.example/",
-        app: { id: "claude-code", name: "Claude Code" },
+        session: { id: "task-1", name: "task-1" },
       },
     });
     const openerId = (created.result as { tabId: number }).tabId;
@@ -1119,13 +1335,38 @@ describe("tab groups", () => {
 
     await vi.waitFor(() =>
       expect(events(ws, "tabOpened")).toEqual([
-        { tabId: 50, openerTabId: openerId, url: "https://pay.example/" },
+        {
+          tabId: 50,
+          openerTabId: openerId,
+          url: "https://pay.example/",
+          origin: "ai",
+        },
       ]),
     );
     const popupTab = chrome.tabs.get(50)!;
     expect(chrome.windows.get(popupTab.windowId)?.type).toBe("normal");
     expect(popupTab.groupId).toBe(chrome.tabs.get(openerId)!.groupId);
     expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
+
+    // A user-dragged tab in the same session opening a child tab yields origin: "user"
+    await chrome.dragTab(1, chrome.tabs.get(openerId)!.groupId);
+    await vi.waitFor(() => expect(events(ws, "tabAssigned")).toHaveLength(1));
+    chrome.addTab({ id: 51, url: "https://docs.example/" });
+    await fakeBrowser.webNavigation.onCreatedNavigationTarget.trigger({
+      sourceTabId: 1,
+      sourceProcessId: 1,
+      sourceFrameId: 0,
+      tabId: 51,
+      url: "https://docs.example/",
+      timeStamp: 0,
+    });
+    await vi.waitFor(() => expect(events(ws, "tabOpened")).toHaveLength(2));
+    expect(events(ws, "tabOpened")[1]).toEqual({
+      tabId: 51,
+      openerTabId: 1,
+      url: "https://docs.example/",
+      origin: "user",
+    });
   });
 
   it("doesn't report tabs that the user's own tabs open", async () => {
@@ -1145,22 +1386,22 @@ describe("tab groups", () => {
 });
 
 describe("the badge", () => {
-  it("counts attached tabs in the color of the app that acted last, and is empty when none are", async () => {
+  it("counts attached tabs in the color of the session that acted last, and is empty when none are", async () => {
     chrome.addTab({ id: 1 });
     chrome.addTab({ id: 2 });
     const { ws } = await startPaired(await createDaemonKey());
     await request(ws, {
       method: "createTab",
-      params: { app: { id: "a", name: "A" } },
+      params: { session: { id: "task-1", name: "task-1" } },
     });
     await request(ws, {
       method: "createTab",
-      params: { app: { id: "b", name: "B" } },
+      params: { session: { id: "task-2", name: "task-2" } },
     });
 
     await request(ws, { method: "attach", params: { tabId: 1 } });
     await request(ws, { method: "attach", params: { tabId: 2 } });
-    await request(ws, { method: "activity", params: { appId: "b" } });
+    await request(ws, { method: "activity", params: { sessionId: "task-2" } });
     await vi.waitFor(async () => expect(await badgeText()).toBe("2"));
     expect(await fakeBrowser.action.getBadgeBackgroundColor({})).toEqual(
       hexToRgba(TAB_GROUP_HEX.red),
@@ -1204,7 +1445,7 @@ describe("hooks", () => {
       expect.objectContaining({ paired: false }),
     );
     expect(onEvent).toHaveBeenCalledWith("daemon paired", undefined);
-    await request(ws, { method: "activity", params: { appId: "a" } });
+    await request(ws, { method: "activity", params: { sessionId: "task-1" } });
     expect(onActivity).toHaveBeenCalledOnce();
   });
 
@@ -1225,9 +1466,167 @@ describe("hooks", () => {
     });
     const response = await request(ws, {
       method: "activity",
-      params: { appId: "a" },
+      params: { sessionId: "task-1" },
     });
     expect(response).not.toHaveProperty("error");
+  });
+});
+
+describe("cleanupSession and cleanupPolicy", () => {
+  it("exposes cleanupPolicy only when paired, syncs updates, and safely cleans up mixed sessions", async () => {
+    chrome.addTab({ id: 1, url: "https://user.example/" });
+    const key = await createDaemonKey();
+    const { ws, control } = await start();
+    await welcome(ws, key);
+
+    await vi.waitFor(async () => {
+      const status = await connectionStatusItem.getValue();
+      if (status.state !== "connected") {
+        throw new Error("Not connected");
+      }
+      return status;
+    });
+    expect(await latestState(ws)).not.toHaveProperty("cleanupPolicy");
+
+    await control.allow(key.publicKey);
+    await vi.waitFor(async () =>
+      expect((await latestState(ws)).cleanupPolicy).toEqual({
+        onSessionEnd: "close-ai-tabs",
+        idleTimeoutMinutes: 30,
+      }),
+    );
+
+    await control.setCleanupPolicy({
+      onSessionEnd: "ungroup-only",
+      idleTimeoutMinutes: 15,
+    });
+    expect((await latestState(ws)).cleanupPolicy).toEqual({
+      onSessionEnd: "ungroup-only",
+      idleTimeoutMinutes: 15,
+    });
+    expect((await control.getView()).cleanupPolicy).toEqual({
+      onSessionEnd: "ungroup-only",
+      idleTimeoutMinutes: 15,
+    });
+
+    await control.setCleanupPolicy({
+      onSessionEnd: "close-ai-tabs",
+      idleTimeoutMinutes: 30,
+    });
+    const created = await request(ws, {
+      method: "createTab",
+      params: {
+        url: "https://ai.example/",
+        session: { id: "task-1", name: "task-1" },
+      },
+    });
+    const aiTabId = (created.result as { tabId: number }).tabId;
+    await request(ws, {
+      method: "groupTab",
+      params: {
+        tabId: 1,
+        session: { id: "task-1", name: "task-1" },
+        origin: "user",
+      },
+    });
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    await request(ws, { method: "attach", params: { tabId: aiTabId } });
+
+    const cleanupRes = await request(ws, {
+      method: "cleanupSession",
+      params: { sessionId: "task-1", reason: "ended" },
+    });
+    expect(cleanupRes.result).toEqual({
+      closedTabIds: [aiTabId],
+      ungroupedTabIds: [1],
+    });
+    expect(chrome.tabs.has(aiTabId)).toBe(false);
+    expect(chrome.tabs.has(1)).toBe(true);
+    expect(chrome.tabs.get(1)!.groupId).toBe(-1);
+    expect(chrome.attached.size).toBe(0);
+    expect((await control.getView()).sessions).toEqual([]);
+  });
+
+  it("refuses closeTab on pre-existing or user-dragged tabs, while allowing it on AI-opened tabs", async () => {
+    chrome.addTab({ id: 1, url: "https://user-existing.example/" });
+    chrome.addTab({ id: 2, url: "https://user-dragged.example/" });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    const created = await request(ws, {
+      method: "createTab",
+      params: {
+        url: "https://ai.example/",
+        session: { id: "task-1", name: "task-1" },
+      },
+    });
+    const aiTabId = (created.result as { tabId: number }).tabId;
+    const groupId = chrome.tabs.get(aiTabId)!.groupId;
+
+    // Pre-existing user tab (unrecorded)
+    expect(
+      (await request(ws, { method: "closeTab", params: { tabId: 1 } })).error,
+    ).toMatch(/only AI-opened tabs can be closed/);
+    expect(chrome.tabs.has(1)).toBe(true);
+
+    // User-dragged tab inside the session group (origin === "user")
+    await chrome.dragTab(2, groupId);
+    await vi.waitFor(() => expect(events(ws, "tabAssigned")).toHaveLength(1));
+    expect(
+      (await request(ws, { method: "closeTab", params: { tabId: 2 } })).error,
+    ).toMatch(/only AI-opened tabs can be closed/);
+    expect(chrome.tabs.has(2)).toBe(true);
+
+    // AI-opened tab CAN be closed
+    expect(
+      (await request(ws, { method: "closeTab", params: { tabId: aiTabId } }))
+        .error,
+    ).toBeUndefined();
+    expect(chrome.tabs.has(aiTabId)).toBe(false);
+  });
+
+  it("refuses cleanupSession while paused", async () => {
+    const { ws, control } = await startPaired(await createDaemonKey());
+    await control.stop();
+    const res = await request(ws, {
+      method: "cleanupSession",
+      params: { sessionId: "task-1", reason: "ended" },
+    });
+    expect(res.error).toBe(PAUSED_MESSAGE);
+  });
+
+  it("exposes daemonVersion in BrowserControlView for connected, updateServer, and updateExtension states", async () => {
+    const { control } = await start({});
+    control.connection.stop();
+    await vi.waitFor(async () =>
+      expect(await connectionStatusItem.getValue()).toEqual({
+        state: "searching",
+      }),
+    );
+    expect((await control.getView()).daemonVersion).toBeUndefined();
+
+    await connectionStatusItem.setValue({
+      state: "updateServer",
+      daemonVersion: "2.5.0",
+    });
+    expect((await control.getView()).daemonVersion).toBe("2.5.0");
+
+    await connectionStatusItem.setValue({
+      state: "updateExtension",
+      daemonVersion: "3.0.0",
+    });
+    expect((await control.getView()).daemonVersion).toBe("3.0.0");
+
+    await connectionStatusItem.setValue({
+      state: "connected",
+      port: 9010,
+      daemonVersion: "2.6.0",
+      publicKey: "key",
+      pairing: "paired",
+    });
+    expect((await control.getView()).daemonVersion).toBe("2.6.0");
+
+    await connectionStatusItem.setValue({ state: "untrusted" });
+    expect((await control.getView()).daemonVersion).toBeUndefined();
   });
 });
 
@@ -1278,7 +1677,10 @@ describe("Stop and Resume", () => {
     ]);
     for (const req of [
       { method: "attach", params: { tabId: 1 } },
-      { method: "createTab", params: { app: { id: "a", name: "A" } } },
+      {
+        method: "createTab",
+        params: { session: { id: "task-1", name: "task-1" } },
+      },
       { method: "activateTab", params: { tabId: 1 } },
     ] as ExtensionRequest[]) {
       expect((await request(ws, req)).error).toBe(PAUSED_MESSAGE);
@@ -1354,23 +1756,30 @@ describe("this browser profile (several browsers on one daemon)", () => {
     stopListeners = [];
   }
 
-  it("sends the same browserId in every hello, across service worker restarts", async () => {
-    const { ws } = await start();
+  it("sends the same browserId and instanceId in every hello, across service worker restarts", async () => {
+    const { ws, control } = await start();
     const [hello] = ws.messages("hello");
     expect(isValidBrowserId(hello.browserId)).toBe(true);
+    expect(isValidInstanceId(hello.instanceId)).toBe(true);
     expect(await browserIdItem.getValue()).toBe(hello.browserId);
+    expect(await instanceIdItem.getValue()).toBe(hello.instanceId);
+    expect((await control.getView()).instanceId).toBe(hello.instanceId);
 
     stopServiceWorker();
     const again = await start();
     expect(again.ws.messages("hello")[0].browserId).toBe(hello.browserId);
+    expect(again.ws.messages("hello")[0].instanceId).toBe(hello.instanceId);
   });
 
-  it("replaces a stored browserId that isn't valid", async () => {
+  it("replaces a stored browserId or instanceId that isn't valid", async () => {
     await browserIdItem.setValue("not an id");
+    await instanceIdItem.setValue("bad-id");
     const { ws } = await start();
-    const { browserId } = ws.messages("hello")[0];
+    const { browserId, instanceId } = ws.messages("hello")[0];
     expect(isValidBrowserId(browserId)).toBe(true);
+    expect(isValidInstanceId(instanceId)).toBe(true);
     expect(await browserIdItem.getValue()).toBe(browserId);
+    expect(await instanceIdItem.getValue()).toBe(instanceId);
   });
 
   it("sends the label in state, at once when it changes", async () => {
@@ -1492,5 +1901,573 @@ describe("this browser profile (several browsers on one daemon)", () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(events(ws, "state")).toHaveLength(sent + 1);
     expect(FakeWebSocket.instances).toHaveLength(sockets);
+  });
+});
+
+describe("MV3 resilience, debugger recovery, background protection & diagnostics", () => {
+  it("announces all new capabilities in hello and serves getDiagnostics even while paused", async () => {
+    chrome.addTab({ id: 1, url: "https://diag.example/" });
+    const key = await createDaemonKey();
+    const { ws, control } = await startPaired(key);
+
+    const [hello] = ws.messages("hello");
+    expect(hello.capabilities).toEqual(
+      expect.arrayContaining([
+        NATIVE_TAB_OPS_CAPABILITY,
+        NATIVE_CAPTURE_CAPABILITY,
+        DIAGNOSTICS_CAPABILITY,
+        BG_PROTECT_CAPABILITY,
+        DEFAULT_INSTANCE_CAPABILITY,
+      ]),
+    );
+
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    const diagRes = await request(ws, {
+      method: "getDiagnostics",
+      params: { maxEvents: 10 },
+    });
+    expect(diagRes.error).toBeUndefined();
+    const diag = diagRes.result as ExtensionDiagnostics;
+    expect(diag.protocolVersion).toBe(2);
+    expect(isValidInstanceId(diag.instanceId)).toBe(true);
+    expect(diag.attachedTabIds).toEqual([1]);
+    expect(diag.wsConnectedAt).toBeTypeOf("number");
+    expect(diag.recentEvents.length).toBeGreaterThan(0);
+    expect(diag.recentEvents.length).toBeLessThanOrEqual(10);
+    expect(diag.recentEvents.some((e) => e.type === "debugger_attach")).toBe(
+      true,
+    );
+
+    // Still readable while paused so `browsermcp doctor` works after Stop
+    await control.stop();
+    const pausedDiag = await request(ws, {
+      method: "getDiagnostics",
+      params: {},
+    });
+    expect(pausedDiag.error).toBeUndefined();
+    expect((pausedDiag.result as ExtensionDiagnostics).attachedTabIds).toEqual(
+      [],
+    );
+  });
+
+  it("ensures watchdog alarm idempotently without resetting an existing 0.5m alarm", async () => {
+    const createSpy = vi.spyOn(fakeBrowser.alarms, "create");
+    await ensureWatchdogAlarm();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith(WATCHDOG_ALARM, {
+      periodInMinutes: 0.5,
+    });
+
+    // Second call finds the existing 0.5m alarm and does NOT re-create it
+    await ensureWatchdogAlarm();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers live persisted chrome.debugger sessions across SW restart without detaching, and detaches unresponsive ones", async () => {
+    chrome.addTab({ id: 1, url: "https://live.example/" });
+    chrome.addTab({ id: 2, url: "https://hung.example/" });
+    // Simulate sessions left attached in Chrome before an MV3 SW restart
+    chrome.attached.add(1);
+    chrome.attached.add(2);
+    await attachedTabIdsItem.setValue([1, 2]);
+
+    const origSend = chrome.debugger.sendCommand.getMockImplementation()!;
+    chrome.debugger.sendCommand.mockImplementation(
+      async (target, method, params) => {
+        if (target.tabId === 2 && method === "Page.getLayoutMetrics") {
+          return new Promise<never>(() => {});
+        }
+        return origSend(target, method, params);
+      },
+    );
+
+    const key = await createDaemonKey();
+    const { control, ws } = await startPaired(key, {
+      recoverProbeTimeoutMs: 60,
+    });
+
+    await vi.waitFor(() => {
+      expect(control.debugger.isAttached(1)).toBe(true);
+      expect(chrome.attached.has(1)).toBe(true);
+      expect(chrome.attached.has(2)).toBe(false);
+    });
+    // Tab 1 was seamlessly adopted without calling attach() or detach() on it
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 2 });
+
+    // Stale CDP domains from the pre-restart Playwright session were reset on recovered tab 1
+    const resetMethodsForTab1 = chrome.debugger.sendCommand.mock.calls
+      .filter(([target]) => target.tabId === 1)
+      .map(([, method, params]) => ({ method, params }));
+    expect(resetMethodsForTab1).toEqual(
+      expect.arrayContaining([
+        {
+          method: "Emulation.setFocusEmulationEnabled",
+          params: { enabled: false },
+        },
+        { method: "Runtime.disable", params: undefined },
+        { method: "Page.disable", params: undefined },
+        { method: "DOM.disable", params: undefined },
+        { method: "Network.disable", params: undefined },
+        { method: "Log.disable", params: undefined },
+      ]),
+    );
+
+    // Attaching to already-recovered tab 1 returns target info without flashing Chrome's bar
+    const res = await request(ws, { method: "attach", params: { tabId: 1 } });
+    expect(res.error).toBeUndefined();
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it("recovers from stale 'Another debugger is already attached' via single detach, but reports DevTools occupancy when detach says not attached", async () => {
+    chrome.addTab({ id: 1, url: "https://stale.example/" });
+    chrome.addTab({ id: 2, url: "https://devtools.example/" });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    // Case 1: Chrome reports already attached for our own stale session -> detach succeeds -> reattach succeeds
+    chrome.attached.add(1);
+    const res1 = await request(ws, { method: "attach", params: { tabId: 1 } });
+    expect(res1.error).toBeUndefined();
+    expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 1 });
+    expect(chrome.attached.has(1)).toBe(true);
+
+    // Case 2: User DevTools holds tab 2 -> attach throws already attached, detach throws not attached -> clear user error
+    chrome.debugger.attach.mockRejectedValueOnce(
+      new Error("Another debugger is already attached"),
+    );
+    const res2 = await request(ws, { method: "attach", params: { tabId: 2 } });
+    expect(res2.error).toMatch(
+      /DevTools or another debugger is already attached/i,
+    );
+    expect(chrome.attached.has(2)).toBe(false);
+  });
+
+  it("rejects in-flight CDP commands immediately on onDetach, updates tabId on tabs.onReplaced, and handles releaseTabDebugger", async () => {
+    chrome.addTab({ id: 1, url: "https://inflight.example/" });
+    chrome.addTab({ id: 2, url: "https://replace.example/" });
+    const { ws, control } = await startPaired(await createDaemonKey());
+
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    chrome.debugger.sendCommand.mockImplementationOnce(
+      () => new Promise<never>(() => {}),
+    );
+    const pending = request(ws, {
+      method: "cdp",
+      params: { tabId: 1, method: "Page.captureScreenshot" },
+    });
+    await vi.waitFor(() =>
+      expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+        { tabId: 1 },
+        "Page.captureScreenshot",
+        undefined,
+      ),
+    );
+
+    chrome.attached.delete(1);
+    await chrome.debugger.onDetach.trigger({ tabId: 1 }, "target_closed");
+    expect((await pending).error).toMatch(/detached from tab 1/i);
+
+    // tabs.onReplaced migrates debugger attachment
+    await request(ws, { method: "attach", params: { tabId: 2 } });
+    await (
+      fakeBrowser.tabs.onReplaced as unknown as {
+        trigger: (addedTabId: number, removedTabId: number) => Promise<unknown>;
+      }
+    ).trigger(22, 2);
+    expect(control.debugger.isAttached(2)).toBe(false);
+    expect(control.debugger.isAttached(22)).toBe(true);
+
+    // releaseTabDebugger detaches attached tab and returns false when already detached
+    const rel1 = await request(ws, {
+      method: "releaseTabDebugger",
+      params: { tabId: 22, reason: "idle-auto-detach" },
+    });
+    expect(rel1.result).toEqual({
+      tabId: 22,
+      detached: true,
+    } satisfies ReleaseTabDebuggerResult);
+    expect(control.debugger.isAttached(22)).toBe(false);
+
+    const rel2 = await request(ws, {
+      method: "releaseTabDebugger",
+      params: { tabId: 22 },
+    });
+    expect(rel2.result).toEqual({
+      tabId: 22,
+      detached: false,
+    } satisfies ReleaseTabDebuggerResult);
+  });
+
+  it("handles protectTab RPC and exposes autoDiscardable/frozen on ExposedTab", async () => {
+    chrome.addTab({
+      id: 1,
+      url: "https://bg.example/",
+      active: false,
+      frozen: true,
+    });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    const res = await request(ws, {
+      method: "protectTab",
+      params: { tabId: 1 },
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.result).toEqual({
+      tabId: 1,
+      autoDiscardable: false,
+      discarded: false,
+      frozen: true,
+      active: false,
+      windowState: "normal",
+    } satisfies ProtectTabResult);
+
+    await vi.waitFor(async () =>
+      expect(
+        (await latestState(ws)).tabs.find((t) => t.tabId === 1),
+      ).toMatchObject({
+        tabId: 1,
+        autoDiscardable: false,
+        frozen: true,
+      }),
+    );
+  });
+
+  it("protects _blank tabs opened by background managed tabs and immediately restores stolen user focus", async () => {
+    chrome.addTab({
+      id: 1,
+      url: "https://user-reading.example/",
+      active: true,
+    });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    const created = await request(ws, {
+      method: "createTab",
+      params: {
+        url: "https://ai-bg.example/",
+        session: { id: "task-1", name: "task-1" },
+      },
+    });
+    const openerId = (created.result as { tabId: number }).tabId;
+
+    // User tab 1 is active; now the background AI tab triggers a _blank tab that steals focus
+    chrome.tabs.get(1)!.active = false;
+    chrome.addTab({
+      id: 60,
+      url: "https://blank-child.example/",
+      active: true,
+    });
+    await fakeBrowser.tabs.onActivated.trigger({ tabId: 60, windowId: 1 });
+    await fakeBrowser.webNavigation.onCreatedNavigationTarget.trigger({
+      sourceTabId: openerId,
+      sourceProcessId: 1,
+      sourceFrameId: 0,
+      tabId: 60,
+      url: "https://blank-child.example/",
+      timeStamp: 0,
+    });
+
+    await vi.waitFor(() => {
+      expect(chrome.tabs.get(60)?.autoDiscardable).toBe(false);
+      expect(chrome.tabs.get(60)?.groupId).toBe(
+        chrome.tabs.get(openerId)?.groupId,
+      );
+      // User's original active tab 1 was immediately restored
+      expect(chrome.tabs.get(1)?.active).toBe(true);
+    });
+  });
+
+  it("triggers throttled event-driven reconnect on tab activation when disconnected and not paused", async () => {
+    const fetch = createFakeFetch({});
+    const control = new BrowserControl({
+      fetch,
+      WebSocket: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    stopListeners.push(control.start());
+    await vi.waitFor(() => expect(fetch.calls.length).toBeGreaterThan(0));
+
+    // Daemon comes online while extension is waiting on retry timer
+    fetch.ports[9010] = "daemon";
+    await fakeBrowser.tabs.onActivated.trigger({ tabId: 1, windowId: 1 });
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.latest("9010/extension")).toBeDefined(),
+    );
+  });
+
+  it("syncs global default instance on welcome, updates on daemon broadcast across instances, and sends set_default_instance", async () => {
+    await instanceIdItem.setValue("instance-aaa111");
+    const key = await createDaemonKey();
+    const { control, ws } = await start();
+
+    const initialDefault: DefaultInstanceState = {
+      defaultInstanceId: "instance-aaa111",
+      defaultBrowserName: "Work Chrome",
+      defaultOnline: true,
+      updatedAt: 1000,
+      connectedInstances: [
+        { instanceId: "instance-aaa111", name: "Work Chrome", isDefault: true },
+        { instanceId: "instance-bbb222", name: "Chrome 2", isDefault: false },
+      ],
+    };
+
+    await welcome(ws, key, { defaultInstance: initialDefault });
+    await vi.waitFor(async () =>
+      expect(await connectionStatusItem.getValue()).toMatchObject({
+        state: "connected",
+        pairing: "pending",
+      }),
+    );
+
+    // Must not allow changing global default before pairing
+    await expect(control.setDefaultInstance("instance-aaa111")).rejects.toThrow(
+      /Not connected to a paired/i,
+    );
+    expect(ws.messages("set_default_instance")).toEqual([]);
+
+    await control.allow(key.publicKey);
+    expect(control.defaultInstance).toEqual(initialDefault);
+    expect((await control.getView()).defaultInstance).toEqual(initialDefault);
+
+    // Another browser B becomes default -> daemon broadcasts `default_instance`
+    const switchedToB: DefaultInstanceState = {
+      defaultInstanceId: "instance-bbb222",
+      defaultBrowserName: "Chrome 2",
+      defaultOnline: true,
+      updatedAt: 2000,
+      connectedInstances: [
+        {
+          instanceId: "instance-aaa111",
+          name: "Work Chrome",
+          isDefault: false,
+        },
+        { instanceId: "instance-bbb222", name: "Chrome 2", isDefault: true },
+      ],
+    };
+    ws.receive({ type: "default_instance", ...switchedToB });
+    await vi.waitFor(() =>
+      expect(control.defaultInstance).toEqual(switchedToB),
+    );
+    expect((await control.getView()).defaultInstance).toEqual(switchedToB);
+
+    // User clicks "Set as default" on browser A -> sends `{ type: "set_default_instance", instanceId: "instance-aaa111" }`
+    await control.setDefaultInstance("instance-aaa111");
+    expect(ws.messages("set_default_instance")).toEqual([
+      { type: "set_default_instance", instanceId: "instance-aaa111" },
+    ]);
+    expect(control.defaultInstance?.defaultInstanceId).toBe("instance-aaa111");
+
+    // User clicks "Clear default" -> sends `{ type: "set_default_instance", instanceId: null }`
+    await control.setDefaultInstance(null);
+    expect(ws.messages("set_default_instance")).toEqual([
+      { type: "set_default_instance", instanceId: "instance-aaa111" },
+      { type: "set_default_instance", instanceId: null },
+    ]);
+    expect(control.defaultInstance?.defaultInstanceId).toBeNull();
+
+    // Disconnect clears stale defaultInstance state
+    ws.serverClose(1006);
+    await vi.waitFor(() => expect(control.defaultInstance).toBeNull());
+  });
+});
+
+describe("long-session resilience & Chromium hang prevention", () => {
+  it("enforces tiered CDP command timeouts and trips the circuit breaker after consecutive timeouts", async () => {
+    chrome.addTab({ id: 1, url: "https://hung.example/" });
+    const { ws, control } = await startPaired(await createDaemonKey(), {
+      defaultCdpTimeoutMs: 40,
+      maxConsecutiveTimeouts: 2,
+    });
+
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    // Hang DOM.getDocument twice in a row
+    chrome.debugger.sendCommand.mockImplementation(async (target, method) => {
+      if (method === "DOM.getDocument") {
+        return new Promise<never>(() => {});
+      }
+      if (method === "Target.getTargetInfo") {
+        return {
+          targetInfo: { targetId: `target-${target.tabId}`, type: "page" },
+        };
+      }
+      return {};
+    });
+
+    const first = await request(ws, {
+      method: "cdp",
+      params: { tabId: 1, method: "DOM.getDocument" },
+    });
+    expect(first.error).toMatch(/DOM\.getDocument timed out after 40ms/);
+    expect(control.debugger.isAttached(1)).toBe(true);
+
+    const second = await request(ws, {
+      method: "cdp",
+      params: { tabId: 1, method: "DOM.getDocument" },
+    });
+    expect(second.error).toMatch(/DOM\.getDocument timed out after 40ms/);
+
+    // Circuit breaker detaches the unresponsive tab automatically
+    await vi.waitFor(() => expect(control.debugger.isAttached(1)).toBe(false));
+    await vi.waitFor(() =>
+      expect(events(ws, "detached")).toContainEqual({
+        tabId: 1,
+        reason: "timeout_circuit_breaker",
+      }),
+    );
+  });
+
+  it("resets screencast, focus emulation, ignore-input-events, and autoAttach before detaching and restores autoDiscardable: true", async () => {
+    chrome.addTab({ id: 1, url: "https://reset.example/" });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    expect(chrome.tabs.get(1)?.autoDiscardable).toBe(false);
+
+    chrome.debugger.sendCommand.mockClear();
+    await request(ws, { method: "detach", params: { tabId: 1 } });
+
+    const sentMethods = chrome.debugger.sendCommand.mock.calls.map(
+      ([, method, params]) => [method, params],
+    );
+    expect(sentMethods).toContainEqual(["Page.stopScreencast", undefined]);
+    expect(sentMethods).toContainEqual([
+      "Emulation.setFocusEmulationEnabled",
+      { enabled: false },
+    ]);
+    expect(sentMethods).toContainEqual([
+      "Input.setIgnoreInputEvents",
+      { ignore: false },
+    ]);
+    expect(sentMethods).toContainEqual([
+      "Target.setAutoAttach",
+      { autoAttach: false, waitForDebuggerOnStart: false },
+    ]);
+    expect(chrome.tabs.get(1)?.autoDiscardable).toBe(true);
+  });
+
+  it("auto-detaches idle debugger sessions on the extension side and evicts LRU tabs beyond maxAttachedTabs", async () => {
+    chrome.addTab({ id: 1, url: "https://one.example/" });
+    chrome.addTab({ id: 2, url: "https://two.example/" });
+    chrome.addTab({ id: 3, url: "https://three.example/" });
+    const { ws, control } = await startPaired(await createDaemonKey(), {
+      maxAttachedTabs: 2,
+      idleDetachMs: 120,
+    });
+
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+    await new Promise((r) => setTimeout(r, 15));
+    await request(ws, { method: "attach", params: { tabId: 2 } });
+    expect(control.debugger.attachedTabIds.size).toBe(2);
+
+    // Attaching a 3rd tab evicts least-recently-used tab 1
+    await request(ws, { method: "attach", params: { tabId: 3 } });
+    expect(control.debugger.isAttached(1)).toBe(false);
+    expect(control.debugger.isAttached(2)).toBe(true);
+    expect(control.debugger.isAttached(3)).toBe(true);
+    expect(events(ws, "detached")).toContainEqual({
+      tabId: 1,
+      reason: "max_attached_evicted",
+    });
+
+    // After idleDetachMs with no CDP commands, remaining tabs auto-detach
+    await vi.waitFor(
+      () => expect(control.debugger.attachedTabIds.size).toBe(0),
+      { timeout: 1000 },
+    );
+    expect(events(ws, "detached")).toContainEqual({
+      tabId: 2,
+      reason: "idle_timeout",
+    });
+    expect(events(ws, "detached")).toContainEqual({
+      tabId: 3,
+      reason: "idle_timeout",
+    });
+  });
+
+  it("does not silently swallow chrome-extension:// errors on detach() and runs bounded frame removal", async () => {
+    chrome.addTab({ id: 1, url: "https://ubo.example/" });
+    const { ws, control } = await startPaired(await createDaemonKey());
+    await request(ws, { method: "attach", params: { tabId: 1 } });
+
+    const blockedErr = new Error(
+      "Cannot access a chrome-extension:// URL of different extension",
+    );
+    chrome.debugger.detach.mockRejectedValueOnce(blockedErr);
+    const executeScript = vi.fn(async () => [
+      {
+        result: {
+          removed: 1,
+          iframes: 1,
+          shadowRoots: 0,
+          hasDom: true,
+          schemes: [],
+        },
+      },
+    ]);
+    Object.assign(fakeBrowser.scripting, { executeScript });
+
+    const released = await control.debugger.detachChecked(1);
+    expect(released).toBe(true);
+    expect(executeScript).toHaveBeenCalledTimes(1);
+    expect(chrome.attached.has(1)).toBe(false);
+  });
+
+  it("caches getExposureRules and deduplicates identical state broadcasts", async () => {
+    chrome.addTab({ id: 1, url: "https://cache.example/", title: "Same" });
+    const fileSpy = vi.spyOn(
+      fakeBrowser.extension,
+      "isAllowedFileSchemeAccess",
+    );
+    const { ws } = await startPaired(await createDaemonKey(), {
+      exposureRulesCacheTtlMs: 30_000,
+    });
+    await latestState(ws);
+    const initialFileCalls = fileSpy.mock.calls.length;
+    const initialStateCount = events(ws, "state").length;
+
+    // Repeated no-op tab updates with identical title should not re-query exposure rules or send duplicate state events
+    await chrome.updateTab(1, { title: "Same" });
+    await chrome.updateTab(1, { title: "Same" });
+    await new Promise((r) => setTimeout(r, 450));
+
+    expect(fileSpy.mock.calls.length).toBe(initialFileCalls);
+    expect(events(ws, "state").length).toBe(initialStateCount);
+  });
+
+  it("protectTab(autoDiscardable: true) restores only extension-protected tabs and preserves user-configured non-discardable tabs", async () => {
+    chrome.addTab({
+      id: 1,
+      url: "https://ext-protected.example/",
+      autoDiscardable: true,
+    });
+    chrome.addTab({
+      id: 2,
+      url: "https://user-protected.example/",
+      autoDiscardable: false,
+    });
+    const { ws } = await startPaired(await createDaemonKey());
+
+    // Extension sets tab 1 to autoDiscardable: false -> restoring to true succeeds
+    await request(ws, {
+      method: "protectTab",
+      params: { tabId: 1, autoDiscardable: false },
+    });
+    expect(chrome.tabs.get(1)?.autoDiscardable).toBe(false);
+    const restored = await request(ws, {
+      method: "protectTab",
+      params: { tabId: 1, autoDiscardable: true },
+    });
+    expect((restored.result as ProtectTabResult).autoDiscardable).toBe(true);
+    expect(chrome.tabs.get(1)?.autoDiscardable).toBe(true);
+
+    // Tab 2 was ALREADY autoDiscardable: false before extension touched it -> protectTab(true) preserves false
+    await request(ws, {
+      method: "protectTab",
+      params: { tabId: 2, autoDiscardable: false },
+    });
+    const preserved = await request(ws, {
+      method: "protectTab",
+      params: { tabId: 2, autoDiscardable: true },
+    });
+    expect((preserved.result as ProtectTabResult).autoDiscardable).toBe(false);
+    expect(chrome.tabs.get(2)?.autoDiscardable).toBe(false);
   });
 });

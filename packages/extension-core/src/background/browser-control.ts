@@ -1,15 +1,27 @@
 import { type Browser, browser } from "wxt/browser";
 
 import {
-  type AppInfo,
+  BG_PROTECT_CAPABILITY,
   type BrowserInfo,
+  type CleanupPolicy,
+  DEFAULT_INSTANCE_CAPABILITY,
+  DIAGNOSTICS_CAPABILITY,
+  type DefaultInstanceState,
+  type ExtensionDiagnostics,
   type ExtensionEvent,
   type ExtensionRequest,
   type ExtensionState,
   LEGACY_PORT,
+  NATIVE_CAPTURE_CAPABILITY,
+  NATIVE_TAB_OPS_CAPABILITY,
+  type ProtectTabResult,
   RELAY_PORTS,
   RELAY_PROTOCOL_VERSION,
+  type SessionGroupInfo,
+  type TabOrigin,
+  type TabWindowState,
   createBrowserId,
+  isDefaultInstanceState,
   isValidBrowserId,
   isValidRelayPort,
   pairingRequiredMessage,
@@ -17,39 +29,52 @@ import {
 
 import { normalizeBrowserLabel } from "../browser-label";
 import {
-  appGroupsItem,
   browserIdItem,
   browserLabelItem,
   connectionStatusItem,
-  lastActiveAppItem,
+  lastActiveSessionItem,
   lastFocusedAtItem,
   legacyPortItem,
   legacyServerItem,
   pausedItem,
   relayPortItem,
+  sessionGroupsItem,
 } from "../storage";
 import type {
-  BrowserControlApp,
+  BrowserControlSession,
   BrowserControlView,
   ConnectionStatus,
 } from "../types";
 import { updateBadge } from "./badge";
 import { getDeniedCdpMessage, getNavigationUrl } from "./cdp-policy";
+import {
+  cleanupSession,
+  getCleanupPolicy,
+  setCleanupPolicy as persistCleanupPolicy,
+} from "./cleanup-policy";
 import { RelayConnection, type Welcome } from "./connection";
 import { DebuggerSessions } from "./debugger";
+import { ExtensionDiagnosticsStore } from "./diagnostics";
 import {
   type ExposureRules,
   getTabUrl,
   isExposedTab,
   isExposedUrl,
 } from "./exposure";
+import { getOrCreateInstanceId } from "./instance";
+import { NativeTabOps, isNativeTabOpsRequest } from "./native-ops";
 import { addPairedKey, isPairedKey, verifyDaemonSignature } from "./pairing";
 import {
+  clearAutoDiscardableTracking,
+  closeAiTab,
+  createSessionTab,
   forgetGroup,
   forgetTab,
   groupTab,
-  openAgentTab,
-  reconcileAppGroups,
+  protectTabAutoDiscardable,
+  reconcileSessionGroups,
+  replaceTrackedTab,
+  restoreTabAutoDiscardable,
   updateTabAssignment,
 } from "./tab-groups";
 
@@ -58,16 +83,46 @@ export const PAUSED_MESSAGE =
   "The user paused Browser MCP. Ask them to click Resume in its popup";
 
 export const WATCHDOG_ALARM = "browser-control-watchdog";
+export const WATCHDOG_PERIOD_MINUTES = 0.5;
 
 /** How long tab changes are gathered before the extension sends `state` */
-const STATE_DEBOUNCE_MS = 100;
+const STATE_DEBOUNCE_MS = 350;
+
+/** Minimum interval between event-driven wake reconnect attempts */
+const WAKE_RECONNECT_THROTTLE_MS = 15_000;
+
+/** TTL for caching `extension.isAllowedFileSchemeAccess()` / `isAllowedIncognitoAccess()` in memory */
+const DEFAULT_EXPOSURE_RULES_TTL_MS = 30_000;
 
 /** The `onUpdated` changes that change what `state` reports */
-const STATE_CHANGES = ["url", "title", "pinned", "groupId", "discarded"];
+const STATE_CHANGES = [
+  "url",
+  "title",
+  "pinned",
+  "groupId",
+  "discarded",
+  "frozen",
+  "autoDiscardable",
+];
 
 /** The daemon on the other end, once it proved its key */
 /** `code`: the six-digit pairing code for this connection, for a key the user didn't allow when it connected */
 type Daemon = { publicKey: string; code: string | null; paired: boolean };
+
+/**
+ * Idempotently ensures the 30s (`0.5 min`) MV3 watchdog alarm exists without resetting its countdown when already scheduled.
+ */
+export async function ensureWatchdogAlarm(): Promise<void> {
+  const existing = await browser.alarms
+    ?.get(WATCHDOG_ALARM)
+    .catch(() => undefined);
+  if (existing && existing.periodInMinutes === WATCHDOG_PERIOD_MINUTES) {
+    return;
+  }
+  await browser.alarms
+    ?.create(WATCHDOG_ALARM, { periodInMinutes: WATCHDOG_PERIOD_MINUTES })
+    ?.catch?.(() => {});
+}
 
 /**
  * What browser control reports through `onEvent`, e.g. for usage analytics:
@@ -83,8 +138,32 @@ export type BrowserControlEvent =
 export type BrowserControlOptions = {
   fetch?: typeof fetch;
   WebSocket?: typeof WebSocket;
+  /** Tests shorten control CDP command timeout */
+  controlTimeoutMs?: number;
+  /** Tests shorten teardown reset timeout */
+  teardownTimeoutMs?: number;
   /** Tests shorten the `Input.*` timeout */
   inputTimeoutMs?: number;
+  /** Tests shorten default CDP command timeout */
+  defaultCdpTimeoutMs?: number;
+  /** Tests shorten slow CDP command timeout */
+  slowCdpTimeoutMs?: number;
+  /** Tests override consecutive timeout circuit-breaker threshold */
+  maxConsecutiveTimeouts?: number;
+  /** Tests override extension-side idle auto-detach timeout */
+  idleDetachMs?: number;
+  /** Tests override max simultaneously attached tabs per browser */
+  maxAttachedTabs?: number;
+  /** Tests shorten the SW-restart debugger recovery probe timeout */
+  recoverProbeTimeoutMs?: number;
+  /** Tests override WebSocket `bufferedAmount` backpressure threshold */
+  maxBufferedBytes?: number;
+  /** Tests override `getExposureRules()` in-memory cache TTL */
+  exposureRulesCacheTtlMs?: number;
+  /** Tests shorten `nativeCaptureVisibleTab` throttling interval */
+  captureMinIntervalMs?: number;
+  /** Tests shorten native `executeScript` / `sendMessage` timeout */
+  scriptTimeoutMs?: number;
   /** Development and test builds: look for a 0.1.x server on `local:legacyPort` instead of `LEGACY_PORT` when it's set (the smoke test's fake one) */
   legacyPortOverride?: boolean;
   /** Called with each `BrowserControlEvent`. Browser control sends nothing anywhere itself */
@@ -94,26 +173,60 @@ export type BrowserControlOptions = {
 };
 
 /**
- * Browser control in the background: a thin `chrome.debugger` relay for the Browser MCP daemon (`@browsermcp/mcp`, protocol in `@browsermcp/protocol`). The daemon decides which tabs to attach; the extension reports the tabs agents may use, runs the daemon's requests and enforces every rule about tabs itself (pairing, incognito and browser pages, Stop), whatever the daemon asks
+ * Browser control in the background: a thin `chrome.debugger` relay and zero-CDP native tab engine for the Browser MCP daemon (`@browsermcp/mcp`, protocol in `@browsermcp/protocol`). The daemon decides which tabs to attach; the extension reports the tabs agents may use, runs the daemon's requests and enforces every rule about tabs itself (pairing, incognito and browser pages, Stop), whatever the daemon asks
  */
 export class BrowserControl {
   readonly debugger: DebuggerSessions;
+  readonly nativeOps: NativeTabOps;
   readonly connection: RelayConnection;
+  readonly #diagnostics = new ExtensionDiagnosticsStore();
+  readonly #swStartedAt = Date.now();
+  /** Tracks each window's current and previous active tab IDs so background `_blank` popups that steal user focus can immediately restore the user's prior tab */
+  readonly #activeTabByWindow = new Map<
+    number,
+    { current: number; previous?: number }
+  >();
+  /** In-memory index of tracked tab/group IDs mirrored from `sessionGroupsItem` so unrelated tab closes skip storage IPC */
+  #trackedTabIds: Set<number> | null = null;
+  #trackedGroupIds: Set<number> | null = null;
+  /** Cached `extension.isAllowed*Access()` results to avoid hammering Browser Process IPC on every event */
+  #exposureRulesCache: { rules: ExposureRules; expiresAt: number } | null =
+    null;
+  readonly #exposureRulesCacheTtlMs: number;
   #daemon: Daemon | null = null;
+  /** Global unique default browser instance state synced from the daemon */
+  #defaultInstance: DefaultInstanceState | null = null;
   /** `#getBrowserId()`'s answer, so concurrent `hello`s don't each make an ID */
   #browserId: Promise<string> | null = null;
   #stateTimer: ReturnType<typeof setTimeout> | undefined;
+  #stateSending = false;
+  #statePending = false;
+  #lastSentStateJson: string | null = null;
+  #lastWakeAttemptAt = 0;
   #onEvent: BrowserControlOptions["onEvent"];
   #onActivity: BrowserControlOptions["onActivity"];
 
   constructor(options: BrowserControlOptions = {}) {
     const {
+      controlTimeoutMs,
+      teardownTimeoutMs,
       inputTimeoutMs,
+      defaultCdpTimeoutMs,
+      slowCdpTimeoutMs,
+      maxConsecutiveTimeouts,
+      idleDetachMs,
+      maxAttachedTabs,
+      recoverProbeTimeoutMs,
+      exposureRulesCacheTtlMs,
+      captureMinIntervalMs,
+      scriptTimeoutMs,
       legacyPortOverride = false,
       onEvent,
       onActivity,
       ...connectionOptions
     } = options;
+    this.#exposureRulesCacheTtlMs =
+      exposureRulesCacheTtlMs ?? DEFAULT_EXPOSURE_RULES_TTL_MS;
     this.#onEvent = onEvent;
     this.#onActivity = onActivity;
     this.debugger = new DebuggerSessions(
@@ -124,9 +237,28 @@ export class BrowserControl {
           void this.#updateBadge();
           this.#scheduleState();
         },
+        onDiagnostic: (event) => this.#diagnostics.record(event),
       },
-      { inputTimeoutMs },
+      {
+        controlTimeoutMs,
+        teardownTimeoutMs,
+        inputTimeoutMs,
+        defaultCdpTimeoutMs,
+        slowCdpTimeoutMs,
+        maxConsecutiveTimeouts,
+        idleDetachMs,
+        maxAttachedTabs,
+        recoverProbeTimeoutMs,
+      },
     );
+    this.nativeOps = new NativeTabOps({
+      requireExposedTab: (tabId) => this.#requireExposedTab(tabId),
+      requireAllowedUrl: (url) => this.#requireAllowedUrl(url),
+      getExposureRules: () => this.#getExposureRules(),
+      scheduleState: () => this.#scheduleState(),
+      ...(captureMinIntervalMs !== undefined && { captureMinIntervalMs }),
+      ...(scriptTimeoutMs !== undefined && { scriptTimeoutMs }),
+    });
     this.connection = new RelayConnection({
       ...connectionOptions,
       getPorts: async () => {
@@ -137,8 +269,9 @@ export class BrowserControl {
         (legacyPortOverride && (await legacyPortItem.getValue())) ||
         LEGACY_PORT,
       createHello: async (challenge) => {
-        const [browserId, paused] = await Promise.all([
+        const [browserId, instanceId, paused] = await Promise.all([
           this.#getBrowserId(),
+          getOrCreateInstanceId(),
           pausedItem.getValue(),
         ]);
         return {
@@ -147,9 +280,20 @@ export class BrowserControl {
           extensionVersion: browser.runtime.getManifest().version,
           browser: getBrowserInfo(),
           browserId,
-          capabilities: ["popupWindows", "tabOpened", "tabGroups"],
+          instanceId,
+          capabilities: [
+            "popupWindows",
+            "tabOpened",
+            "tabGroups",
+            "sessionCleanup",
+            NATIVE_TAB_OPS_CAPABILITY,
+            NATIVE_CAPTURE_CAPABILITY,
+            DIAGNOSTICS_CAPABILITY,
+            BG_PROTECT_CAPABILITY,
+            DEFAULT_INSTANCE_CAPABILITY,
+          ],
           challenge,
-          // Nothing about the user (tabs, the browser's name, focus) until the daemon proves a key they allowed (`onWelcome`, which sends `state` at once)
+          // Nothing about the user (tabs, the browser's name, focus, cleanup policy) until the daemon proves a key they allowed (`onWelcome`, which sends `state` at once)
           state: { tabs: [], paused, pairing: "pending" },
         };
       },
@@ -166,12 +310,43 @@ export class BrowserControl {
       onRequest: (request) => this.#handleRequest(request),
       setStatus: (status) => this.#setStatus(status),
       setLegacyServer: (present) => this.#setLegacyServer(present),
-      onDisconnect: () => {
+      onDefaultInstance: (state) => {
+        this.#defaultInstance = cloneDefaultInstanceState(state);
+        this.#diagnostics.record({
+          type: "default_instance_sync",
+          level: "info",
+          data: {
+            defaultInstanceId: state.defaultInstanceId,
+            defaultOnline: state.defaultOnline,
+          },
+        });
+      },
+      onReconnect: () => this.#diagnostics.noteReconnect(),
+      onDiagnostic: (event) => this.#diagnostics.record(event),
+      onDisconnect: (reason) => {
         this.#daemon = null;
-        void this.debugger.detachAll();
+        this.#defaultInstance = null;
+        this.#lastSentStateJson = null;
+        if (reason) {
+          this.#diagnostics.noteDisconnect(reason);
+        }
+        const attached = [...this.debugger.attachedTabIds];
+        void Promise.all([
+          this.debugger.detachAll(),
+          this.nativeOps.disarmAll(),
+        ]).then(() =>
+          Promise.all(
+            attached.map((tabId) => restoreTabAutoDiscardable(tabId)),
+          ),
+        );
         void this.#updateBadge();
       },
     });
+  }
+
+  /** Latest global default browser instance state synced from the daemon */
+  get defaultInstance(): DefaultInstanceState | null {
+    return this.#defaultInstance;
   }
 
   /**
@@ -183,31 +358,66 @@ export class BrowserControl {
       changeInfo: Browser.tabs.OnUpdatedInfo,
     ) => void this.#onTabUpdated(tabId, changeInfo);
     const onTabRemoved = (tabId: number) => void this.#onTabRemoved(tabId);
+    const onTabActivated = (activeInfo: Browser.tabs.OnActivatedInfo) => {
+      this.#recordActiveTab(activeInfo.windowId, activeInfo.tabId);
+      this.#maybeWakeConnection("tab-activated");
+      this.#scheduleState();
+    };
+    const onTabReplaced = (addedTabId: number, removedTabId: number) =>
+      void this.#onTabReplaced(addedTabId, removedTabId);
     const onTabsChanged = () => this.#scheduleState();
-    const onGroupRemoved = (group: Browser.tabGroups.TabGroup) =>
+    const onGroupRemoved = (group: Browser.tabGroups.TabGroup) => {
+      if (
+        this.#trackedGroupIds !== null &&
+        !this.#trackedGroupIds.has(group.id)
+      ) {
+        return;
+      }
       void forgetGroup(group.id);
+    };
     const onCreatedNavigationTarget = (
       details: Browser.webNavigation.WebNavigationSourceCallbackDetails,
     ) => void this.#onTabOpened(details);
     const onBeforeNavigate = (
       details: Browser.webNavigation.WebNavigationBaseCallbackDetails,
-    ) => void this.#onBeforeNavigate(details);
+    ) => {
+      // Single unified `webNavigation.onBeforeNavigate` listener shared between DebuggerSessions and rule enforcement
+      this.debugger.recordFrameNavigation(details, false);
+      void this.#onBeforeNavigate(details);
+    };
     const onAlarm = (alarm: Browser.alarms.Alarm) => {
       if (alarm.name === WATCHDOG_ALARM) {
         this.connection.watchdog();
       }
     };
-    const onStartup = () => this.connection.ensureRunning();
+    const onStartup = () => {
+      void ensureWatchdogAlarm();
+      this.connection.ensureRunning();
+    };
+    const onInstalled = () => {
+      this.#exposureRulesCache = null;
+      void ensureWatchdogAlarm();
+      this.connection.ensureRunning();
+    };
     const onFocusChanged = (windowId: number) =>
       void this.#onFocusChanged(windowId, Date.now());
+    const onWindowRemoved = (windowId: number) => {
+      this.#activeTabByWindow.delete(windowId);
+    };
+
+    const unwatchSessions = sessionGroupsItem.watch((groups) => {
+      this.#syncTrackedIndex(groups);
+    });
 
     const removers = [
-      this.debugger.addListeners(),
+      unwatchSessions,
+      this.debugger.addListeners({ skipBeforeNavigate: true }),
+      this.nativeOps.addListeners(),
       addListener(browser.tabs.onUpdated, onTabUpdated),
       addListener(browser.tabs.onRemoved, onTabRemoved),
       addListener(browser.tabs.onCreated, onTabsChanged),
-      addListener(browser.tabs.onActivated, onTabsChanged),
-      addListener(browser.tabs.onReplaced, onTabsChanged),
+      addListener(browser.tabs.onActivated, onTabActivated),
+      addListener(browser.tabs.onReplaced, onTabReplaced),
       addListener(browser.tabs.onAttached, onTabsChanged),
       addListener(browser.tabs.onDetached, onTabsChanged),
       // Android Chromium browsers may have no tab groups
@@ -221,33 +431,151 @@ export class BrowserControl {
       addListener(browser.webNavigation.onBeforeNavigate, onBeforeNavigate),
       addListener(browser.alarms.onAlarm, onAlarm),
       addListener(browser.runtime.onStartup, onStartup),
+      ...(browser.runtime.onInstalled
+        ? [addListener(browser.runtime.onInstalled, onInstalled)]
+        : []),
       addListener(browser.windows.onFocusChanged, onFocusChanged),
+      ...(browser.windows?.onRemoved
+        ? [addListener(browser.windows.onRemoved, onWindowRemoved)]
+        : []),
     ];
-    void browser.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+    void ensureWatchdogAlarm();
     void this.#init();
     return () => {
       removers.forEach((remove) => remove());
       clearTimeout(this.#stateTimer);
+      this.#stateTimer = undefined;
+      this.#diagnostics.dispose();
       this.connection.stop();
     };
   }
 
+  #syncTrackedIndex(
+    groups: {
+      sessions: Record<string, { groupIds: number[] }>;
+      tabSessions: Record<number, string>;
+      tabOrigins: Record<number, TabOrigin>;
+    } | null,
+  ): void {
+    if (!groups) {
+      this.#trackedTabIds = new Set();
+      this.#trackedGroupIds = new Set();
+      return;
+    }
+    const tabIds = new Set<number>();
+    for (const id of Object.keys(groups.tabSessions)) {
+      tabIds.add(Number(id));
+    }
+    for (const id of Object.keys(groups.tabOrigins)) {
+      tabIds.add(Number(id));
+    }
+    const groupIds = new Set<number>();
+    for (const session of Object.values(groups.sessions)) {
+      for (const gid of session.groupIds) {
+        groupIds.add(gid);
+      }
+    }
+    this.#trackedTabIds = tabIds;
+    this.#trackedGroupIds = groupIds;
+  }
+
+  async #getExposureRules(
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<ExposureRules> {
+    const now = Date.now();
+    if (
+      !options.forceRefresh &&
+      this.#exposureRulesCache &&
+      this.#exposureRulesCache.expiresAt > now
+    ) {
+      return this.#exposureRulesCache.rules;
+    }
+    const rules = await getExposureRules();
+    if (this.#exposureRulesCacheTtlMs > 0) {
+      this.#exposureRulesCache = {
+        rules,
+        expiresAt: now + this.#exposureRulesCacheTtlMs,
+      };
+    }
+    return rules;
+  }
+
   async #init(): Promise<void> {
+    this.#diagnostics.record({
+      type: "sw_start",
+      level: "info",
+      detail: `v${browser.runtime.getManifest().version}`,
+    });
     // The service worker restarted, so a connection the popup would show is gone (BrowserMCP/mcp#192)
     const status = await connectionStatusItem.getValue();
     if (status.state === "connected") {
       await connectionStatusItem.setValue({ state: "searching" });
     }
     await Promise.all([
-      this.debugger.detachStale().catch((error: unknown) => {
-        console.warn("Couldn't detach from tabs", error);
+      getOrCreateInstanceId().catch((error: unknown) => {
+        console.warn("Couldn't initialize instance ID", error);
       }),
-      reconcileAppGroups().catch((error: unknown) => {
-        console.warn("Couldn't restore the agents' tab groups", error);
-      }),
+      this.debugger
+        .recoverOrCleanupStale({
+          isPaused: () => pausedItem.getValue(),
+          canKeepTab: (tabId) => this.#isTabExposed(tabId),
+        })
+        .catch((error: unknown) => {
+          console.warn("Couldn't reconcile debugger sessions", error);
+        }),
+      reconcileSessionGroups()
+        .then(() => sessionGroupsItem.getValue())
+        .then((groups) => this.#syncTrackedIndex(groups))
+        .catch((error: unknown) => {
+          console.warn("Couldn't restore the sessions' tab groups", error);
+        }),
+      this.#seedActiveTabs().catch(() => {}),
     ]);
     await this.#updateBadge();
     this.connection.ensureRunning();
+  }
+
+  async #seedActiveTabs(): Promise<void> {
+    const activeTabs = await browser.tabs.query({ active: true });
+    for (const tab of activeTabs) {
+      if (tab.id !== undefined && !this.#activeTabByWindow.has(tab.windowId)) {
+        this.#activeTabByWindow.set(tab.windowId, { current: tab.id });
+      }
+    }
+  }
+
+  #recordActiveTab(windowId: number, tabId: number): void {
+    const existing = this.#activeTabByWindow.get(windowId);
+    if (!existing) {
+      this.#activeTabByWindow.set(windowId, { current: tabId });
+      return;
+    }
+    if (existing.current !== tabId) {
+      this.#activeTabByWindow.set(windowId, {
+        current: tabId,
+        previous: existing.current,
+      });
+    }
+  }
+
+  /** Throttled non-blocking wake reconnect triggered by user/tab activity when disconnected and not paused */
+  #maybeWakeConnection(_source: string): void {
+    if (this.connection.isConnectedOrConnecting) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.#lastWakeAttemptAt < WAKE_RECONNECT_THROTTLE_MS) {
+      return;
+    }
+    this.#lastWakeAttemptAt = now;
+    void pausedItem
+      .getValue()
+      .then((paused) => {
+        if (!paused) {
+          this.connection.ensureConnected();
+        }
+      })
+      .catch(() => {});
   }
 
   /** This browser profile's ID (`hello`'s `browserId`): the one in `storage.local`, or a new one kept there */
@@ -279,6 +607,10 @@ export class BrowserControl {
     const { publicKey, daemonVersion, protocol } = welcome;
     const paired = code === null;
     this.#daemon = { publicKey, code, paired };
+    this.#lastSentStateJson = null;
+    this.#defaultInstance = isDefaultInstanceState(welcome.defaultInstance)
+      ? cloneDefaultInstanceState(welcome.defaultInstance)
+      : null;
     await this.#setStatus({
       state: "connected",
       port,
@@ -293,7 +625,7 @@ export class BrowserControl {
       paired,
     });
     await this.#updateBadge();
-    await this.#sendState();
+    await this.#sendState({ force: true });
   }
 
   async #handleRequest(request: ExtensionRequest): Promise<unknown> {
@@ -302,10 +634,24 @@ export class BrowserControl {
       throw new Error(pairingRequiredMessage(daemon?.code ?? undefined));
     }
     switch (request.method) {
-      case "detach":
-        return this.debugger.detach(request.params.tabId);
+      case "detach": {
+        const { tabId } = request.params;
+        await this.debugger.detach(tabId);
+        await restoreTabAutoDiscardable(tabId);
+        return;
+      }
+      case "releaseTabDebugger": {
+        const { tabId, reason } = request.params;
+        const detached = await this.debugger.release(tabId, reason);
+        if (detached) {
+          await restoreTabAutoDiscardable(tabId);
+        }
+        return { tabId, detached };
+      }
+      case "getDiagnostics":
+        return this.getDiagnostics(request.params);
       case "activity":
-        await lastActiveAppItem.setValue(request.params.appId);
+        await lastActiveSessionItem.setValue(request.params.sessionId);
         await this.#updateBadge();
         // Each batch of agent actions that worked counts towards asking for a review
         await this.#reportActivity();
@@ -314,17 +660,22 @@ export class BrowserControl {
     if (await pausedItem.getValue()) {
       throw new Error(PAUSED_MESSAGE);
     }
+    if (isNativeTabOpsRequest(request)) {
+      return this.nativeOps.handle(request);
+    }
     switch (request.method) {
       case "attach": {
         const { tabId } = request.params;
         await this.#requireExposedTab(tabId);
         // Again once attached: Stop or a navigation may have come meanwhile
-        return this.debugger.attach(tabId, async () => {
+        const target = await this.debugger.attach(tabId, async () => {
           if (await pausedItem.getValue()) {
             throw new Error(PAUSED_MESSAGE);
           }
           await this.#requireExposedTab(tabId);
         });
+        await protectTabAutoDiscardable(tabId, false);
+        return target;
       }
       case "cdp": {
         const { method, params } = request.params;
@@ -339,11 +690,13 @@ export class BrowserControl {
         return this.debugger.send(request.params);
       }
       case "createTab":
-        return this.#createTab(request.params.url, request.params.app);
-      case "closeTab":
-        await this.#requireExposedTab(request.params.tabId);
-        await browser.tabs.remove(request.params.tabId);
+        return this.#createTab(request.params.url, request.params.session);
+      case "closeTab": {
+        const { tabId } = request.params;
+        await this.#requireExposedTab(tabId);
+        await closeAiTab(tabId);
         return;
+      }
       case "activateTab": {
         const tab = await this.#requireExposedTab(request.params.tabId);
         await focusTab(tab);
@@ -351,29 +704,122 @@ export class BrowserControl {
       }
       case "groupTab":
         await this.#requireExposedTab(request.params.tabId);
-        await groupTab(request.params.tabId, request.params.app);
+        await groupTab(
+          request.params.tabId,
+          request.params.session,
+          request.params.origin,
+        );
         this.#scheduleState();
         return;
+      case "protectTab":
+        return this.#protectTab(
+          request.params.tabId,
+          request.params.autoDiscardable ?? false,
+        );
+      case "cleanupSession": {
+        const result = await cleanupSession(request.params, {
+          detachTab: async (tabId) => {
+            const [released] = await Promise.all([
+              this.debugger.detachChecked(tabId),
+              this.nativeOps.disarmTab(tabId),
+            ]);
+            return released;
+          },
+        });
+        const [lastActive, groups] = await Promise.all([
+          lastActiveSessionItem.getValue(),
+          sessionGroupsItem.getValue(),
+        ]);
+        if (lastActive && !groups.sessions[lastActive]) {
+          await lastActiveSessionItem.setValue(null);
+        }
+        await this.#updateBadge();
+        this.#scheduleState();
+        return result;
+      }
     }
     throw new Error(
       `Unknown request: ${(request as { method: string }).method}`,
     );
   }
 
+  /** Reads the extension's diagnostics snapshot and session ring buffer (`getDiagnostics` RPC) */
+  async getDiagnostics(
+    params: { maxEvents?: number } = {},
+  ): Promise<ExtensionDiagnostics> {
+    const [instanceId, browserId] = await Promise.all([
+      getOrCreateInstanceId(),
+      this.#getBrowserId().catch(() => undefined),
+    ]);
+    return this.#diagnostics.snapshot({
+      extensionVersion: browser.runtime.getManifest().version,
+      protocolVersion: RELAY_PROTOCOL_VERSION,
+      instanceId,
+      ...(browserId !== undefined && { browserId }),
+      swStartedAt: this.#swStartedAt,
+      wsConnectedAt: this.connection.connectedAt,
+      attachedTabIds: [...this.debugger.attachedTabIds],
+      maxEvents: params.maxEvents,
+    });
+  }
+
+  async #protectTab(
+    tabId: number,
+    autoDiscardable: boolean,
+  ): Promise<ProtectTabResult> {
+    const initial = await this.#requireExposedTab(tabId);
+    let updated: Browser.tabs.Tab;
+    if (autoDiscardable) {
+      // Only restore `autoDiscardable: true` if this extension previously set it to `false`, preserving user-configured tabs
+      await restoreTabAutoDiscardable(tabId);
+      updated = await browser.tabs.get(tabId).catch(() => initial);
+    } else {
+      updated =
+        (await protectTabAutoDiscardable(tabId, false)) ??
+        (await browser.tabs.get(tabId).catch(() => initial));
+    }
+    const win = await browser.windows.get(updated.windowId).catch(() => null);
+    const lifecycleTab = updated as Browser.tabs.Tab & { frozen?: boolean };
+    this.#diagnostics.record({
+      type: "tab_protect",
+      level: "info",
+      data: {
+        tabId,
+        autoDiscardable: updated.autoDiscardable ?? autoDiscardable,
+        windowState: toTabWindowState(win?.state),
+      },
+    });
+    this.#scheduleState();
+    return {
+      tabId,
+      autoDiscardable: updated.autoDiscardable ?? autoDiscardable,
+      discarded: Boolean(updated.discarded),
+      frozen: Boolean(lifecycleTab.frozen),
+      active: Boolean(updated.active),
+      windowState: toTabWindowState(win?.state),
+    };
+  }
+
   /** Throws a message for the model unless agents may open the URL */
   async #requireAllowedUrl(url: string): Promise<void> {
-    const rules = await getExposureRules();
+    const rules = await this.#getExposureRules();
     if (!isExposedUrl(url, rules.fileAccess)) {
       throw new Error(`Agents can't open ${url}: it's a browser page`);
     }
   }
 
-  async #createTab(url = "about:blank", app: AppInfo) {
+  async #createTab(url = "about:blank", session: SessionGroupInfo) {
     await this.#requireAllowedUrl(url);
-    const tabId = await openAgentTab(url, app.id);
-    await groupTab(tabId, app);
+    const tabId = await createSessionTab(url, session);
     this.#scheduleState();
     return { tabId };
+  }
+
+  async #isTabExposed(tabId: number): Promise<boolean> {
+    return this.#requireExposedTab(tabId).then(
+      () => true,
+      () => false,
+    );
   }
 
   /** The tab, if agents may use it; throws a message for the model otherwise */
@@ -383,7 +829,7 @@ export class BrowserControl {
       throw new Error(`Tab ${tabId} doesn't exist`);
     }
     const [rules, normalTabs] = await Promise.all([
-      getExposureRules(),
+      this.#getExposureRules(),
       browser.tabs.query({ windowId: tab.windowId, windowType: "normal" }),
     ]);
     if (isExposedTab(tab, rules)) {
@@ -463,7 +909,9 @@ export class BrowserControl {
   }
 
   async #onDebuggerDetach(tabId: number, reason: string): Promise<void> {
+    // Emit `detached` synchronously before async `tabs.update` IPC so the daemon observes detach without delay
     this.#emit({ type: "detached", data: { tabId, reason } });
+    await restoreTabAutoDiscardable(tabId);
     // Cancel on Chrome's debugging bar: the user wants every agent to stop
     if (reason === "canceled_by_user") {
       await this.stop();
@@ -474,36 +922,66 @@ export class BrowserControl {
     tabId: number,
     changeInfo: Browser.tabs.OnUpdatedInfo,
   ): Promise<void> {
+    this.#maybeWakeConnection("tab-updated");
     if ("groupId" in changeInfo || "pinned" in changeInfo) {
       const assignment = await updateTabAssignment(tabId);
       if (assignment) {
         this.#emit({ type: "tabAssigned", data: assignment });
       }
     }
-    if (changeInfo.url !== undefined || changeInfo.discarded) {
-      await this.#enforceRules();
+    if (
+      (changeInfo.url !== undefined || changeInfo.discarded) &&
+      this.debugger.isAttached(tabId)
+    ) {
+      await this.#enforceTabRule(tabId);
     }
     if (STATE_CHANGES.some((key) => key in changeInfo)) {
       this.#scheduleState();
     }
   }
 
+  async #onTabReplaced(
+    addedTabId: number,
+    removedTabId: number,
+  ): Promise<void> {
+    this.nativeOps.onTabReplaced(addedTabId, removedTabId);
+    await replaceTrackedTab(addedTabId, removedTabId);
+    for (const [windowId, active] of this.#activeTabByWindow) {
+      if (active.current === removedTabId) {
+        this.#activeTabByWindow.set(windowId, {
+          current: addedTabId,
+          previous: active.previous,
+        });
+      } else if (active.previous === removedTabId) {
+        this.#activeTabByWindow.set(windowId, {
+          current: active.current,
+          previous: addedTabId,
+        });
+      }
+    }
+    this.#scheduleState();
+  }
+
   /**
-   * A window of this profile gained focus: records when (`lastFocusedAt`), so the daemon opens agents' new tabs in the browser the user used last, and reports it with the next `state` (debounced, and only while connected: it never starts a connection). Only normal windows the extension exposes count, where agents' tabs open: not `WINDOW_ID_NONE` (focus left the browser), DevTools or popups, nor incognito windows unless the extension is allowed there
+   * A window of this profile gained focus: records when (`lastFocusedAt`), so the daemon opens agents' new tabs in the browser the user used last, and triggers a throttled non-blocking wake reconnect if disconnected and not paused. Only normal windows the extension exposes count, where agents' tabs open: not `WINDOW_ID_NONE` (focus left the browser), DevTools or popups, nor incognito windows unless the extension is allowed there
    */
   async #onFocusChanged(windowId: number, at: number): Promise<void> {
     if (windowId === (browser.windows.WINDOW_ID_NONE ?? -1)) {
       return;
     }
+    this.#maybeWakeConnection("window-focus");
     const window = await browser.windows.get(windowId).catch(() => null);
     if (window?.type !== "normal") {
       return;
     }
-    if (
-      window.incognito &&
-      !(await browser.extension.isAllowedIncognitoAccess().catch(() => false))
-    ) {
-      return;
+    if (window.incognito) {
+      const rules = await this.#getExposureRules();
+      if (
+        !rules.incognitoAccess &&
+        !(await this.#getExposureRules({ forceRefresh: true })).incognitoAccess
+      ) {
+        return;
+      }
     }
     // Focus events' checks may finish out of order: keep the latest
     if (((await lastFocusedAtItem.getValue()) ?? 0) >= at) {
@@ -514,25 +992,38 @@ export class BrowserControl {
   }
 
   async #onTabRemoved(tabId: number): Promise<void> {
-    await forgetTab(tabId);
+    this.nativeOps.onTabRemoved(tabId);
+    clearAutoDiscardableTracking(tabId);
+    for (const [windowId, active] of this.#activeTabByWindow) {
+      if (active.current === tabId && active.previous === undefined) {
+        this.#activeTabByWindow.delete(windowId);
+      } else if (active.current === tabId) {
+        this.#activeTabByWindow.set(windowId, { current: active.previous! });
+      } else if (active.previous === tabId) {
+        this.#activeTabByWindow.set(windowId, { current: active.current });
+      }
+    }
+    if (this.#trackedTabIds === null || this.#trackedTabIds.has(tabId)) {
+      await forgetTab(tabId);
+    }
     this.#scheduleState();
   }
 
-  /** Detaches from attached tabs agents may no longer use: a tab that navigated to a browser page */
-  async #enforceRules(): Promise<void> {
-    const rules = await getExposureRules();
-    await Promise.all(
-      [...this.debugger.attachedTabIds].map(async (tabId) => {
-        const tab = await browser.tabs.get(tabId).catch(() => null);
-        if (!tab) {
-          return;
-        }
-        if (!isExposedTab(tab, rules)) {
-          await this.#detachForRules(tabId);
-        }
-      }),
-    );
-    this.#scheduleState();
+  /** Detaches a single attached tab if agents may no longer use it (e.g. navigated to a browser page or discarded) */
+  async #enforceTabRule(tabId: number): Promise<void> {
+    if (!this.debugger.isAttached(tabId)) {
+      return;
+    }
+    const [rules, tab] = await Promise.all([
+      this.#getExposureRules(),
+      browser.tabs.get(tabId).catch(() => null),
+    ]);
+    if (!tab) {
+      return;
+    }
+    if (!isExposedTab(tab, rules)) {
+      await this.#detachForRules(tabId);
+    }
   }
 
   async #detachForRules(tabId: number): Promise<void> {
@@ -540,6 +1031,7 @@ export class BrowserControl {
       return;
     }
     await this.debugger.detach(tabId);
+    await restoreTabAutoDiscardable(tabId);
     this.#emit({
       type: "detached",
       data: { tabId, reason: "not_allowed" },
@@ -557,7 +1049,7 @@ export class BrowserControl {
     if (frameId !== 0 || !this.debugger.isAttached(tabId)) {
       return;
     }
-    const rules = await getExposureRules();
+    const rules = await this.#getExposureRules();
     if (!isExposedUrl(url, rules.fileAccess)) {
       await this.#detachForRules(tabId);
       this.#scheduleState();
@@ -565,7 +1057,7 @@ export class BrowserControl {
   }
 
   /**
-   * A page opened a tab (`target=_blank`, `window.open`). `openerTabId` can be null, so this comes from `webNavigation.onCreatedNavigationTarget`. Reported only for openers agents use; a popup window is moved into a normal window first, since the debugger can't attach in popups, and the tab joins its opener's group
+   * A page opened a tab (`target=_blank`, `window.open`). `openerTabId` can be null, so this comes from `webNavigation.onCreatedNavigationTarget`. Reported only for openers agents use; a popup window is moved into a normal window first, since the debugger can't attach in popups, the tab joins its opener's group, gets `autoDiscardable: false`, and if a background managed tab's `_blank` stole the user's active tab focus, immediately restores the user's previous active tab.
    */
   async #onTabOpened({
     sourceTabId,
@@ -575,9 +1067,9 @@ export class BrowserControl {
     if (!this.#daemon?.paired || (await pausedItem.getValue())) {
       return;
     }
-    const groups = await appGroupsItem.getValue();
-    const appId = groups.tabApps[sourceTabId];
-    if (!this.debugger.isAttached(sourceTabId) && !appId) {
+    const groups = await sessionGroupsItem.getValue();
+    const sessionId = groups.tabSessions[sourceTabId];
+    if (!this.debugger.isAttached(sourceTabId) && !sessionId) {
       return;
     }
     const [opener, tab] = await Promise.all([
@@ -588,7 +1080,7 @@ export class BrowserControl {
       return;
     }
     // Before moving anything: tabs agents may not use stay where they are
-    const rules = await getExposureRules();
+    const rules = await this.#getExposureRules();
     if (!isExposedUrl(url, rules.fileAccess)) {
       return;
     }
@@ -598,21 +1090,55 @@ export class BrowserControl {
         console.warn("Couldn't move a popup into a window", error);
       });
     }
-    const app = appId && groups.apps[appId];
-    if (app) {
-      await groupTab(tabId, { id: appId, name: app.name }).catch(
-        (error: unknown) => {
-          console.warn("Couldn't group an opened tab", error);
+    // Protect newly opened managed child tabs from Memory Saver discarding
+    await protectTabAutoDiscardable(tabId, false);
+    // Child tab inherits "ai" origin ONLY if opener is "ai", else "user"
+    const origin: TabOrigin =
+      groups.tabOrigins[sourceTabId] === "ai" ? "ai" : "user";
+    const session = sessionId ? groups.sessions[sessionId] : undefined;
+    if (sessionId && session) {
+      await groupTab(
+        tabId,
+        {
+          id: sessionId,
+          name: session.name,
+          ...(session.clientName !== undefined && {
+            clientName: session.clientName,
+          }),
         },
-      );
+        origin,
+      ).catch((error: unknown) => {
+        console.warn("Couldn't group an opened tab", error);
+      });
+    }
+    // If a background managed opener's `_blank` tab stole focus from the user's active tab, restore it immediately
+    const latestTab = await browser.tabs.get(tabId).catch(() => tab);
+    if (latestTab.active && !opener.active) {
+      const tracked = this.#activeTabByWindow.get(latestTab.windowId);
+      const restoreTabId =
+        tracked?.current === tabId ? tracked.previous : tracked?.current;
+      if (restoreTabId !== undefined && restoreTabId !== tabId) {
+        const previousExists = await browser.tabs
+          .get(restoreTabId)
+          .catch(() => null);
+        if (previousExists) {
+          await browser.tabs
+            .update(restoreTabId, { active: true })
+            .catch(() => {});
+        }
+      }
     }
     this.#emit({
       type: "tabOpened",
-      data: { tabId, openerTabId: sourceTabId, url },
+      data: { tabId, openerTabId: sourceTabId, url, origin },
     });
   }
 
   #scheduleState(): void {
+    if (this.#stateSending) {
+      this.#statePending = true;
+      return;
+    }
     if (this.#stateTimer !== undefined) {
       return;
     }
@@ -622,74 +1148,125 @@ export class BrowserControl {
     }, STATE_DEBOUNCE_MS);
   }
 
-  async #sendState(): Promise<void> {
+  async #sendState(options: { force?: boolean } = {}): Promise<void> {
     if (!this.#daemon) {
       return;
     }
-    this.connection.sendEvent({ type: "state", data: await this.getState() });
+    if (options.force) {
+      clearTimeout(this.#stateTimer);
+      this.#stateTimer = undefined;
+    }
+    if (this.#stateSending) {
+      this.#statePending = true;
+      return;
+    }
+    this.#stateSending = true;
+    try {
+      do {
+        this.#statePending = false;
+        if (!this.#daemon) {
+          return;
+        }
+        const data = await this.getState();
+        const serialized = JSON.stringify(data);
+        if (options.force || serialized !== this.#lastSentStateJson) {
+          this.#lastSentStateJson = serialized;
+          this.connection.sendEvent({ type: "state", data });
+        }
+        options = {};
+      } while (this.#statePending && this.#daemon);
+    } finally {
+      this.#stateSending = false;
+    }
   }
 
-  /** What the extension reports to the daemon: nothing about the user (tabs, the browser's name, focus) until they allowed its key */
+  /** What the extension reports to the daemon: nothing about the user (tabs, the browser's name, focus, cleanup policy) until they allowed its key */
   async getState(): Promise<ExtensionState> {
     const paused = await pausedItem.getValue();
     if (!this.#daemon?.paired) {
       return { tabs: [], paused, pairing: "pending" };
     }
-    const [tabs, rules, groups, profile] = await Promise.all([
+    const [tabs, rules, groups, profile, cleanupPolicy] = await Promise.all([
       browser.tabs.query({ windowType: "normal" }),
-      getExposureRules(),
-      appGroupsItem.getValue(),
+      this.#getExposureRules(),
+      sessionGroupsItem.getValue(),
       getProfileState(),
+      getCleanupPolicy(),
     ]);
     return {
       paused,
       pairing: "paired",
       ...profile,
+      cleanupPolicy,
       tabs: tabs
         .filter((tab) => isExposedTab(tab, rules))
-        .map((tab) => ({
-          tabId: tab.id!,
-          windowId: tab.windowId,
-          url: getTabUrl(tab),
-          title: tab.title ?? "",
-          active: tab.active,
-          pinned: tab.pinned,
-          ...(groups.tabApps[tab.id!] && { appId: groups.tabApps[tab.id!] }),
-          attached: this.debugger.isAttached(tab.id!),
-        })),
+        .map((tab) => {
+          const tabId = tab.id!;
+          const sessionId = groups.tabSessions[tabId];
+          const origin = groups.tabOrigins[tabId];
+          const tabLifecycle = tab as Browser.tabs.Tab & { frozen?: boolean };
+          return {
+            tabId,
+            windowId: tab.windowId,
+            url: getTabUrl(tab),
+            title: tab.title ?? "",
+            active: tab.active,
+            pinned: tab.pinned,
+            ...(sessionId && { sessionId }),
+            ...(origin && { origin }),
+            attached: this.debugger.isAttached(tabId),
+            ...(typeof tabLifecycle.frozen === "boolean" && {
+              frozen: tabLifecycle.frozen,
+            }),
+            ...(typeof tab.autoDiscardable === "boolean" && {
+              autoDiscardable: tab.autoDiscardable,
+            }),
+          };
+        }),
     };
   }
 
   async #updateBadge(): Promise<void> {
-    const [legacyServer, lastActiveApp, groups] = await Promise.all([
+    const [legacyServer, lastActiveSession, groups] = await Promise.all([
       legacyServerItem.getValue(),
-      lastActiveAppItem.getValue(),
-      appGroupsItem.getValue(),
+      lastActiveSessionItem.getValue(),
+      sessionGroupsItem.getValue(),
     ]);
     await updateBadge({
       pairingPending: this.#daemon !== null && !this.#daemon.paired,
       legacyServer,
       attachedCount: this.debugger.attachedTabIds.size,
-      color: (lastActiveApp && groups.apps[lastActiveApp]?.color) || null,
+      color:
+        (lastActiveSession && groups.sessions[lastActiveSession]?.color) ||
+        null,
     });
   }
 
   // --- The popup ---
 
-  /** **Stop**: detaches every tab, so Chrome's debugging bar goes away, and refuses agents' commands until **Resume**. Never closes tabs */
+  /** **Stop**: detaches every tab, so Chrome's debugging bar goes away, restores `autoDiscardable`, and refuses agents' commands until **Resume**. Never closes tabs */
   async stop(): Promise<void> {
     await pausedItem.setValue(true);
     const tabIds = [...this.debugger.attachedTabIds];
-    await this.debugger.detachAll();
+    const groups = await sessionGroupsItem.getValue();
+    const restoreIds = new Set<number>([
+      ...tabIds,
+      ...Object.keys(groups.tabSessions).map(Number),
+    ]);
+    await Promise.all([this.debugger.detachAll(), this.nativeOps.disarmAll()]);
+    await Promise.all(
+      [...restoreIds].map((tabId) => restoreTabAutoDiscardable(tabId)),
+    );
     for (const tabId of tabIds) {
       this.#emit({ type: "detached", data: { tabId, reason: "paused" } });
     }
-    await this.#sendState();
+    await this.#sendState({ force: true });
   }
 
   async resume(): Promise<void> {
     await pausedItem.setValue(false);
-    await this.#sendState();
+    this.connection.ensureConnected();
+    await this.#sendState({ force: true });
   }
 
   /** **Allow**: trusts the connected daemon's key from now on */
@@ -706,7 +1283,7 @@ export class BrowserControl {
     }
     this.#report("daemon paired");
     await this.#updateBadge();
-    await this.#sendState();
+    await this.#sendState({ force: true });
   }
 
   /** Sets the port to look for the daemon on (the one given to its `--port`), or `null` for `RELAY_PORTS`, and looks again */
@@ -724,7 +1301,68 @@ export class BrowserControl {
       throw new Error("Invalid browser name");
     }
     await browserLabelItem.setValue(normalizeBrowserLabel(label));
-    await this.#sendState();
+    await this.#sendState({ force: true });
+  }
+
+  /** Updates the session cleanup policy and informs a paired daemon at once */
+  async setCleanupPolicy(policy: CleanupPolicy): Promise<void> {
+    await persistCleanupPolicy(policy);
+    await this.#sendState({ force: true });
+  }
+
+  /** Sets (`instanceId`) or clears (`null`) the global unique default browser instance via the daemon */
+  async setDefaultInstance(instanceId: string | null): Promise<void> {
+    if (
+      instanceId !== null &&
+      (typeof instanceId !== "string" || instanceId.trim().length === 0)
+    ) {
+      throw new Error("Invalid instance ID");
+    }
+    if (!this.#daemon?.paired || !this.connection.isWelcomed) {
+      throw new Error("Not connected to a paired Browser MCP server");
+    }
+    const normalized = instanceId === null ? null : instanceId.trim();
+    const sent = this.connection.sendSetDefaultInstance(normalized);
+    if (!sent) {
+      throw new Error("Not connected to the Browser MCP server");
+    }
+    // Optimistically reflect the update until the authoritative `default_instance` broadcast arrives
+    const [ownInstanceId, ownLabel] = await Promise.all([
+      getOrCreateInstanceId(),
+      browserLabelItem.getValue(),
+    ]);
+    const previous = this.#defaultInstance;
+    const connectedInstances = previous?.connectedInstances?.map((item) => ({
+      ...item,
+      isDefault: normalized !== null && item.instanceId === normalized,
+    }));
+    const matchedName =
+      normalized === null
+        ? null
+        : normalized === ownInstanceId
+          ? (normalizeBrowserLabel(ownLabel) ??
+            connectedInstances?.find((i) => i.instanceId === normalized)
+              ?.name ??
+            null)
+          : (connectedInstances?.find((i) => i.instanceId === normalized)
+              ?.name ?? null);
+    this.#defaultInstance = {
+      defaultInstanceId: normalized,
+      defaultBrowserName: matchedName,
+      defaultOnline:
+        normalized !== null &&
+        (normalized === ownInstanceId ||
+          Boolean(
+            connectedInstances?.some((i) => i.instanceId === normalized),
+          )),
+      updatedAt: Date.now(),
+      ...(connectedInstances !== undefined && { connectedInstances }),
+    };
+    this.#diagnostics.record({
+      type: "default_instance_request",
+      level: "info",
+      data: { instanceId: normalized },
+    });
   }
 
   async switchToTab(tabId: number): Promise<void> {
@@ -733,40 +1371,62 @@ export class BrowserControl {
 
   /** What the popup shows */
   async getView(): Promise<BrowserControlView> {
-    const [connection, legacyServer, paused, groups, relayPort, label] =
-      await Promise.all([
-        connectionStatusItem.getValue(),
-        legacyServerItem.getValue(),
-        pausedItem.getValue(),
-        appGroupsItem.getValue(),
-        relayPortItem.getValue(),
-        browserLabelItem.getValue(),
-      ]);
+    const [
+      connection,
+      legacyServer,
+      paused,
+      groups,
+      relayPort,
+      label,
+      instanceId,
+      cleanupPolicy,
+    ] = await Promise.all([
+      connectionStatusItem.getValue(),
+      legacyServerItem.getValue(),
+      pausedItem.getValue(),
+      sessionGroupsItem.getValue(),
+      relayPortItem.getValue(),
+      browserLabelItem.getValue(),
+      getOrCreateInstanceId(),
+      getCleanupPolicy(),
+    ]);
     const tabs = await browser.tabs.query({});
     const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
 
-    const apps: BrowserControlApp[] = Object.entries(groups.apps)
-      .map(([id, app]) => ({
+    const sessions: BrowserControlSession[] = Object.entries(groups.sessions)
+      .map(([id, session]) => ({
         id,
-        name: app.name,
-        color: app.color,
-        tabs: Object.entries(groups.tabApps)
-          .filter(([, appId]) => appId === id)
-          .flatMap(([tabId]) => {
-            const tab = tabsById.get(Number(tabId));
+        name: session.name,
+        ...(session.clientName !== undefined && {
+          clientName: session.clientName,
+        }),
+        color: session.color,
+        tabs: Object.entries(groups.tabSessions)
+          .filter(([, sessionId]) => sessionId === id)
+          .flatMap(([tabIdStr]) => {
+            const tabId = Number(tabIdStr);
+            const tab = tabsById.get(tabId);
             return tab
               ? [
                   {
-                    tabId: Number(tabId),
+                    tabId,
                     title: tab.title || getTabUrl(tab),
                     url: getTabUrl(tab),
-                    attached: this.debugger.isAttached(Number(tabId)),
+                    attached: this.debugger.isAttached(tabId),
+                    origin: groups.tabOrigins[tabId] ?? "user",
                   },
                 ]
               : [];
           }),
       }))
-      .filter((app) => app.tabs.length > 0);
+      .filter((session) => session.tabs.length > 0);
+
+    const daemonVersion =
+      connection.state === "connected" ||
+      connection.state === "updateServer" ||
+      connection.state === "updateExtension"
+        ? connection.daemonVersion
+        : undefined;
 
     return {
       connection,
@@ -774,8 +1434,43 @@ export class BrowserControl {
       paused,
       relayPort,
       label,
-      apps,
+      instanceId,
+      ...(daemonVersion !== undefined && { daemonVersion }),
+      cleanupPolicy,
+      defaultInstance: this.#defaultInstance,
+      sessions,
     };
+  }
+}
+
+function cloneDefaultInstanceState(
+  state: DefaultInstanceState,
+): DefaultInstanceState {
+  return {
+    defaultInstanceId: state.defaultInstanceId,
+    ...(state.defaultBrowserName !== undefined && {
+      defaultBrowserName: state.defaultBrowserName,
+    }),
+    ...(state.defaultOnline !== undefined && {
+      defaultOnline: state.defaultOnline,
+    }),
+    ...(state.updatedAt !== undefined && { updatedAt: state.updatedAt }),
+    ...(state.connectedInstances !== undefined && {
+      connectedInstances: state.connectedInstances.map((item) => ({ ...item })),
+    }),
+  };
+}
+
+function toTabWindowState(state: string | undefined): TabWindowState {
+  switch (state) {
+    case "normal":
+    case "minimized":
+    case "maximized":
+    case "fullscreen":
+    case "locked-fullscreen":
+      return state;
+    default:
+      return "unknown";
   }
 }
 

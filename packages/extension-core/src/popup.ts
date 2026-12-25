@@ -13,10 +13,10 @@ export {
 export * from "./browser-label";
 export * from "./types";
 
-/** How often the open popup refreshes what it shows (the attached tabs live in the background's memory) */
-const REFRESH_MS = 1000;
+/** How often the open popup refreshes what it shows (non-overlapping serial poll) */
+const REFRESH_MS = 1500;
 
-/** Browser control's state from the background, refreshed while the popup is open */
+/** Browser control's state from the background, refreshed serially while the popup is open */
 export function useBrowserControl() {
   const [view, setView] = useState<BrowserControlView | null>(null);
   const refresh = useCallback(async () => {
@@ -27,9 +27,32 @@ export function useBrowserControl() {
     }
   }, []);
   useEffect(() => {
-    void refresh();
-    const interval = setInterval(() => void refresh(), REFRESH_MS);
-    return () => clearInterval(interval);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled) {
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = undefined;
+        void runPoll();
+      }, REFRESH_MS);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) {
+        return;
+      }
+      await refresh();
+      scheduleNext();
+    };
+
+    void runPoll();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [refresh]);
   return [view, refresh] as const;
 }

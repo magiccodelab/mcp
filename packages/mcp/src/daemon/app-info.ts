@@ -1,6 +1,6 @@
-import type { AppInfo, ClientHello } from "@/contracts";
+import type { ClientHello, SessionGroupInfo } from "@/contracts";
 
-/** Names of well-known MCP clients (`initialize`'s `clientInfo.name`), for their tab groups */
+/** Names of well-known MCP clients (`initialize`'s `clientInfo.name`), for display metadata */
 const KNOWN_APPS: Record<string, string> = {
   "claude-code": "Claude Code",
   "claude-ai": "Claude",
@@ -12,13 +12,32 @@ const KNOWN_APPS: Record<string, string> = {
   zed: "Zed",
 };
 
-/** The AI app a session belongs to: sessions of the same app share its tab group */
-export function appFromClient(client: ClientHello["client"]): AppInfo {
+/** Human-readable client display name from `ClientHello.client` */
+export function clientDisplayName(client: ClientHello["client"]): string {
   const rawName = client.name?.trim() || "AI app";
-  const name =
+  return (
     KNOWN_APPS[rawName] ??
     client.title?.trim() ??
-    rawName.charAt(0).toUpperCase() + rawName.slice(1);
+    rawName.charAt(0).toUpperCase() + rawName.slice(1)
+  );
+}
+
+/** Builds a task-isolated `SessionGroupInfo` descriptor */
+export function sessionGroupFromClient(
+  sessionId: string,
+  client: ClientHello["client"],
+): SessionGroupInfo {
+  return {
+    id: sessionId,
+    name: sessionId,
+    clientName: clientDisplayName(client),
+  };
+}
+
+/** @deprecated Use `clientDisplayName` / `sessionGroupFromClient` */
+export function appFromClient(client: ClientHello["client"]): SessionGroupInfo {
+  const rawName = client.name?.trim() || "AI app";
+  const name = clientDisplayName(client);
   const id =
     rawName
       .toLowerCase()

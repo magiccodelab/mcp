@@ -1,11 +1,24 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import {
+  type ButtonHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
-import { CircleAlertIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  CopyIcon,
+} from "lucide-react";
 import { browser } from "wxt/browser";
 
 const BUTTON_VARIANTS = {
   default: "bg-primary text-primary-foreground hover:bg-primary/90",
-  destructive: "bg-destructive text-white hover:bg-destructive/90",
+  destructive:
+    "bg-destructive text-destructive-foreground hover:bg-destructive/90",
   outline: "border border-input bg-background hover:bg-accent",
   ghost: "hover:bg-accent",
   link: "text-foreground underline-offset-4 hover:underline",
@@ -39,6 +52,116 @@ export function Button({
   );
 }
 
+/** Styled native select that follows the popup's light/dark theme cleanly */
+export function Select({
+  className = "",
+  children,
+  ...props
+}: SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <div className="relative w-full">
+      <select
+        className={`h-8 w-full appearance-none rounded-md border border-input bg-background ps-2.5 pe-8 text-[13px] text-foreground [color-scheme:light_dark] outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 ${className}`}
+        {...props}
+      >
+        {children}
+      </select>
+      <ChevronDownIcon
+        className="pointer-events-none absolute end-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+        aria-hidden
+      />
+    </div>
+  );
+}
+
+async function writeToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+    }
+  }
+}
+
+/** One-click copy button with transient copied confirmation */
+export function CopyButton({
+  value,
+  label,
+  copiedLabel = "Copied",
+  variant = "ghost",
+  size = "sm",
+  className = "",
+  onClick,
+  ...props
+}: Omit<ButtonHTMLAttributes<HTMLButtonElement>, "value"> & {
+  value: string;
+  label?: string;
+  copiedLabel?: string;
+  variant?: keyof typeof BUTTON_VARIANTS;
+  size?: keyof typeof BUTTON_SIZES;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    onClick?.(event);
+    if (event.defaultPrevented) {
+      return;
+    }
+    const ok = await writeToClipboard(value);
+    if (!ok) {
+      return;
+    }
+    setCopied(true);
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+    }
+    timerRef.current = setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1800);
+  };
+
+  return (
+    <Button
+      variant={variant}
+      size={size}
+      className={className}
+      aria-label={props["aria-label"] ?? (copied ? copiedLabel : "Copy")}
+      onClick={handleCopy}
+      {...props}
+    >
+      {copied ? (
+        <CheckIcon className="text-success" aria-hidden />
+      ) : (
+        <CopyIcon aria-hidden />
+      )}
+      {copied ? copiedLabel : label}
+    </Button>
+  );
+}
+
 /** A notice with an icon, a title and a description; `destructive` for what the user has to fix */
 export function Alert({
   variant = "default",
@@ -59,9 +182,7 @@ export function Alert({
       <div className="min-w-0 space-y-1">
         {title && <p className="font-medium">{title}</p>}
         <div
-          className={
-            destructive ? "text-destructive/90" : "text-muted-foreground"
-          }
+          className={destructive ? "text-destructive" : "text-muted-foreground"}
         >
           {children}
         </div>

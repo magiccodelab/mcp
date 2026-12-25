@@ -1,9 +1,17 @@
 import { storage } from "wxt/utils/storage";
 
+import {
+  DEFAULT_CLEANUP_ACTION,
+  DEFAULT_IDLE_TIMEOUT_MINUTES,
+  type DiagnosticEvent,
+  type SessionCleanupAction,
+  type TabOrigin,
+} from "@browsermcp/protocol";
+
 import type { ConnectionStatus, TabGroupColor } from "./types";
 
 /*
- * Browser control's state lives in `storage.session`: it survives the service worker stopping (which Chrome does whenever it's idle), but not a browser restart. Debugger attachments are never stored: they're in memory, and the daemon attaches again after a restart. What the user chose (paired keys, the port, the browser's name) and the browser's ID are in `storage.local`
+ * Browser control's state lives in `storage.session`: it survives the service worker stopping (which Chrome does whenever it's idle), but not a browser restart. Debugger attached tab IDs and ring-buffer diagnostics also live in `storage.session` so MV3 service worker restarts can probe/recover or safely detach orphaned sessions and preserve disconnect history. What the user chose (paired keys, the port, the browser's name, cleanup policy) and the browser's IDs are in `storage.local`
  */
 
 /** The connection to the daemon, for the popup. Reset when the service worker starts, so it never shows a connection that's gone */
@@ -18,28 +26,31 @@ export const pausedItem = storage.defineItem<boolean>(
   { fallback: false },
 );
 
-export type AppGroup = {
+export type SessionGroupRecord = {
   name: string;
+  clientName?: string;
   color: TabGroupColor;
-  /** The app's tab groups: one per window it has tabs in */
+  /** The session's tab groups: one per window it has tabs in */
   groupIds: number[];
 };
 
-export type AppGroups = {
-  /** By app ID (`AppInfo.id`) */
-  apps: Record<string, AppGroup>;
-  /** The app each tab is assigned to, by tab ID: the tabs in its groups, and pinned tabs, which can't be grouped */
-  tabApps: Record<string, string>;
+export type SessionGroups = {
+  /** By session ID (`SessionGroupInfo.id`) */
+  sessions: Record<string, SessionGroupRecord>;
+  /** The session each tab is assigned to, by tab ID: the tabs in its groups, and pinned tabs, which can't be grouped */
+  tabSessions: Record<number, string>;
+  /** Ownership origin of each tracked tab (`"ai"` vs `"user"`); only `"ai"` tabs may ever be closed on cleanup */
+  tabOrigins: Record<number, TabOrigin>;
 };
 
-export const appGroupsItem = storage.defineItem<AppGroups>(
-  "session:browserControlApps",
-  { fallback: { apps: {}, tabApps: {} } },
+export const sessionGroupsItem = storage.defineItem<SessionGroups>(
+  "session:browserControlSessions",
+  { fallback: { sessions: {}, tabSessions: {}, tabOrigins: {} } },
 );
 
-/** The app that acted last (`activity`), whose color the toolbar badge has */
-export const lastActiveAppItem = storage.defineItem<string | null>(
-  "session:browserControlLastActiveApp",
+/** The session that acted last (`activity`), whose color the toolbar badge has */
+export const lastActiveSessionItem = storage.defineItem<string | null>(
+  "session:browserControlLastActiveSession",
   { fallback: null },
 );
 
@@ -67,10 +78,28 @@ export const browserIdItem = storage.defineItem<string | null>(
   { fallback: null },
 );
 
+/** Fixed human-/AI-readable browser instance ID (`hello`'s `instanceId`, from `createInstanceId()`), made once and persisted in `storage.local` */
+export const instanceIdItem = storage.defineItem<string | null>(
+  "local:instanceId",
+  { fallback: null },
+);
+
 /** The name the user gave this browser profile in the popup's settings (`ExtensionState.label`), trimmed and capped (`normalizeBrowserLabel()`), or null */
 export const browserLabelItem = storage.defineItem<string | null>(
   "local:browserLabel",
   { fallback: null },
+);
+
+/** What happens to a task session's tabs when the session ends or is idle-reclaimed */
+export const sessionCleanupActionItem =
+  storage.defineItem<SessionCleanupAction>("local:sessionCleanupAction", {
+    fallback: DEFAULT_CLEANUP_ACTION,
+  });
+
+/** Idle timeout in minutes before inactive task sessions are reclaimed, or `null` when disabled */
+export const sessionIdleTimeoutMinutesItem = storage.defineItem<number | null>(
+  "local:sessionIdleTimeoutMinutes",
+  { fallback: DEFAULT_IDLE_TIMEOUT_MINUTES },
 );
 
 /** When a window of this profile last gained focus (`ExtensionState.lastFocusedAt`), so a service worker restart keeps it */
@@ -84,3 +113,28 @@ export const legacyPortItem = storage.defineItem<number | null>(
   "local:legacyPort",
   { fallback: null },
 );
+
+/** Tab IDs currently attached by this extension's `chrome.debugger` sessions, persisted in `storage.session` so MV3 service worker restarts can probe/recover live sessions or cleanly detach stale ones without touching user DevTools */
+export const attachedTabIdsItem = storage.defineItem<number[]>(
+  "session:browserControlAttachedTabIds",
+  { fallback: [] },
+);
+
+export type PersistedDiagnosticsState = {
+  reconnectCount: number;
+  lastDisconnectReason: string | null;
+  recentEvents: DiagnosticEvent[];
+};
+
+/** Ring-buffer diagnostics (last 100 connection, heartbeat, debugger, and error events) persisted in `storage.session` across MV3 service worker restarts */
+export const diagnosticsStateItem =
+  storage.defineItem<PersistedDiagnosticsState>(
+    "session:browserControlDiagnostics",
+    {
+      fallback: {
+        reconnectCount: 0,
+        lastDisconnectReason: null,
+        recentEvents: [],
+      },
+    },
+  );

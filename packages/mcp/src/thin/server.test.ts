@@ -61,7 +61,13 @@ afterEach(async () => {
 });
 
 /** The thin process's MCP server, with an MCP client that has roots (or not) */
-async function connect({ roots }: { roots?: string[] } = {}) {
+async function connect({
+  roots,
+  session,
+}: {
+  roots?: string[];
+  session?: { id?: string; instanceId?: string };
+} = {}) {
   const { server, daemon } = createThinServer({
     capabilities: [],
     port,
@@ -69,6 +75,7 @@ async function connect({ roots }: { roots?: string[] } = {}) {
     version: "2.0.0",
     daemonCommand: [process.execPath, inject("stubDaemon")],
     log: () => {},
+    session,
   });
   const client = new Client(
     { name: "claude-code", version: "1.0.0" },
@@ -109,8 +116,22 @@ describe("the thin process's MCP server", () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toEqual(["browser"]);
     expect(await run("app")).toEqual({
-      text: "claude-code Claude Code",
+      text: "task-1 Claude Code",
       isError: false,
+    });
+  });
+
+  it("forwards explicit session and instanceId options in ClientHello.session", async () => {
+    const { run } = await connect({
+      session: { id: "mcp-custom", instanceId: "instance-abc123" },
+    });
+    const res = await run("session");
+    expect(res.isError).toBe(false);
+    expect(JSON.parse(res.text)).toMatchObject({
+      id: "mcp-custom",
+      kind: "mcp",
+      persistent: false,
+      instanceId: "instance-abc123",
     });
   });
 

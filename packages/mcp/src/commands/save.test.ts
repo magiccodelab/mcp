@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
+import type { Page } from "playwright-core";
+import { describe, expect, it, vi } from "vitest";
 
+import type { StepContext } from "@/commands/commands";
 import {
   dispositionFileName,
+  download,
   isUrlArgument,
   safeFileName,
 } from "@/commands/save";
@@ -54,5 +57,90 @@ describe("download's file names and arguments", () => {
     );
     expect(dispositionFileName("inline")).toBeNull();
     expect(dispositionFileName(null)).toBeNull();
+  });
+
+  it("honors --timeout and prints actionable suggestions on download failure", async () => {
+    const hangingPage = {
+      evaluate: vi.fn(
+        () =>
+          new Promise(() => {
+            // simulate a stalled in-page fetch
+          }),
+      ),
+    } as unknown as Page;
+    const makeCtx = (page: Page, flags: Record<string, string | true> = {}) =>
+      ({
+        args: {
+          positional: [{ text: "https://example.com/file.bin", quoted: false }],
+          flags,
+        },
+        page: async () => page,
+        io: { writeFile: vi.fn() },
+        note: vi.fn(),
+      }) as unknown as StepContext;
+
+    await expect(
+      download(makeCtx(hangingPage, { timeout: "50" })),
+    ).rejects.toThrow(
+      /Timed out after 50 ms.*requests.*Page\.setDownloadBehavior/s,
+    );
+
+    const statusPage = {
+      evaluate: vi.fn(async () => ({
+        ok: false,
+        reason: "status",
+        status: 403,
+        text: "Forbidden",
+        url: "https://example.com/secret.pdf",
+      })),
+    } as unknown as Page;
+    await expect(download(makeCtx(statusPage))).rejects.toThrow(
+      /403 Forbidden.*requests.*Page\.setDownloadBehavior/s,
+    );
+
+    const fetchErrPage = {
+      evaluate: vi.fn(async () => ({
+        ok: false,
+        reason: "fetch",
+        message: "Failed to fetch",
+        url: "https://other.example/file.zip",
+      })),
+    } as unknown as Page;
+    await expect(download(makeCtx(fetchErrPage))).rejects.toThrow(
+      /CORS apply.*requests.*Page\.setDownloadBehavior/s,
+    );
+  });
+
+  it("absorbs late evaluate rejections after timeout without unhandledRejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectEval!: (err: Error) => void;
+      const lateRejectPage = {
+        evaluate: vi.fn(
+          () =>
+            new Promise((_, reject) => {
+              rejectEval = reject;
+            }),
+        ),
+      } as unknown as Page;
+      const ctx = {
+        args: {
+          positional: [{ text: "https://example.com/slow.bin", quoted: false }],
+          flags: { timeout: "20" },
+        },
+        page: async () => lateRejectPage,
+        io: { writeFile: vi.fn() },
+        note: vi.fn(),
+      } as unknown as StepContext;
+
+      await expect(download(ctx)).rejects.toThrow(/Timed out after 20 ms/);
+      rejectEval(new Error("Target closed"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

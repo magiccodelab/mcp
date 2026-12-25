@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   LEGACY_SERVER_MESSAGE,
+  RELAY_APP_HEARTBEAT_INTERVAL_MS,
+  RELAY_APP_SILENCE_TIMEOUT_MS,
+  RELAY_CONNECT_TIMEOUT_MS,
+  RELAY_MAX_MESSAGE_BYTES,
   RELAY_PORTS,
   RELAY_PROTOCOL_VERSION,
   RelayCloseCode,
@@ -75,12 +79,12 @@ describe("the connection to the daemon", () => {
     vi.useRealTimers();
   });
 
-  it("probes 9010, 9011 and 9012 in turn with CORS, and only probes 9009 without it", async () => {
+  it("probes 9010–9012 with CORS, and only probes 9009 without it", async () => {
     const { connection, fetch, statuses } = setup({});
     connection.ensureRunning();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(probedPorts(fetch)).toEqual([9010, 9011, 9012]);
+    expect(probedPorts(fetch)).toEqual([...RELAY_PORTS]);
     expect(fetch.calls.filter((call) => call.mode === "no-cors")).toEqual([
       { url: "http://localhost:9009/", mode: "no-cors" },
     ]);
@@ -88,29 +92,36 @@ describe("the connection to the daemon", () => {
     expect(FakeWebSocket.instances).toHaveLength(0);
   });
 
-  it("retries after 1, 2, 3, then every 5 seconds", async () => {
+  it("retries with exponential backoff capped at 30 seconds", async () => {
     const { connection, fetch } = setup({});
     connection.ensureRunning();
     await vi.advanceTimersByTimeAsync(0);
-    const rounds = () => probedPorts(fetch).length / 3;
+    const rounds = () => probedPorts(fetch).length / RELAY_PORTS.length;
 
     expect(rounds()).toBe(1);
     await vi.advanceTimersByTimeAsync(1000);
     expect(rounds()).toBe(2);
     await vi.advanceTimersByTimeAsync(2000);
     expect(rounds()).toBe(3);
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(rounds()).toBe(4);
-    await vi.advanceTimersByTimeAsync(4999);
-    expect(rounds()).toBe(4);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(rounds()).toBe(5);
     await vi.advanceTimersByTimeAsync(5000);
+    expect(rounds()).toBe(4);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(rounds()).toBe(5);
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(rounds()).toBe(6);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(rounds()).toBe(6);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rounds()).toBe(7);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(rounds()).toBe(8);
   });
 
   it("connects to the first port with a daemon, and a port set in storage replaces the list", async () => {
-    const { connection, fetch } = setup({ 9011: "daemon", 9012: "daemon" });
+    const { connection, fetch } = setup(
+      { 9011: "daemon", 9012: "daemon" },
+      { getPorts: async () => [9010, 9011, 9012] },
+    );
     connection.ensureRunning();
     await vi.advanceTimersByTimeAsync(0);
     expect(probedPorts(fetch)).toEqual([9010, 9011]);
@@ -472,5 +483,259 @@ describe("the connection to the daemon", () => {
     fetch.ports[9009] = "none";
     await vi.advanceTimersByTimeAsync(5000);
     expect(legacy.at(-1)).toBe(false);
+  });
+
+  it("keeps idle connections alive with WebSocket traffic and only records heartbeat failures", async () => {
+    const diagnostics: string[] = [];
+    const { connection, ws, options } = await connectAndWelcome({
+      onDiagnostic: ({ type }) => void diagnostics.push(type),
+    });
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalled());
+
+    // Daemon ping with ts + id is echoed back faithfully
+    ws.receive({ type: "ping", id: 9, ts: 123456 });
+    expect(ws.messages("pong")).toEqual([{ type: "pong", id: 9, ts: 123456 }]);
+
+    // After 20s, the extension sends an application-level ping.
+    await vi.advanceTimersByTimeAsync(RELAY_APP_HEARTBEAT_INTERVAL_MS);
+    const pings = ws.messages("ping");
+    expect(pings).toHaveLength(1);
+    expect(pings[0]).toMatchObject({
+      type: "ping",
+      id: 1,
+      ts: expect.any(Number),
+    });
+    for (let interval = 1; interval <= 180; interval++) {
+      const ping = ws.messages("ping").at(-1)!;
+      expect(ping.id).toBe(interval);
+      ws.receive({ type: "pong", id: ping.id, ts: ping.ts });
+      await vi.advanceTimersByTimeAsync(RELAY_APP_HEARTBEAT_INTERVAL_MS);
+    }
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+    expect(diagnostics).not.toContain("ws_heartbeat_ping");
+    expect(diagnostics).not.toContain("ws_heartbeat_pong");
+
+    // Replying with pong keeps the connection alive well past 60s
+    const latestPing = ws.messages("ping").at(-1)!;
+    ws.receive({ type: "pong", id: latestPing.id, ts: latestPing.ts });
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+
+    // Silence exceeding RELAY_APP_SILENCE_TIMEOUT_MS (60s) closes automatically without needing watchdog()
+    await vi.advanceTimersByTimeAsync(RELAY_APP_SILENCE_TIMEOUT_MS);
+    expect(ws.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(diagnostics).toContain("ws_silence_timeout");
+    connection.stop();
+  });
+
+  it("closes a socket stuck in CONNECTING after RELAY_CONNECT_TIMEOUT_MS and retries", async () => {
+    const diagnostics: string[] = [];
+    const { connection } = setup(
+      { 9010: "daemon" },
+      { onDiagnostic: (e) => void diagnostics.push(e.type) },
+    );
+    connection.ensureRunning();
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = FakeWebSocket.latest("9010")!;
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+
+    await vi.advanceTimersByTimeAsync(RELAY_CONNECT_TIMEOUT_MS - 1);
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ws.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(diagnostics).toContain("ws_connect_timeout");
+
+    // Retries after backoff
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    connection.stop();
+  });
+
+  it("only resets reconnect backoff after a welcomed connection stays stable for 5s", async () => {
+    const { connection, options } = setup({ 9010: "daemon" });
+    connection.ensureRunning();
+    await vi.advanceTimersByTimeAsync(0);
+    const first = FakeWebSocket.latest("9010")!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await welcome(first, await createDaemonKey());
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalledTimes(1));
+
+    // Flap immediately (< 5s): first retry is 1000ms (attempt 0 -> 1)
+    first.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = FakeWebSocket.latest("9010")!;
+    expect(second).not.toBe(first);
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await welcome(second, await createDaemonKey());
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalledTimes(2));
+
+    // Flap again before 5s: backoff did NOT reset, so it waits 2000ms (not 1000ms)
+    second.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    const third = FakeWebSocket.latest("9010")!;
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    third.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await welcome(third, await createDaemonKey());
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalledTimes(3));
+
+    // Stay healthy >= 5s -> backoff resets to 0 (1000ms retry)
+    await vi.advanceTimersByTimeAsync(5000);
+    third.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances).toHaveLength(4);
+    connection.stop();
+  });
+
+  it("rejects oversized responses exceeding RELAY_MAX_MESSAGE_BYTES without triggering WS 1009 disconnect", async () => {
+    const oversized = "x".repeat(RELAY_MAX_MESSAGE_BYTES + 1024);
+    const diagnostics: string[] = [];
+    const { connection, ws, options } = await connectAndWelcome({
+      onRequest: vi.fn(async () => oversized),
+      onDiagnostic: (e) => void diagnostics.push(e.type),
+    });
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalled());
+
+    ws.receive({
+      type: "request",
+      id: 42,
+      method: "cdp",
+      params: { tabId: 1, method: "Page.captureScreenshot" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+    expect(diagnostics).toContain("ws_frame_oversized");
+    expect(ws.messages("response")).toEqual([
+      {
+        type: "response",
+        id: 42,
+        error: expect.stringMatching(
+          /exceeded the .* relay frame limit.*--offset.*--max/i,
+        ),
+      },
+    ]);
+    connection.stop();
+  });
+
+  it("measures multibyte UTF-8 length accurately without rejecting frames under 32 MiB", async () => {
+    // 11M ASCII chars: length * 3 > 32 MiB (slow-path), yet real UTF-8 byte length is only ~11 MiB
+    const largeAscii = "a".repeat(11 * 1024 * 1024);
+    const { connection, ws, options } = await connectAndWelcome({
+      onRequest: vi.fn(async () => largeAscii),
+    });
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalled());
+
+    ws.receive({
+      type: "request",
+      id: 43,
+      method: "nativeExecuteScript",
+      params: { tabId: 1, code: "() => ''" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const responses = ws.messages("response");
+    expect(responses).toHaveLength(1);
+    expect(responses[0]).toMatchObject({ type: "response", id: 43 });
+    expect((responses[0] as { error?: string }).error).toBeUndefined();
+    expect((responses[0] as { result?: string }).result?.length).toBe(
+      largeAscii.length,
+    );
+    connection.stop();
+  });
+
+  it("sheds high-noise CDP events when ws.bufferedAmount exceeds the backpressure high-water mark while preserving critical events", async () => {
+    const diagnostics: string[] = [];
+    const { connection, ws, options } = await connectAndWelcome({
+      maxBufferedBytes: 1024,
+      onDiagnostic: (e) => void diagnostics.push(e.type),
+    });
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalled());
+
+    ws.bufferedAmount = 2048;
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: {
+        tabId: 1,
+        method: "Network.dataReceived",
+        params: { dataLength: 100 },
+      },
+    });
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: { tabId: 1, method: "Network.resourceChangedPriority", params: {} },
+    });
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: { tabId: 1, method: "Log.entryAdded", params: {} },
+    });
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: { tabId: 1, method: "Runtime.consoleAPICalled", params: {} },
+    });
+    // Structural / ack-required events (including Page.screencastFrame) must NOT be shed
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: {
+        tabId: 1,
+        method: "Page.screencastFrame",
+        params: { sessionId: 1 },
+      },
+    });
+    connection.sendEvent({
+      type: "cdpEvent",
+      data: { tabId: 1, method: "Page.loadEventFired", params: {} },
+    });
+    connection.sendEvent({
+      type: "detached",
+      data: { tabId: 1, reason: "target_closed" },
+    });
+
+    const sentEvents = ws
+      .messages("event")
+      .map((m) =>
+        m.event.type === "cdpEvent" ? m.event.data.method : m.event.type,
+      );
+    expect(sentEvents).toEqual([
+      "Page.screencastFrame",
+      "Page.loadEventFired",
+      "detached",
+    ]);
+    expect(diagnostics).toContain("ws_backpressure_drop");
+    connection.stop();
+  });
+
+  it("detaches a silenced socket immediately even if close() hangs in CLOSING, and skips legacy 9009 polling on healthy watchdog ticks", async () => {
+    const { connection, ws, fetch, options } = await connectAndWelcome();
+    await vi.waitFor(() => expect(options.onWelcome).toHaveBeenCalled());
+    const legacyCallsAfterConnect = fetch.calls.filter(
+      (c) => c.mode === "no-cors",
+    ).length;
+
+    // Healthy watchdog ticks do NOT keep probing legacy port 9009
+    connection.watchdog();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch.calls.filter((c) => c.mode === "no-cors").length).toBe(
+      legacyCallsAfterConnect,
+    );
+
+    // Simulate a stuck half-open socket whose close() does not fire a close event
+    ws.close = () => {
+      ws.readyState = FakeWebSocket.CLOSING;
+    };
+
+    await vi.advanceTimersByTimeAsync(RELAY_APP_SILENCE_TIMEOUT_MS + 10);
+    expect(connection.isWelcomed).toBe(false);
+    expect(options.onDisconnect).toHaveBeenCalledWith("silence-timeout");
+
+    // Reconnection is not blocked by the stuck CLOSING socket
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances.length).toBeGreaterThan(1);
+    connection.stop();
   });
 });

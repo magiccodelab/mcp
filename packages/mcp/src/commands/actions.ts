@@ -3,6 +3,7 @@
  *
  * Pointer actions check actionability themselves (scroll into view, visible, enabled, not covered, by hit-testing the element's center) and then use Playwright's action with `force`, which skips Playwright's own checks (its stability check waits for animation frames). They first make sure Chrome renders the tab (`hiddenTabs.ensureVisible`): mouse input sent to a hidden tab hangs and lands later.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ElementHandle, Locator, Page, Request } from "playwright-core";
 
 import { hiddenTabs } from "@/commands/hidden-tabs";
@@ -48,8 +49,38 @@ export async function resolveOne(
     }
     if (count === 1) return locator;
     if (count > 1) {
+      const previews = await locator
+        .evaluateAll((els) =>
+          els.slice(0, 3).map((el, index) => {
+            const tag = el.tagName.toLowerCase();
+            const id = el.id ? `#${el.id}` : "";
+            const cls =
+              typeof el.className === "string" && el.className.trim()
+                ? `.${el.className.trim().split(/\s+/).slice(0, 2).join(".")}`
+                : "";
+            const rawText = (
+              (el as HTMLElement).innerText ??
+              el.textContent ??
+              ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+            const clipped =
+              rawText.length > 30 ? `${rawText.slice(0, 29)}…` : rawText;
+            const text = clipped ? ` "${clipped}"` : "";
+            return `${index + 1}. <${tag}${id}${cls}>${text}`;
+          }),
+        )
+        .catch(() => [] as string[]);
+      const moreLine =
+        count > previews.length
+          ? `\n  … and ${count - previews.length} more`
+          : "";
+      const previewSuffix = previews.length
+        ? `\nMatches:\n${previews.map((line) => `  ${line}`).join("\n")}${moreLine}`
+        : "";
       throw new StepError(
-        `${target.source} matched ${count} elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`,
+        `${target.source} matched ${count} elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)${previewSuffix}`,
       );
     }
     if (Date.now() >= deadline) {
@@ -62,17 +93,13 @@ export async function resolveOne(
 }
 
 type Actionability =
-  | { ok: true; retargeted: boolean }
+  | { ok: true }
   | { ok: false; reason: "hidden" | "disabled" | "outside" }
   | { ok: false; reason: "covered"; by: string };
 
-/**
- * Scrolls the element into view and hit-tests its center. A visually hidden checkbox, radio or file input is retargeted to its visible label, as users click those
- */
-async function checkActionable(
-  handle: ElementHandle<Element>,
-): Promise<{ state: Actionability; handle: ElementHandle<Element> }> {
-  const labelHandle = await handle.evaluateHandle((el) => {
+/** Finds the visible label of a visually hidden form control, when it has one */
+function findPointerLabel(handle: ElementHandle<Element>) {
+  return handle.evaluateHandle((el) => {
     const input = el as HTMLInputElement;
     const box = el.getBoundingClientRect();
     const hidden =
@@ -85,10 +112,15 @@ async function checkActionable(
         if (label.getBoundingClientRect().width > 0) return label;
       }
     }
-    return el;
+    return null;
   });
-  const target = (labelHandle.asElement() ?? handle) as ElementHandle<Element>;
-  const state = await target.evaluate((el): Actionability => {
+}
+
+/** Scrolls the element into view and hit-tests its center */
+function checkActionable(
+  handle: ElementHandle<Element>,
+): Promise<Actionability> {
+  return handle.evaluate((el): Actionability => {
     const view = el.ownerDocument!.defaultView ?? window;
     let box = el.getBoundingClientRect();
     if (
@@ -133,12 +165,12 @@ async function checkActionable(
       }
       return false;
     };
-    if (!hit || within(hit)) return { ok: true, retargeted: false };
+    if (!hit || within(hit)) return { ok: true };
     // A label for the element, e.g. a styled checkbox, receives the click for it
     if ((el as HTMLInputElement).labels) {
       for (const label of (el as HTMLInputElement).labels ?? []) {
         if (label === hit || label.contains(hit)) {
-          return { ok: true, retargeted: false };
+          return { ok: true };
         }
       }
     }
@@ -152,46 +184,87 @@ async function checkActionable(
     };
     return { ok: false, reason: "covered", by: describe(hit) };
   });
-  if (state.ok && target !== handle) state.retargeted = true;
-  return { state, handle: target };
 }
 
-export type PointerTarget = { handle: ElementHandle; x: number; y: number };
+type PointerPoint = { x: number; y: number };
+export type PointerTarget = PointerPoint & { handle: ElementHandle };
+export type PointerOptions = {
+  /** Skip visibility, disabled, and hit-test coverage checks before acting */
+  force?: boolean;
+};
 
-/** Waits until the element can take pointer input, and returns the point to use (main frame coordinates) */
-export async function preparePointer(
+/** Keeps element handles alive only while finding and acting on the pointer target */
+export async function withPointer<T>(
   locator: Locator,
   source: string,
-): Promise<PointerTarget> {
+  action: (point: PointerTarget) => Promise<T>,
+  options: PointerOptions = {},
+): Promise<T> {
   const handle = (await locator.elementHandle({
     timeout: FIND_TIMEOUT_MS,
   })) as ElementHandle<Element> | null;
   if (!handle) throw new StepError(`Nothing matches ${source}`);
-  const deadline = Date.now() + ACTIONABLE_TIMEOUT_MS;
-  for (;;) {
-    const { state, handle: target } = await checkActionable(handle);
-    if (state.ok) {
-      const box = await target.boundingBox();
-      if (box) {
-        return {
-          handle: target,
-          x: box.x + box.width / 2,
-          y: box.y + box.height / 2,
-        };
-      }
-    } else if (Date.now() >= deadline) {
-      if (state.reason === "covered") {
-        throw new StepError(
-          `${source} is covered by \`${state.by}\`. Close or dismiss it first`,
-        );
-      }
-      throw new StepError(
-        state.reason === "disabled"
-          ? `${source} is disabled`
-          : `${source} isn't visible`,
-      );
+  if (options.force) {
+    const label = await findPointerLabel(handle).catch(() => null);
+    try {
+      const target = label?.asElement() ?? handle;
+      await target
+        .evaluate((el) =>
+          el.scrollIntoView({
+            block: "center",
+            inline: "center",
+            behavior: "instant",
+          }),
+        )
+        .catch(() => {});
+      const box = await target.boundingBox().catch(() => null);
+      return await action({
+        handle: target,
+        x: box ? box.x + box.width / 2 : 0,
+        y: box ? box.y + box.height / 2 : 0,
+      });
+    } finally {
+      await label?.dispose().catch(() => {});
+      await handle.dispose().catch(() => {});
     }
-    await sleep(100);
+  }
+  const deadline = Date.now() + ACTIONABLE_TIMEOUT_MS;
+  try {
+    for (;;) {
+      const label = await findPointerLabel(handle);
+      try {
+        const target = label.asElement() ?? handle;
+        const state = await checkActionable(target);
+        if (state.ok) {
+          const box = await target.boundingBox();
+          if (box) {
+            return await action({
+              handle: target,
+              x: box.x + box.width / 2,
+              y: box.y + box.height / 2,
+            });
+          }
+        }
+        if (Date.now() >= deadline) {
+          if (!state.ok && state.reason === "covered") {
+            throw new StepError(
+              `${source} is covered by \`${state.by}\`. Close or dismiss it first (try \`press Escape\`, scroll it into view, or retry with \`click --force\`)`,
+            );
+          }
+          throw new StepError(
+            !state.ok && state.reason === "disabled"
+              ? `${source} is disabled`
+              : `${source} isn't visible`,
+          );
+        }
+      } finally {
+        await label.dispose().catch(() => {});
+      }
+      await sleep(100);
+    }
+  } finally {
+    // The pointer action may have replaced the frame and already released its handles.
+    await handle.dispose().catch(() => {});
   }
 }
 
@@ -221,7 +294,7 @@ export async function hover(page: Page, target: PointerTarget) {
   await target.handle.hover({ force: true, timeout: ACTION_TIMEOUT_MS });
 }
 
-export async function drag(page: Page, from: PointerTarget, to: PointerTarget) {
+export async function drag(page: Page, from: PointerPoint, to: PointerPoint) {
   await hiddenTabs.ensureVisible(page);
   await moveCursor(page, from.x, from.y);
   await page.mouse.move(from.x, from.y);
@@ -233,10 +306,44 @@ export async function drag(page: Page, from: PointerTarget, to: PointerTarget) {
 
 // --- Cursor overlay ---
 
+const cursorVisibilityStorage = new AsyncLocalStorage<{
+  hideCursor: boolean;
+}>();
+
 /**
- * Shows where the agent acts, unlike the user's own cursor (a small black arrow): a large blue arrow with a glow and a "Browser MCP" label, gliding to each point in about 300 ms. It's `aria-hidden` (out of snapshots), `pointer-events: none` (out of hit-testing) and lives on `<html>`, outside `body`
+ * Whether the `<browsermcp-cursor>` DOM overlay should be suppressed for the current execution context.
+ * Defaults to hidden (`true`) for stealth / zero DOM fingerprint; enable explicitly via
+ * `BROWSERMCP_SHOW_CURSOR=1` or `runWithCursorVisibility(true, ...)`.
+ */
+export function isCursorHidden(env: NodeJS.ProcessEnv = process.env): boolean {
+  const store = cursorVisibilityStorage.getStore();
+  if (store !== undefined) {
+    return store.hideCursor;
+  }
+  const hideFlag = env.BROWSERMCP_HIDE_CURSOR?.trim().toLowerCase();
+  if (hideFlag === "1" || hideFlag === "true" || hideFlag === "yes") {
+    return true;
+  }
+  const showFlag = env.BROWSERMCP_SHOW_CURSOR?.trim().toLowerCase();
+  if (showFlag === "1" || showFlag === "true" || showFlag === "yes") {
+    return false;
+  }
+  return true;
+}
+
+/** Runs `fn` with explicit cursor overlay visibility (`showCursor: false` suppresses all `<browsermcp-cursor>` DOM injection) */
+export function runWithCursorVisibility<T>(
+  showCursor: boolean,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return cursorVisibilityStorage.run({ hideCursor: !showCursor }, fn);
+}
+
+/**
+ * Shows where the agent acts, unlike the user's own cursor (a small black arrow): a large blue arrow with a glow and a "Browser MCP" label, gliding to each point in about 300 ms. It's `aria-hidden` (out of snapshots), `pointer-events: none` (out of hit-testing) and lives on `<html>`, outside `body`. Off by default for zero DOM footprint; enabled only when `showCursor: true` or `BROWSERMCP_SHOW_CURSOR=1`.
  */
 export async function moveCursor(page: Page, x: number, y: number) {
+  if (isCursorHidden()) return;
   await page
     .evaluate(
       ([x, y]) => {
@@ -266,6 +373,7 @@ export async function moveCursor(page: Page, x: number, y: number) {
 }
 
 export async function setCursorHidden(page: Page, hidden: boolean) {
+  if (isCursorHidden()) return;
   await page
     .evaluate((hidden) => {
       const host = document.getElementById("__browsermcp_cursor");
