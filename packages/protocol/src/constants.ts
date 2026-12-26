@@ -23,16 +23,40 @@ export function isValidRelayPort(port: number): boolean {
 export const LEGACY_SERVER_MESSAGE =
   "Browser MCP's extension is now 2.0. Update the MCP server: use @browsermcp/mcp@latest in your AI app's MCP config and restart the app";
 
-/** What tool calls answer while no 2.0 extension is connected (none, or a 1.x one, which only dials 9009) */
+/** What tool calls answer while no extension is connected */
 export const NO_EXTENSION_MESSAGE =
-  "No browser is connected. Install the Browser MCP extension, or update it to 2.0: open chrome://extensions, turn on Developer mode and click Update";
+  "No browser is connected. Open Chrome with the Browser MCP extension enabled, or reload it in chrome://extensions";
 
 /** No browser is connected, but one disconnected a moment ago and comes back by itself */
 export const RECONNECTING_MESSAGE =
   "The browser is reconnecting to Browser MCP. Try again in a moment";
 
-/** How many browsers (profiles) a daemon connects at once. One more is refused with `RelayCloseCode.anotherBrowser` */
-export const MAX_BROWSERS = 8;
+/** Default max browsers (profiles) a daemon connects at once. Override with `BROWSERMCP_MAX_BROWSERS` (1–64). One more is refused with `RelayCloseCode.anotherBrowser` */
+export const MAX_BROWSERS = 16;
+export const MIN_BROWSERS = 1;
+export const MAX_BROWSERS_LIMIT = 64;
+
+/** Resolves the max concurrent browser instances from `BROWSERMCP_MAX_BROWSERS`, clamped to 1–64 (default: `MAX_BROWSERS`) */
+export function resolveMaxBrowsers(
+  env?: Record<string, string | undefined>,
+): number {
+  const source =
+    env ??
+    (
+      globalThis as {
+        process?: { env?: Record<string, string | undefined> };
+      }
+    ).process?.env;
+  const raw = source?.BROWSERMCP_MAX_BROWSERS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return MAX_BROWSERS;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) {
+    return MAX_BROWSERS;
+  }
+  return Math.max(MIN_BROWSERS, Math.min(MAX_BROWSERS_LIMIT, parsed));
+}
 
 /** Names the product in `/browsermcp/status`, so the extension doesn't mistake another program on the port for the daemon */
 export const RELAY_PRODUCT = "browsermcp";
@@ -101,6 +125,12 @@ export const DIAGNOSTICS_CAPABILITY = "diagnostics" as const;
 export const BG_PROTECT_CAPABILITY = "bgProtect" as const;
 /** Capability announced when the extension and daemon support global unique default browser instance sync */
 export const DEFAULT_INSTANCE_CAPABILITY = "defaultInstance" as const;
+/** Capability announced when the extension supports zero-CDP native window & tab-group RPCs (`nativeListWindows`, `nativeCreateWindow`, etc.) */
+export const WINDOW_OPS_CAPABILITY = "windowOps" as const;
+/** Capability announced when both sides support in-flight request cancellation frames (`{ type: "cancel", id }`) */
+export const CANCEL_CAPABILITY = "cancel" as const;
+/** Capability announced when extension response frames carry structured `errorCode` / `retryable` / `retryAfterMs` fields */
+export const STRUCTURED_ERRORS_CAPABILITY = "structuredErrors" as const;
 
 /** Default cleanup action when a task session ends or is idle-reclaimed */
 export const DEFAULT_CLEANUP_ACTION = "close-ai-tabs" as const;

@@ -12,7 +12,8 @@
     "format": "oxfmt --check",
     "format:fix": "oxfmt",
     "version:bump": "node scripts/bump-version.mjs",
-    "install:cli": "pnpm --filter @browsermcp/mcp build && node scripts/install-cli.mjs"
+    "install:cli": "pnpm --filter @browsermcp/mcp build && node scripts/install-cli.mjs",
+    "rebuild:all": "pnpm build && node scripts/install-cli.mjs"
   },
   "devDependencies": {
     "oxfmt": "^0.77.0",

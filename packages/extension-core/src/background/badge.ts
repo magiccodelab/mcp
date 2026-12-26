@@ -12,6 +12,8 @@ export type BadgeState = {
   legacyServer: boolean;
   /** How many tabs the debugger is attached to */
   attachedCount: number;
+  /** Active zero-CDP native operations or armed capture tabs (keeps toolbar badge informative in zero-CDP mode) */
+  activeNativeCount?: number;
   /** The color of the task session that acted last */
   color: TabGroupColor | null;
 };
@@ -23,8 +25,14 @@ export function getBadge(state: BadgeState): { text: string; color: string } {
   if (state.legacyServer) {
     return { text: "!", color: ATTENTION_COLOR };
   }
+  const activeNative = state.activeNativeCount ?? 0;
   return {
-    text: state.attachedCount > 0 ? String(state.attachedCount) : "",
+    text:
+      state.attachedCount > 0
+        ? String(state.attachedCount)
+        : activeNative > 0
+          ? String(activeNative)
+          : "",
     color: TAB_GROUP_HEX[state.color ?? "grey"],
   };
 }

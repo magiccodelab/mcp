@@ -159,10 +159,23 @@ export type ConnectionStatus =
 /** A tab inside an active task session, for the popup */
 export type BrowserControlTab = {
   tabId: number;
+  windowId?: number;
   title: string;
   url: string;
   attached: boolean;
   origin: TabOrigin;
+  active?: boolean;
+  frozen?: boolean;
+  discarded?: boolean;
+  netCaptureArmed?: boolean;
+};
+
+/** Compact connection health summary displayed in Popup Settings */
+export type BrowserControlDiagnosticsSummary = {
+  reconnectCount: number;
+  lastDisconnectReason: string | null;
+  wsConnectedAt: number | null;
+  swStartedAt: number;
 };
 
 /** An isolated AI task session using the browser, with its tabs, for the popup */
@@ -192,6 +205,12 @@ export type BrowserControlView = {
   cleanupPolicy: CleanupPolicy;
   /** Global unique default browser instance state synced from the daemon, or null when disconnected/unknown */
   defaultInstance?: DefaultInstanceState | null;
+  /** Number of normal browser windows visible in this profile */
+  windowCount?: number;
+  /** Total managed tabs across active task sessions */
+  managedTabCount?: number;
+  /** Lightweight connection health summary for Settings */
+  diagnosticsSummary?: BrowserControlDiagnosticsSummary;
   sessions: BrowserControlSession[];
 };
 

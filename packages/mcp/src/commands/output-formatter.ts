@@ -27,6 +27,9 @@ export type ExecutedStep = {
   printed: string[];
   notes: string[];
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  recoveryHint?: string;
   savedPath?: string;
   bytes?: number;
   truncated?: boolean;
@@ -52,6 +55,9 @@ export type RunOutcome = {
   stoppedBy?: string | null;
   /** Pre-flight or connection-level error (when steps did not execute) */
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  recoveryHint?: string;
   /** Line index / step index whose `→ url` note duplicates the Page trailer */
   urlNote?: { stepIndex: number; note: string; url: string } | null;
 };
@@ -167,6 +173,9 @@ export function formatCliResult(outcome: RunOutcome): CliRunResult {
       ...(output !== undefined ? { output } : {}),
       ...(s.notes.length ? { notes: s.notes } : {}),
       ...(s.error !== undefined ? { error: s.error } : {}),
+      ...(s.errorCode !== undefined ? { errorCode: s.errorCode } : {}),
+      ...(s.retryable !== undefined ? { retryable: s.retryable } : {}),
+      ...(s.recoveryHint !== undefined ? { recoveryHint: s.recoveryHint } : {}),
       ...(s.savedPath !== undefined ? { savedPath: s.savedPath } : {}),
       ...(s.bytes !== undefined ? { bytes: s.bytes } : {}),
       ...(s.truncated !== undefined ? { truncated: s.truncated } : {}),
@@ -175,7 +184,11 @@ export function formatCliResult(outcome: RunOutcome): CliRunResult {
     };
   });
 
-  const firstError = outcome.error ?? outcome.steps.find((s) => !s.ok)?.error;
+  const firstFailed = outcome.steps.find((s) => !s.ok);
+  const firstError = outcome.error ?? firstFailed?.error;
+  const errorCode = outcome.errorCode ?? firstFailed?.errorCode;
+  const retryable = outcome.retryable ?? firstFailed?.retryable;
+  const recoveryHint = outcome.recoveryHint ?? firstFailed?.recoveryHint;
 
   return {
     ok: outcome.ok,
@@ -190,6 +203,9 @@ export function formatCliResult(outcome: RunOutcome): CliRunResult {
     ...(outcome.pausedNotice ? { pausedNotice: outcome.pausedNotice } : {}),
     ...(outcome.images.length ? { images: outcome.images } : {}),
     ...(firstError !== undefined ? { error: firstError } : {}),
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(retryable !== undefined ? { retryable } : {}),
+    ...(recoveryHint !== undefined ? { recoveryHint } : {}),
     exitCode: outcome.exitCode,
   };
 }
@@ -200,6 +216,7 @@ export function errorOutcome(
   exitCode: 1 | 2,
   instanceId?: string,
   steps: ExecutedStep[] = [],
+  meta?: { errorCode?: string; retryable?: boolean; recoveryHint?: string },
 ): RunOutcome {
   return {
     ok: false,
@@ -213,6 +230,9 @@ export function errorOutcome(
     pausedNotice: null,
     images: [],
     error,
+    ...(meta?.errorCode ? { errorCode: meta.errorCode } : {}),
+    ...(meta?.retryable !== undefined ? { retryable: meta.retryable } : {}),
+    ...(meta?.recoveryHint ? { recoveryHint: meta.recoveryHint } : {}),
   };
 }
 

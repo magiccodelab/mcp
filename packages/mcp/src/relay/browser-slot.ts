@@ -8,6 +8,8 @@ import {
 import type {
   CleanupPolicy,
   ExposedTab,
+  ExposedTabGroup,
+  ExposedWindow,
   RelayCapability,
 } from "@browsermcp/protocol";
 
@@ -60,6 +62,10 @@ export class BrowserSlot {
   userLabel: string | undefined;
   lastFocusedAt: number | undefined;
   connectedAt = 0;
+  /** Number of reconnects observed for this slot (excluding the initial connect) */
+  reconnectCount = 0;
+  /** Session IDs recently observed in this browser's tab groups (retained while offline to prevent `task-N` collisions) */
+  readonly knownSessionIds = new Set<string>();
   /** When it last disconnected, so calls wait briefly for it to come back */
   disconnectedAt = 0;
   /** Its tabs' public IDs (the backend's), by Chrome tab ID */
@@ -96,6 +102,16 @@ export class BrowserSlot {
   /** The tabs the extension reports (none while it's away) */
   tabs(): ExposedTab[] {
     return this.connection?.state.tabs ?? [];
+  }
+
+  /** Normal windows the extension reports (empty while away or on extensions without `windowOps`) */
+  windows(): ExposedWindow[] {
+    return this.connection?.state.windows ?? [];
+  }
+
+  /** Chrome tab groups the extension reports (empty while away or on extensions without `windowOps`) */
+  groups(): ExposedTabGroup[] {
+    return this.connection?.state.groups ?? [];
   }
 
   /** Persistent instance ID when known, otherwise the internal slot ID (`b1`, `b2`, ...) for legacy extensions */
@@ -154,7 +170,7 @@ export class BrowserSlot {
     if (!this.browserPromise) {
       return;
     }
-    if (this.bridge.claimedTabs().length > 0 || this.pageWaiters.size > 0) {
+    if (this.bridge.hasActiveOrPendingClaims() || this.pageWaiters.size > 0) {
       return;
     }
     const idleMs =
@@ -166,7 +182,7 @@ export class BrowserSlot {
       this.idleBrowserTimer = undefined;
       if (
         this.browserPromise &&
-        this.bridge.claimedTabs().length === 0 &&
+        !this.bridge.hasActiveOrPendingClaims() &&
         this.pageWaiters.size === 0
       ) {
         this.options.log(

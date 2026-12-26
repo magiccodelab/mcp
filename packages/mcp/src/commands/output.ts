@@ -11,8 +11,131 @@ export const FILE_OUTPUT_CAP = 30_000_000;
 /** Images per response (screenshots); more are left out with a note */
 export const MAX_IMAGES = 3;
 
+export type StepErrorOptions = {
+  code?: string;
+  retryable?: boolean;
+  recoveryHint?: string;
+};
+
 /** An error whose message is meant for the model as is */
-export class StepError extends Error {}
+export class StepError extends Error {
+  readonly code?: string;
+  readonly retryable?: boolean;
+  readonly recoveryHint?: string;
+
+  constructor(message: string, options?: StepErrorOptions) {
+    super(message);
+    this.code = options?.code;
+    this.retryable = options?.retryable;
+    this.recoveryHint = options?.recoveryHint;
+  }
+}
+
+export type StructuredErrorInfo = {
+  errorCode?: string;
+  retryable?: boolean;
+  recoveryHint?: string;
+};
+
+/** Extracts or infers structured error metadata for CLI `--json` and recovery hints */
+export function classifyStepError(
+  error: unknown,
+  message?: string,
+): StructuredErrorInfo {
+  const obj =
+    typeof error === "object" && error !== null
+      ? (error as {
+          code?: unknown;
+          errorCode?: unknown;
+          retryable?: unknown;
+          recoveryHint?: unknown;
+        })
+      : undefined;
+  const explicitCode =
+    typeof obj?.errorCode === "string"
+      ? obj.errorCode
+      : typeof obj?.code === "string"
+        ? obj.code
+        : undefined;
+  const explicitRetryable =
+    typeof obj?.retryable === "boolean" ? obj.retryable : undefined;
+  const explicitHint =
+    typeof obj?.recoveryHint === "string" ? obj.recoveryHint : undefined;
+
+  if (explicitCode !== undefined) {
+    return {
+      errorCode: explicitCode,
+      ...(explicitRetryable !== undefined
+        ? { retryable: explicitRetryable }
+        : {}),
+      ...(explicitHint ? { recoveryHint: explicitHint } : {}),
+    };
+  }
+
+  const msg =
+    message ?? (error instanceof Error ? error.message : String(error));
+  if (/Timed out after|timed out/i.test(msg)) {
+    return {
+      errorCode: "TIMEOUT",
+      retryable: true,
+      recoveryHint: "Retry with a higher --timeout <ms> or check page state",
+    };
+  }
+  if (/paused Browser MCP|Click Resume/i.test(msg)) {
+    return {
+      errorCode: "PAUSED",
+      retryable: true,
+      recoveryHint: "Ask the user to click Resume in the extension popup",
+    };
+  }
+  if (/Waiting for Allow|click Allow/i.test(msg)) {
+    return {
+      errorCode: "NOT_PAIRED",
+      retryable: true,
+      recoveryHint: "Ask the user to click Allow in the extension popup",
+    };
+  }
+  if (/No Browser MCP extension|no browser connected|disconnected/i.test(msg)) {
+    return {
+      errorCode: "BROWSER_DISCONNECTED",
+      retryable: true,
+      recoveryHint: "Check Chrome extension status or run `browsermcp doctor`",
+    };
+  }
+  if (/There's no tab|tab closed|was released/i.test(msg)) {
+    return {
+      errorCode: "TAB_NOT_FOUND",
+      retryable: false,
+      recoveryHint: "Run `tab list` and `tab select <id>`, or `goto <url>`",
+    };
+  }
+  if (/Execution context was destroyed|Cannot find context/i.test(msg)) {
+    return {
+      errorCode: "EXECUTION_CONTEXT_DESTROYED",
+      retryable: true,
+      recoveryHint: "Wait for navigation (`wait --load`) and retry",
+    };
+  }
+  if (/Tabs cannot be edited right now|dragging a tab/i.test(msg)) {
+    return {
+      errorCode: "TRANSIENT_CHROME_LOCK",
+      retryable: true,
+      recoveryHint: "Chrome is briefly busy; retry in a moment",
+    };
+  }
+  if (
+    /requires Chrome debugger \(CDP\)|disabled in strict `native` mode/i.test(
+      msg,
+    )
+  ) {
+    return {
+      errorCode: "CDP_REQUIRED",
+      retryable: false,
+      recoveryHint: "Switch to `--mode auto` or `--mode debugger`",
+    };
+  }
+  return {};
+}
 
 export type CapResult = {
   text: string;

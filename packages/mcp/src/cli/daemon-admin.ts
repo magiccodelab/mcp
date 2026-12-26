@@ -285,6 +285,10 @@ export function formatDaemonStatusList(entries: DaemonStatusEntry[]): string {
       const ver = entry.version ? `version=${entry.version}` : "version=?";
       const proto =
         entry.protocol !== null ? `protocol=${entry.protocol}` : "protocol=?";
+      const instancesHint =
+        entry.running && typeof entry.connectedInstances === "number"
+          ? `  instances=${entry.connectedInstances}`
+          : "";
       const upgrade = entry.needsUpgrade
         ? "  [needsUpgrade]"
         : entry.versionMismatch
@@ -307,7 +311,7 @@ export function formatDaemonStatusList(entries: DaemonStatusEntry[]): string {
         const fb = entry.resolvedDefault;
         defaultHint = `  default=${fb.instanceId}${fb.name ? ` (${fb.name})` : ""} [auto]`;
       }
-      return `  port ${entry.port}  ${state}  ${pid}  ${ver}  ${proto}${defaultHint}${upgrade}`;
+      return `  port ${entry.port}  ${state}  ${pid}  ${ver}  ${proto}${instancesHint}${defaultHint}${upgrade}`;
     })
     .join("\n");
 }

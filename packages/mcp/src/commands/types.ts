@@ -12,9 +12,13 @@ import type {
   DefaultInstanceRecord,
   NativeCaptureVisibleTabParams,
   NativeCaptureVisibleTabResult,
+  NativeCapturedNetworkEntry,
   NativeInteractAction,
+  NativeNetCaptureConfig,
   NativeScriptWorld,
   NativeTabSummary,
+  NativeWaitUntil,
+  NativeWindowSummary,
   SessionIO,
   SessionMode,
   SessionSummary,
@@ -38,6 +42,8 @@ export interface NativeContext {
   readonly available: boolean;
   /** Whether the target browser supports zero-CDP viewport capture (`nativeCapture`) */
   readonly captureAvailable: boolean;
+  /** Whether the target browser supports zero-CDP window/group ops (`windowOps`) */
+  readonly windowOpsAvailable?: boolean;
   /** Whether this step should prefer zero-CDP native ops (`mode !== "debugger"`) */
   readonly preferred: boolean;
   /** Whether this step forbids escalating to `chrome.debugger` (`mode === "native"`) */
@@ -48,6 +54,7 @@ export interface NativeContext {
   ensureTabForGoto(
     url: string,
     timeoutMs?: number,
+    waitUntil?: NativeWaitUntil,
   ): Promise<{
     tabId: number;
     created: boolean;
@@ -58,12 +65,17 @@ export interface NativeContext {
     tabId: number,
     url: string,
     timeoutMs?: number,
+    waitUntil?: NativeWaitUntil,
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
   reload(
     tabId: number,
     timeoutMs?: number,
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
   getTab(tabId: number): Promise<NativeTabSummary>;
+  activateTab?(
+    tabId: number,
+    options?: { focusWindow?: boolean },
+  ): Promise<{ tab: NativeTabSummary }>;
   executeScript(
     tabId: number,
     options: {
@@ -82,6 +94,18 @@ export interface NativeContext {
     },
   ): Promise<{ value: unknown }>;
   wait(tabId: number, options: NativeWaitOptions): Promise<NativeWaitResult>;
+  netArm?(
+    tabId: number,
+    config: NativeNetCaptureConfig,
+  ): Promise<{ armed: boolean; tabId: number }>;
+  netRead?(
+    tabId: number,
+    options?: { pattern?: string; sinceIndex?: number; consume?: boolean },
+  ): Promise<{ entries: NativeCapturedNetworkEntry[]; total: number }>;
+  netClear?(
+    tabId: number,
+    options?: { disarm?: boolean },
+  ): Promise<{ cleared: number; disarmed: boolean }>;
   captureVisibleTab(
     tabId: number,
     options?: Omit<NativeCaptureVisibleTabParams, "tabId">,
@@ -129,6 +153,10 @@ export interface StepContext {
   tab(): Promise<TabState>;
   /** The current tab's ID, or null */
   currentTabId(): number | null;
+  /** Whether the target tab is currently known to be the active tab in its window */
+  isTabActive?(): boolean;
+  /** Whether a CDP Page/TabState is already attached for the target tab */
+  isCdpAttached?(): boolean;
   /** For `goto`: the current tab's page, or a new tab of the agent's own */
   pageForGoto(): Promise<Page>;
   /** The engine's own CDP session on the current tab (screenshots) */
@@ -136,13 +164,42 @@ export interface StepContext {
   /** The agent's `cdp` session on the current tab */
   agentCdp(): Promise<NonNullable<TabState["cdp"]>>;
   tabs: {
-    list(): Promise<string>;
+    list(filters?: {
+      instance?: string;
+      windowId?: number;
+      sessionId?: string;
+      yoursOnly?: boolean;
+    }): Promise<string>;
     /** Opens a tab of the agent's own, in `instance` (an ID or label) or where the session's new tabs open */
-    create(url?: string, instance?: string): Promise<number>;
+    create(
+      url?: string,
+      instance?: string,
+      options?: { windowId?: number; newWindow?: boolean; active?: boolean },
+    ): Promise<number>;
     /** The label of the tab's browser while several browsers are connected, else undefined */
     browserOf(tabId: number): string | undefined;
     select(tabId: number): Promise<void>;
+    activate?(
+      tabId: number,
+      options?: { focusWindow?: boolean },
+    ): Promise<void>;
     close(tabId?: number): Promise<void>;
+    closeAllAi?(): Promise<{ closedTabIds: number[] }>;
+  };
+  /** Browser window management (`windowOps`) */
+  windows?: {
+    list(options?: { instance?: string }): Promise<string>;
+    create(options?: {
+      url?: string;
+      instance?: string;
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized";
+    }): Promise<{ window: NativeWindowSummary; tab?: NativeTabSummary }>;
+    focus(windowId: number, options?: { instance?: string }): Promise<void>;
+    close(
+      windowId: number,
+      options?: { instance?: string; forceAiOnly?: boolean },
+    ): Promise<{ closed: boolean; closedTabIds?: number[] }>;
   };
   /** The connected browser instances (Chrome profiles) */
   instances: {
@@ -157,6 +214,7 @@ export interface StepContext {
   sessions: {
     list(): SessionSummary[];
     current(): SessionSummary;
+    gc?(): Promise<{ closedTabIds: number[]; closedWindowIds: number[] }>;
   };
 }
 

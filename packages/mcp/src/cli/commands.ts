@@ -71,8 +71,12 @@ export type CliDeps = {
 };
 
 const MIN_CLI_RPC_TIMEOUT_MS = 120_000;
+const MAX_CLI_RPC_TIMEOUT_MS = 320_000;
 const CLI_RPC_TIMEOUT_BUFFER_MS = 20_000;
 const IMPLICIT_SCREENSHOT_TIMEOUT_MS = 90_000;
+const IMPLICIT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+const IMPLICIT_NAVIGATION_TIMEOUT_MS = 45_000;
+const IMPLICIT_DEFAULT_STEP_TIMEOUT_MS = 30_000;
 
 /**
  * Strips single- and double-quoted segments from a DSL command line so regex scans
@@ -106,7 +110,21 @@ function stripQuotedSegments(line: string): string {
  * (and implicit screenshot budgets), always at least `Math.max(120_000, cmdTimeout + 20_000)`
  * so long tiled screenshots and heavy DOM exports never get cut off prematurely by the CLI socket.
  */
-export function computeCliRpcTimeoutMs(input: CommandInput): number {
+export function computeCliRpcTimeoutMs(
+  input: CommandInput,
+  options?: { parallel?: boolean; concurrency?: number },
+): number {
+  const defaultBudgetForCmd = (cmd: string | undefined): number => {
+    if (cmd === "screenshot") return IMPLICIT_SCREENSHOT_TIMEOUT_MS;
+    if (cmd === "pdf" || cmd === "download") {
+      return IMPLICIT_PDF_DOWNLOAD_TIMEOUT_MS;
+    }
+    if (cmd === "goto" || cmd === "tab" || cmd === "window") {
+      return IMPLICIT_NAVIGATION_TIMEOUT_MS;
+    }
+    return IMPLICIT_DEFAULT_STEP_TIMEOUT_MS;
+  };
+
   const stepTimeoutFromArgv = (argv: string[]): number => {
     let explicit = 0;
     for (let i = 0; i < argv.length; i++) {
@@ -125,13 +143,12 @@ export function computeCliRpcTimeoutMs(input: CommandInput): number {
     if (explicit > 0) {
       return explicit;
     }
-    if (argv[0] === "screenshot") {
-      return IMPLICIT_SCREENSHOT_TIMEOUT_MS;
-    }
-    return 0;
+    return defaultBudgetForCmd(argv[0]);
   };
 
   const stepTimeoutFromLine = (line: string): number => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) return 0;
     const unquoted = stripQuotedSegments(line);
     const beforeDoubleDash = unquoted.split(/\s--\s/, 1)[0] ?? unquoted;
     let explicit = 0;
@@ -143,37 +160,47 @@ export function computeCliRpcTimeoutMs(input: CommandInput): number {
     if (explicit > 0) {
       return explicit;
     }
-    const trimmed = line.trim();
-    if (trimmed === "screenshot" || trimmed.startsWith("screenshot ")) {
-      return IMPLICIT_SCREENSHOT_TIMEOUT_MS;
-    }
-    return 0;
+    const firstWord = trimmed.split(/\s/, 1)[0];
+    return defaultBudgetForCmd(firstWord);
   };
 
-  let cmdTimeout = 0;
+  const stepBudgets: number[] = [];
   if (input.kind === "argv") {
-    cmdTimeout = stepTimeoutFromArgv(input.argv);
+    stepBudgets.push(stepTimeoutFromArgv(input.argv));
   } else if (input.kind === "lines") {
     const lines = Array.isArray(input.input)
       ? input.input
       : input.input.split(/\r?\n/);
     for (const line of lines) {
-      cmdTimeout += stepTimeoutFromLine(line);
+      const b = stepTimeoutFromLine(line);
+      if (b > 0) stepBudgets.push(b);
     }
   } else {
     for (const step of input.steps) {
-      cmdTimeout +=
-        step.kind === "argv"
-          ? stepTimeoutFromArgv(step.argv)
-          : step.input
-              .split(/\r?\n/)
-              .reduce((sum, line) => sum + stepTimeoutFromLine(line), 0);
+      if (step.kind === "argv") {
+        stepBudgets.push(stepTimeoutFromArgv(step.argv));
+      } else {
+        for (const line of step.input.split(/\r?\n/)) {
+          const b = stepTimeoutFromLine(line);
+          if (b > 0) stepBudgets.push(b);
+        }
+      }
     }
   }
 
-  return Math.max(
-    MIN_CLI_RPC_TIMEOUT_MS,
-    cmdTimeout + CLI_RPC_TIMEOUT_BUFFER_MS,
+  let cmdTimeout: number;
+  if (options?.parallel && stepBudgets.length > 1) {
+    const conc = Math.max(1, options.concurrency ?? 4);
+    const sum = stepBudgets.reduce((a, b) => a + b, 0);
+    const maxOne = Math.max(...stepBudgets);
+    cmdTimeout = Math.max(maxOne, Math.ceil(sum / conc));
+  } else {
+    cmdTimeout = stepBudgets.reduce((a, b) => a + b, 0);
+  }
+
+  return Math.min(
+    MAX_CLI_RPC_TIMEOUT_MS,
+    Math.max(MIN_CLI_RPC_TIMEOUT_MS, cmdTimeout + CLI_RPC_TIMEOUT_BUFFER_MS),
   );
 }
 
@@ -220,14 +247,71 @@ async function runSessionCommand(
   );
   try {
     if (subcommand === "new") {
-      if (args.length > 1) {
-        throw new CliUsageError("Usage: browsermcp session new [<id>]");
+      let name: string | undefined;
+      let groupColor: string | undefined;
+      let windowId: number | undefined = options.windowId;
+      let newWindow = false;
+      let isolation: "tab-group" | "window" | undefined;
+      const positional: string[] = [];
+
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (arg === "--name") {
+          const val = args[++i];
+          if (!val?.trim()) throw new CliUsageError("--name requires a value");
+          name = val.trim();
+        } else if (arg === "--color") {
+          const val = args[++i];
+          if (!val?.trim()) throw new CliUsageError("--color requires a value");
+          groupColor = val.trim();
+        } else if (arg === "--new-window") {
+          newWindow = true;
+        } else if (arg === "--window") {
+          const val = args[++i];
+          if (!val?.trim())
+            throw new CliUsageError("--window requires a value");
+          if (val.trim() === "new") {
+            newWindow = true;
+          } else if (/^\d+$/.test(val.trim()) && Number(val.trim()) > 0) {
+            windowId = Number(val.trim());
+          } else {
+            throw new CliUsageError(
+              "--window takes a positive window ID or `new`",
+            );
+          }
+        } else if (arg === "--isolation") {
+          const val = args[++i]?.trim();
+          if (val !== "tab-group" && val !== "window") {
+            throw new CliUsageError(
+              "--isolation takes `tab-group` or `window`",
+            );
+          }
+          isolation = val;
+        } else if (arg.startsWith("-")) {
+          throw new CliUsageError(`Unknown flag for session new: ${arg}`);
+        } else {
+          positional.push(arg);
+        }
+      }
+      if (positional.length > 1) {
+        throw new CliUsageError(
+          "Usage: browsermcp session new [<id>] [--name <label>] [--color <color>] [--window <id|new>] [--isolation tab-group|window]",
+        );
+      }
+      if (newWindow && !isolation) {
+        isolation = "window";
       }
       const explicitId =
-        args[0] ?? (options.sessionExplicit ? options.sessionId : undefined);
+        positional[0] ??
+        (options.sessionExplicit ? options.sessionId : undefined);
       const summary = await client.request("session/new", {
         ...(explicitId ? { id: explicitId } : {}),
+        ...(name ? { name } : {}),
+        ...(groupColor ? { groupColor } : {}),
         ...(options.instanceId ? { instanceId: options.instanceId } : {}),
+        ...(windowId !== undefined ? { windowId } : {}),
+        ...(newWindow ? { newWindow: true } : {}),
+        ...(isolation ? { isolation } : {}),
         ...(options.mode ? { mode: options.mode } : {}),
         clientName: "browsermcp-cli",
       });
@@ -402,8 +486,10 @@ async function runInstanceCommand(
     }
 
     if (subcommand === "list") {
-      if (args.length > 0) {
-        throw new CliUsageError("Usage: browsermcp instance list");
+      const verbose = args.includes("--verbose");
+      const unexpected = args.filter((a) => a !== "--verbose");
+      if (unexpected.length > 0) {
+        throw new CliUsageError("Usage: browsermcp instance list [--verbose]");
       }
       const { instances, defaultInstance } = await client.request(
         "instance/list",
@@ -433,8 +519,8 @@ async function runInstanceCommand(
           },
           text: formatInstanceList(
             instances,
-            currentInstanceId || defaultInstance
-              ? { currentInstanceId, defaultInstance }
+            currentInstanceId || defaultInstance || verbose
+              ? { currentInstanceId, defaultInstance, verbose }
               : undefined,
           ),
           quiet: instances.map((i) => i.instanceId).join("\n"),
@@ -545,12 +631,15 @@ async function runDoctorCommand(
   const home = deps.home ?? browserMcpHome(deps.env);
   let maxEvents: number | undefined;
   let strict = false;
+  let fix = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--max-events" && args[i + 1]) {
       maxEvents = Number.parseInt(args[i + 1]!, 10);
       i++;
     } else if (args[i] === "--strict") {
       strict = true;
+    } else if (args[i] === "--fix") {
+      fix = true;
     }
   }
   const report = await runDoctor({
@@ -560,6 +649,24 @@ async function runDoctorCommand(
     maxEvents,
     currentVersion: version,
     env: deps.env,
+    ...(fix
+      ? {
+          fix: true,
+          restartDaemon: async () => {
+            const res = await runDaemonCommand(
+              "restart",
+              [],
+              options,
+              "quiet",
+              deps,
+            );
+            return {
+              ok: res.exitCode === 0,
+              detail: res.stdout || res.stderr || undefined,
+            };
+          },
+        }
+      : {}),
   });
   const hasErrors = report.issues.some((i) => i.severity === "error");
   const failed = hasErrors || (strict && report.issues.length > 0);
@@ -1003,7 +1110,10 @@ export async function executeCli(
       deps,
     );
     try {
-      const rpcTimeoutMs = computeCliRpcTimeoutMs(parsed.input);
+      const rpcTimeoutMs = computeCliRpcTimeoutMs(parsed.input, {
+        parallel: parsed.options.parallel,
+        concurrency: parsed.options.concurrency,
+      });
       const result = await client.request(
         "command/run",
         {
@@ -1013,11 +1123,21 @@ export async function executeCli(
           ...(parsed.options.instanceId
             ? { instanceId: parsed.options.instanceId }
             : {}),
+          ...(parsed.options.windowId !== undefined
+            ? { windowId: parsed.options.windowId }
+            : {}),
+          ...(parsed.options.tabId !== undefined
+            ? { tabId: parsed.options.tabId }
+            : {}),
           ...(parsed.options.capabilities.length > 0
             ? { capabilities: parsed.options.capabilities }
             : {}),
           ...(parsed.options.mode ? { mode: parsed.options.mode } : {}),
           ...(parsed.options.full ? { full: true } : {}),
+          ...(parsed.options.parallel ? { parallel: true } : {}),
+          ...(parsed.options.concurrency !== undefined
+            ? { concurrency: parsed.options.concurrency }
+            : {}),
         },
         { timeoutMs: rpcTimeoutMs },
       );

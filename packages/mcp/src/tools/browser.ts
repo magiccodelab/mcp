@@ -11,7 +11,8 @@ const EVERYDAY = [
   'click <t> [--force] | press <key> | select <t> "<v>"',
   'fill <t> "<text>" [--submit] | type "<text>" | check | uncheck',
   "wait <ms>|--text|--gone|--gone-target|--url|--response|--network|--load|--quiet|--fn|<t>",
-  "tab list|new [--instance <id>] [<url>]|select <id>|close",
+  "tab list|new [--instance <id>] [--window <id|new>] [<url>]|select|activate|close",
+  "window list|new [--url <u>] [--focus]|focus <id>|close <id>",
   "instance list|use <id|label>|default  # alias: browser",
   "snapshot [<t>] [-i] [--depth N] [--path <f>|--save]",
   'find "<text>" | get text|html|markdown|links|meta|value|attr|count|box|url|title [<t>] [--outer]',
@@ -46,10 +47,10 @@ export function browserDescription(
     ...capabilities.map((capability) => CAPABILITY_COMMANDS[capability]),
   ];
   return [
-    "Controls Chrome; one cmd/line, batch steps. Cap 10k (75k --max all); --path <f>|--save for full output.",
+    "Controls Chrome; one cmd/line, batch steps (parallel:true or --tab <id>). Cap 10k (75k --max all); --path|--save for full.",
     ...EVERYDAY,
     `More (help <cmd>): ${more.join(", ")}`,
-    "Targets: ref (e12), getByRole/Label/Text('…'), CSS. Instance = profile; Session = tab group.",
+    "Targets: ref (e12), getByRole/Label/Text('…'), CSS. Instance=profile; Window=window; Session=tab group.",
   ].join("\n");
 }
 
@@ -64,6 +65,13 @@ export function browserTool(capabilities: readonly Capability[] = []): Tool {
           type: "string",
           description: "Command lines, one per line",
         },
+        session: { type: "string", description: "Task session ID" },
+        instance: { type: "string", description: "Instance ID/label" },
+        window: { type: "number", description: "Window ID" },
+        tab: { type: "number", description: "Tab ID (parallel)" },
+        mode: { type: "string", enum: ["auto", "native", "debugger"] },
+        parallel: { type: "boolean", description: "Run lines concurrently" },
+        concurrency: { type: "number", description: "Parallel limit (1-16)" },
       },
       required: ["commands"],
     },

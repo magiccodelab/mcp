@@ -1,4 +1,4 @@
-import { browser } from "wxt/browser";
+import { type Browser, browser } from "wxt/browser";
 
 import {
   type CleanupPolicy,
@@ -18,6 +18,7 @@ import {
   isValidSessionCleanupAction,
   validateCleanupPolicy,
 } from "../types";
+import { retryTransientChromeApi } from "./chrome-retry";
 import {
   pruneEmptySessions,
   restoreTabAutoDiscardable,
@@ -142,68 +143,116 @@ export async function cleanupSession(
     }),
   );
 
-  // Phase 3 (short lock): apply group/close/metadata changes & restore autoDiscardable on retained tabs
+  // Phase 3 (short lock): re-verify ownership against TOCTOU races, apply group/close/metadata changes only for tabs that passed Phase 2 detach & still belong to this session
   return withSessionGroups(async (groups) => {
     const session = groups.sessions[params.sessionId];
     const groupIdSet = new Set(session?.groupIds ?? []);
 
-    const tabIdSet = new Set<number>(sortedCandidates);
-    for (const [tabIdStr, sid] of Object.entries(groups.tabSessions)) {
-      if (sid === params.sessionId) {
-        tabIdSet.add(Number(tabIdStr));
+    // Only act on candidates that went through Phase 2 detach AND still belong to `params.sessionId`
+    // (never clobber tabs reassigned to another concurrent session or newly added tabs that haven't been detached yet).
+    const eligibleTabIds: number[] = [];
+    let skippedNewTabs = false;
+
+    const liveTabsById = new Map<number, Browser.tabs.Tab>();
+    const candidateTabs = await Promise.all(
+      sortedCandidates.map(async (tabId) => ({
+        tabId,
+        tab: await browser.tabs.get(tabId).catch(() => null),
+      })),
+    );
+    for (const { tabId, tab } of candidateTabs) {
+      if (tab) {
+        liveTabsById.set(tabId, tab);
       }
-    }
-    if (groupIdSet.size > 0) {
-      const allTabs = await browser.tabs.query({});
-      for (const tab of allTabs) {
-        if (tab.id !== undefined && groupIdSet.has(tab.groupId)) {
-          tabIdSet.add(tab.id);
-        }
+      if (blockedTabIds.has(tabId)) {
+        continue;
+      }
+      const currentOwner = groups.tabSessions[tabId];
+      if (currentOwner !== undefined && currentOwner !== params.sessionId) {
+        // Tab was reassigned to a different concurrent session during Phase 2 -> DO NOT TOUCH
+        continue;
+      }
+      const inSessionGroup = Boolean(
+        tab && tab.groupId !== NO_GROUP && groupIdSet.has(tab.groupId),
+      );
+      if (currentOwner === params.sessionId || inSessionGroup) {
+        eligibleTabIds.push(tabId);
       }
     }
 
-    const tabIds = [...tabIdSet].sort((a, b) => a - b);
+    // Detect if a brand-new tab joined `params.sessionId` during Phase 2 so we don't delete an active session record
+    for (const [tabIdStr, sid] of Object.entries(groups.tabSessions)) {
+      if (sid === params.sessionId && !candidateTabIds.has(Number(tabIdStr))) {
+        skippedNewTabs = true;
+        break;
+      }
+    }
+
     const closedTabIds: number[] = [];
     const ungroupedTabIds: number[] = [];
 
     if (action === "keep") {
       await Promise.all(
-        tabIds.map((tabId) => restoreTabAutoDiscardable(tabId)),
+        eligibleTabIds.map((tabId) => restoreTabAutoDiscardable(tabId)),
       );
       return { closedTabIds, ungroupedTabIds };
     }
 
-    for (const tabId of tabIds) {
-      if (blockedTabIds.has(tabId)) {
-        // Skip ungroup/remove while Chrome still holds an un-detached debugger session on this tab
-        continue;
-      }
-      const origin = groups.tabOrigins[tabId];
-      const tab = await browser.tabs.get(tabId).catch(() => null);
+    await Promise.all(
+      eligibleTabIds.map(async (tabId) => {
+        const origin = groups.tabOrigins[tabId];
+        const tab = liveTabsById.get(tabId) ?? null;
 
-      delete groups.tabSessions[tabId];
-      delete groups.tabOrigins[tabId];
-
-      if (!tab) {
-        continue;
-      }
-
-      if (action === "close-ai-tabs" && origin === "ai") {
-        // Ungroup BEFORE closing to avoid Chrome Saved Tab Groups leaving ghost groups behind
-        if (tab.groupId !== NO_GROUP) {
-          await browser.tabs.ungroup(tabId).catch(() => {});
+        if (!tab) {
+          delete groups.tabSessions[tabId];
+          delete groups.tabOrigins[tabId];
+          return;
         }
-        await browser.tabs.remove(tabId).catch(() => {});
-        closedTabIds.push(tabId);
-      } else {
+
+        if (action === "close-ai-tabs" && origin === "ai") {
+          // Ungroup BEFORE closing to avoid Chrome Saved Tab Groups leaving ghost groups behind
+          if (tab.groupId !== NO_GROUP) {
+            await retryTransientChromeApi(() => browser.tabs.ungroup(tabId), {
+              label: `cleanup ungroup(${tabId})`,
+            }).catch(() => {});
+          }
+          const removed = await retryTransientChromeApi(
+            () => browser.tabs.remove(tabId),
+            { label: `cleanup remove(${tabId})` },
+          ).then(
+            () => true,
+            async () => !(await browser.tabs.get(tabId).catch(() => null)),
+          );
+          if (removed) {
+            delete groups.tabSessions[tabId];
+            delete groups.tabOrigins[tabId];
+            closedTabIds.push(tabId);
+          }
+          return;
+        }
+
         // Hard invariant: "ungroup-only" and any non-"ai" tab in "close-ai-tabs" are NEVER removed
+        let ungroupedOk = true;
         if (tab.groupId !== NO_GROUP) {
-          await browser.tabs.ungroup(tabId).catch(() => {});
+          ungroupedOk = await retryTransientChromeApi(
+            () => browser.tabs.ungroup(tabId),
+            { label: `cleanup ungroup(${tabId})` },
+          ).then(
+            () => true,
+            () => false,
+          );
         }
-        await restoreTabAutoDiscardable(tabId);
-        ungroupedTabIds.push(tabId);
-      }
-    }
+        if (ungroupedOk) {
+          delete groups.tabSessions[tabId];
+          delete groups.tabOrigins[tabId];
+          await restoreTabAutoDiscardable(tabId);
+          ungroupedTabIds.push(tabId);
+        }
+      }),
+    );
+
+    closedTabIds.sort((a, b) => a - b);
+    ungroupedTabIds.sort((a, b) => a - b);
 
     if (session && browser.tabGroups) {
       const remainingGroups = await Promise.all(
@@ -215,7 +264,11 @@ export async function cleanupSession(
       );
       session.groupIds = remainingGroups.filter((id) => id !== null);
     }
-    if (action === "ungroup-only" && blockedTabIds.size === 0) {
+    if (
+      action === "ungroup-only" &&
+      blockedTabIds.size === 0 &&
+      !skippedNewTabs
+    ) {
       delete groups.sessions[params.sessionId];
     } else {
       pruneEmptySessions(groups);

@@ -14,6 +14,7 @@ export function newCdpState(session: CDPSession): CdpState {
     used: new Set(),
     paused: false,
     listeners: new Map(),
+    addedScripts: [],
   };
   session.on("Debugger.paused", () => {
     state.paused = true;
@@ -36,6 +37,16 @@ export async function sendCdp(
   const [domain, command] = method.split(".");
   if (command === "enable") state.enabled.add(domain);
   if (command === "disable") state.enabled.delete(domain);
+  if (
+    method === "Page.addScriptToEvaluateOnNewDocument" &&
+    result &&
+    typeof result === "object" &&
+    "identifier" in result &&
+    typeof (result as { identifier?: unknown }).identifier === "string"
+  ) {
+    state.addedScripts ??= [];
+    state.addedScripts.push((result as { identifier: string }).identifier);
+  }
   state.used.add(method);
   return result;
 }
@@ -99,6 +110,16 @@ const RESETS: {
   {
     when: /^Emulation\.setIdleOverride$/,
     method: "Emulation.clearIdleOverride",
+  },
+  {
+    when: /^Emulation\.setUserAgentOverride$/,
+    method: "Emulation.setUserAgentOverride",
+    params: { userAgent: "" },
+  },
+  {
+    when: /^Page\.setDownloadBehavior$/,
+    method: "Page.setDownloadBehavior",
+    params: { behavior: "default" },
   },
   {
     when: /^Network\.(emulateNetworkConditions|overrideNetworkState)/,
@@ -201,6 +222,12 @@ export async function cleanupCdp(
   if (state.paused || state.enabled.has("Debugger")) {
     await send("Debugger.setBreakpointsActive", { active: false });
     await send("Debugger.resume");
+  }
+  if (state.addedScripts?.length) {
+    for (const identifier of state.addedScripts.splice(0)) {
+      if (Date.now() >= deadline) break;
+      await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
   }
   const done = new Set<string>();
   for (const used of state.used) {

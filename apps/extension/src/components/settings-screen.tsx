@@ -10,6 +10,7 @@ import { ArrowLeftIcon } from "lucide-react";
 import { browser } from "wxt/browser";
 
 import {
+  type BrowserControlView,
   type CleanupPolicy,
   normalizeBrowserLabel,
   type SessionCleanupAction,
@@ -36,9 +37,20 @@ import { Button, ErrorAlert, Select } from "./ui";
 /**
  * The popup's settings: this browser's name, for agents when several browsers or profiles are connected, the port of a server started with `--port`, and task session cleanup behavior
  */
-export function SettingsScreen({ onBack }: { onBack: () => void }) {
-  const [view, refresh] = useBrowserControl();
+export function SettingsScreen({
+  view: externalView,
+  refresh: externalRefresh,
+  onBack,
+}: {
+  view?: BrowserControlView | null;
+  refresh?: () => Promise<void>;
+  onBack: () => void;
+}) {
+  const [polledView, polledRefresh] = useBrowserControl();
+  const view = externalView !== undefined ? externalView : polledView;
+  const refresh = externalRefresh ?? polledRefresh;
   const [error, setError] = useState<string | null>(null);
+  const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
   const [optimisticCleanup, setOptimisticCleanup] =
     useState<CleanupPolicy | null>(null);
   const baselinePolicyRef = useRef<CleanupPolicy>({
@@ -136,6 +148,63 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
             cleanupPolicy={optimisticCleanup ?? view.cleanupPolicy}
             onPatch={patchCleanupPolicy}
           />
+        </div>
+      )}
+      {view && (
+        <div
+          data-testid="diagnostics-section"
+          className="space-y-2 border-t px-4 py-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-medium">Connection Health</h2>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="copy-diagnostics"
+              onClick={async () => {
+                setError(null);
+                try {
+                  const diag = await sendBrowserControlMessage(
+                    "getDiagnostics",
+                    { maxEvents: 50 },
+                  );
+                  await navigator.clipboard.writeText(
+                    JSON.stringify(diag, null, 2),
+                  );
+                  setCopiedDiagnostics(true);
+                  setTimeout(() => setCopiedDiagnostics(false), 1800);
+                } catch (copyError) {
+                  setError(
+                    copyError instanceof Error
+                      ? copyError.message
+                      : String(copyError),
+                  );
+                }
+              }}
+            >
+              {copiedDiagnostics ? "Copied" : "Copy diagnostics"}
+            </Button>
+          </div>
+          <div className="space-y-0.5 text-xs text-muted-foreground">
+            <p>
+              Status:{" "}
+              {view.connection.state === "connected"
+                ? `Connected on :${view.connection.port}`
+                : view.connection.state}
+              {view.diagnosticsSummary
+                ? ` · Reconnects: ${view.diagnosticsSummary.reconnectCount}`
+                : ""}
+            </p>
+            {view.diagnosticsSummary?.lastDisconnectReason && (
+              <p
+                className="truncate"
+                title={view.diagnosticsSummary.lastDisconnectReason}
+              >
+                Last disconnect: {view.diagnosticsSummary.lastDisconnectReason}
+              </p>
+            )}
+          </div>
         </div>
       )}
       <VersionFooter daemonVersion={view?.daemonVersion} />

@@ -72,8 +72,8 @@ press Tab`,
   });
 
   it("keeps the tool definition small", () => {
-    // Every turn pays for it again. 1,154 characters when trimmed (the API counted the 2,545-character one at about 800 tokens more than a one-line tool)
-    expect(JSON.stringify(browserTool()).length).toBeLessThan(1300);
+    // Every turn pays for it again. Stays lean even with window/session/parallel optional schema fields.
+    expect(JSON.stringify(browserTool()).length).toBeLessThan(1750);
   });
 
   it("lists every command in the definition, or names it for help", () => {

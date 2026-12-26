@@ -11,7 +11,7 @@
  * - Dynamic timeout budgeting (`clamp(12_000 + tiles * 3_000 + 5_000, 15_000, 90_000)`)
  *   and format overflow protection (WebP > 16,383px -> lossless PNG)
  */
-import type { CDPSession, Locator, Page } from "playwright-core";
+import type { CDPSession, JSHandle, Locator, Page } from "playwright-core";
 
 import { resolveOne, setCursorHidden } from "@/commands/actions";
 import {
@@ -418,9 +418,9 @@ async function settleBeforeScreenshot(
 
 /**
  * Waits until the DOM has no structural/text mutations for `quietMs` (up to `maxWaitMs`).
- * When `document.hidden` is true (in-page timers throttled to 1Hz), mounts an
- * observer via an ephemeral Symbol key with an in-page hard self-destruct timer
- * (so it can NEVER leak even if the step times out or the tab detaches before `finally`),
+ * When `document.hidden` is true (in-page timers throttled to 1Hz), holds the observer
+ * solely inside an opaque Playwright `JSHandle` (zero properties or Symbols on `window`/`document`),
+ * guarded by an in-page hard self-destruct timer so it can never leak if the tab detaches,
  * and omits `attributes: true` to avoid CSS animation/hover mutation storms.
  */
 export async function waitForDomQuietInPage(
@@ -431,12 +431,57 @@ export async function waitForDomQuietInPage(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (signal?.aborted) return false;
-  const probeKey = `bmcp_dq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const deadline = Date.now() + maxWaitMs;
-  try {
-    const initial = await page
+  const canUseHandle = typeof page.evaluateHandle === "function";
+
+  if (!canUseHandle) {
+    // Minimal fallback for test fakes without `evaluateHandle` (single self-contained closure, zero globals)
+    const res = await page
       .evaluate(
-        async ({ key, qMs, maxMs, sel }) => {
+        async ({ qMs, maxMs, sel }) => {
+          const root = sel
+            ? document.querySelector(sel)
+            : (document.body ?? document.documentElement);
+          if (!root || typeof MutationObserver === "undefined") return true;
+          return await new Promise<boolean>((resolve) => {
+            let finished = false;
+            const finish = (settled: boolean) => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(quietTimer);
+              clearTimeout(maxTimer);
+              obs.disconnect();
+              resolve(settled);
+            };
+            let quietTimer = setTimeout(() => finish(true), qMs);
+            const maxTimer = setTimeout(() => finish(false), maxMs);
+            const obs = new MutationObserver(() => {
+              clearTimeout(quietTimer);
+              quietTimer = setTimeout(() => finish(true), qMs);
+            });
+            obs.observe(root, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+            });
+          });
+        },
+        { qMs: quietMs, maxMs: maxWaitMs, sel: selector ?? null },
+      )
+      .catch(() => true);
+    return Boolean(res);
+  }
+
+  let handle: JSHandle<{
+    hidden: boolean;
+    settled: boolean;
+    epoch: number;
+    cleanup?: () => void;
+  }> | null = null;
+  try {
+    handle = await page
+      .evaluateHandle(
+        async ({ qMs, maxMs, sel }) => {
           const root = sel
             ? document.querySelector(sel)
             : (document.body ?? document.documentElement);
@@ -449,27 +494,23 @@ export async function waitForDomQuietInPage(
             characterData: true,
           };
           if (document.hidden) {
-            const sym = Symbol.for(key);
-            const doc = document as unknown as Record<symbol, unknown>;
             const state = {
+              hidden: true,
+              settled: false,
               epoch: 0,
-              obs: null as MutationObserver | null,
               cleanup: () => {},
             };
             const obs = new MutationObserver(() => {
               state.epoch++;
             });
             obs.observe(root, observeOpts);
-            state.obs = obs;
             const hardMaxMs = Math.max(250, Math.min(maxMs + 1_000, 65_000));
             const selfDestruct = setTimeout(() => state.cleanup(), hardMaxMs);
             state.cleanup = () => {
               clearTimeout(selfDestruct);
               obs.disconnect();
-              if (doc[sym] === state) delete doc[sym];
             };
-            doc[sym] = state;
-            return { hidden: true, settled: false, epoch: state.epoch };
+            return state;
           }
           return await new Promise<{
             hidden: boolean;
@@ -496,13 +537,17 @@ export async function waitForDomQuietInPage(
             obs.observe(root, observeOpts);
           });
         },
-        {
-          key: probeKey,
-          qMs: quietMs,
-          maxMs: maxWaitMs,
-          sel: selector ?? null,
-        },
+        { qMs: quietMs, maxMs: maxWaitMs, sel: selector ?? null },
       )
+      .catch(() => null);
+
+    if (!handle) return true;
+    const initial = await handle
+      .evaluate((st) => ({
+        hidden: Boolean(st?.hidden),
+        settled: Boolean(st?.settled),
+        epoch: typeof st?.epoch === "number" ? st.epoch : 0,
+      }))
       .catch(() => ({ hidden: false, settled: true, epoch: 0 }));
 
     if (!initial.hidden) {
@@ -515,14 +560,8 @@ export async function waitForDomQuietInPage(
       const waitSlice = Math.min(quietMs, Math.max(10, deadline - Date.now()));
       await sleep(waitSlice);
       if (signal?.aborted) return false;
-      const nextEpoch = await page
-        .evaluate((key) => {
-          const sym = Symbol.for(key);
-          const state = (
-            document as unknown as Record<symbol, { epoch: number } | undefined>
-          )[sym];
-          return state ? state.epoch : -1;
-        }, probeKey)
+      const nextEpoch = await handle
+        .evaluate((st) => (typeof st?.epoch === "number" ? st.epoch : -1))
         .catch(() => -1);
       if (nextEpoch < 0) return false;
       if (nextEpoch === lastEpoch) return true;
@@ -530,24 +569,14 @@ export async function waitForDomQuietInPage(
     }
     return false;
   } finally {
-    await page
-      .evaluate((key) => {
-        const sym = Symbol.for(key);
-        const doc = document as unknown as Record<
-          symbol,
-          { cleanup?: () => void; obs?: MutationObserver | null } | undefined
-        >;
-        const state = doc[sym];
-        if (state) {
-          if (state.cleanup) {
-            state.cleanup();
-          } else {
-            state.obs?.disconnect();
-            delete doc[sym];
-          }
-        }
-      }, probeKey)
-      .catch(() => {});
+    if (handle) {
+      await handle
+        .evaluate((st) => {
+          st?.cleanup?.();
+        })
+        .catch(() => {});
+      await handle.dispose().catch(() => {});
+    }
   }
 }
 
@@ -678,22 +707,43 @@ async function captureTiledPng(options: {
     );
   }
 
-  const nonce = `bmcp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const styleAttr = `data-${nonce}-style`;
-  const stickyAttr = `data-${nonce}-sticky`;
-
   // Step 1: Save original scroll position, force instant scroll, and hide scrollbars
-  const origScroll = await page.evaluate((attr) => {
-    const pos = { x: window.scrollX, y: window.scrollY };
-    const style = document.createElement("style");
-    style.setAttribute(attr, "base");
-    style.textContent = [
-      "html, body { scroll-behavior: auto !important; scrollbar-width: none !important; }",
-      "html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }",
-    ].join("\n");
-    (document.head ?? document.documentElement).appendChild(style);
-    return pos;
-  }, styleAttr);
+  // Store all temporary state inside an opaque Playwright JSHandle (zero data-* attributes,
+  // zero window/document globals, zero tool-branded fingerprints).
+  const canUseHandle = typeof page.evaluateHandle === "function";
+  type TiledCaptureRestoreState = {
+    origScroll: { x: number; y: number };
+    styleEl: HTMLStyleElement | null;
+    hiddenEls: Array<{ el: HTMLElement; prevVis: string; prevPri: string }>;
+  };
+  let restoreHandle: JSHandle<TiledCaptureRestoreState> | null = null;
+  let fallbackOrigScroll: { x: number; y: number } = { x: 0, y: 0 };
+
+  if (canUseHandle) {
+    restoreHandle = await page.evaluateHandle(() => {
+      const origScroll = { x: window.scrollX, y: window.scrollY };
+      const styleEl = document.createElement("style");
+      styleEl.textContent = [
+        "html, body { scroll-behavior: auto !important; scrollbar-width: none !important; }",
+        "html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }",
+      ].join("\n");
+      (document.head ?? document.documentElement).appendChild(styleEl);
+      return {
+        origScroll,
+        styleEl,
+        hiddenEls: [] as Array<{
+          el: HTMLElement;
+          prevVis: string;
+          prevPri: string;
+        }>,
+      };
+    });
+  } else {
+    fallbackOrigScroll = await page.evaluate(() => ({
+      x: window.scrollX,
+      y: window.scrollY,
+    }));
+  }
 
   try {
     // Re-read metrics after scrollbar removal
@@ -835,13 +885,13 @@ async function captureTiledPng(options: {
       }
 
       // Starting on tile index 1 (second screen), temporarily hide fixed/sticky overlays
-      // with `visibility: hidden !important` (never `display: none`, which changes page height).
-      // Uses a budgeted TreeWalker with strict read-then-write batching to avoid main-thread jank.
-      if (tiles.length === 1 && !keepSticky && !stickyHidden) {
+      // via inline visibility restoration tracked in `restoreHandle` (never `display: none`,
+      // and zero `data-*` attribute fingerprints).
+      if (tiles.length === 1 && !keepSticky && !stickyHidden && restoreHandle) {
         stickyHidden = true;
         const hideOverlays = (
           elOrNull: Element | null,
-          { sAttr, stAttr }: { sAttr: string; stAttr: string },
+          state: TiledCaptureRestoreState,
         ) => {
           const protectedSet = new Set<Element>();
           if (elOrNull) {
@@ -872,7 +922,7 @@ async function captureTiledPng(options: {
           const MAX_NODES = 3_000;
           const MAX_SCAN_MS = 40;
           const scanStart = performance.now();
-          const toHide: Element[] = [];
+          const toHide: HTMLElement[] = [];
 
           // Read phase: walk DOM with node & time budgets, zero DOM writes inside loop
           const walker = document.createTreeWalker(
@@ -897,6 +947,7 @@ async function captureTiledPng(options: {
               break;
             }
             if (
+              node instanceof HTMLElement &&
               node !== document.documentElement &&
               node !== document.body &&
               !protectedSet.has(node) &&
@@ -923,108 +974,100 @@ async function captureTiledPng(options: {
             node = walker.nextNode() as Element | null;
           }
 
-          // Write phase: mutate DOM once after all reads complete
-          if (toHide.length > 0) {
-            for (const el of toHide) {
-              el.setAttribute(stAttr, "1");
-            }
-            const styleEl = document.createElement("style");
-            styleEl.setAttribute(sAttr, "sticky");
-            styleEl.textContent = `[${stAttr}="1"] { visibility: hidden !important; }`;
-            (document.head ?? document.documentElement).appendChild(styleEl);
+          // Write phase: mutate inline visibility once after all reads complete (no data-* attributes)
+          for (const el of toHide) {
+            state.hiddenEls.push({
+              el,
+              prevVis: el.style.getPropertyValue("visibility"),
+              prevPri: el.style.getPropertyPriority("visibility"),
+            });
+            el.style.setProperty("visibility", "hidden", "important");
           }
         };
 
         if (locator) {
-          await locator
-            .evaluate(hideOverlays, { sAttr: styleAttr, stAttr: stickyAttr })
-            .catch(() => {});
+          await locator.evaluate(hideOverlays, restoreHandle).catch(() => {});
         } else {
           await page
-            .evaluate(
-              (cfg) => {
-                const vw = window.innerWidth;
-                const vh = window.innerHeight;
-                const root = document.body ?? document.documentElement;
-                if (!root) return;
-                const SKIP_TAGS = new Set([
-                  "SCRIPT",
-                  "STYLE",
-                  "NOSCRIPT",
-                  "TEMPLATE",
-                  "LINK",
-                  "META",
-                  "BR",
-                  "WBR",
-                  "SVG",
-                  "PATH",
-                ]);
-                const MAX_NODES = 3_000;
-                const MAX_SCAN_MS = 40;
-                const scanStart = performance.now();
-                const toHide: Element[] = [];
-                const walker = document.createTreeWalker(
-                  root,
-                  NodeFilter.SHOW_ELEMENT,
-                  {
-                    acceptNode(node) {
-                      const el = node as Element;
-                      if (SKIP_TAGS.has(el.tagName)) {
-                        return NodeFilter.FILTER_REJECT;
-                      }
-                      return NodeFilter.FILTER_ACCEPT;
-                    },
+            .evaluate((state) => {
+              const vw = window.innerWidth;
+              const vh = window.innerHeight;
+              const root = document.body ?? document.documentElement;
+              if (!root) return;
+              const SKIP_TAGS = new Set([
+                "SCRIPT",
+                "STYLE",
+                "NOSCRIPT",
+                "TEMPLATE",
+                "LINK",
+                "META",
+                "BR",
+                "WBR",
+                "SVG",
+                "PATH",
+              ]);
+              const MAX_NODES = 3_000;
+              const MAX_SCAN_MS = 40;
+              const scanStart = performance.now();
+              const toHide: HTMLElement[] = [];
+              const walker = document.createTreeWalker(
+                root,
+                NodeFilter.SHOW_ELEMENT,
+                {
+                  acceptNode(node) {
+                    const el = node as Element;
+                    if (SKIP_TAGS.has(el.tagName)) {
+                      return NodeFilter.FILTER_REJECT;
+                    }
+                    return NodeFilter.FILTER_ACCEPT;
                   },
-                );
-                let visited = 0;
-                let node = walker.nextNode() as Element | null;
-                while (node && visited < MAX_NODES) {
-                  visited++;
+                },
+              );
+              let visited = 0;
+              let node = walker.nextNode() as Element | null;
+              while (node && visited < MAX_NODES) {
+                visited++;
+                if (
+                  (visited & 0x3f) === 0 &&
+                  performance.now() - scanStart >= MAX_SCAN_MS
+                ) {
+                  break;
+                }
+                if (
+                  node instanceof HTMLElement &&
+                  node !== document.documentElement &&
+                  node !== document.body
+                ) {
+                  const style = window.getComputedStyle(node);
                   if (
-                    (visited & 0x3f) === 0 &&
-                    performance.now() - scanStart >= MAX_SCAN_MS
+                    (style.position === "fixed" ||
+                      style.position === "sticky") &&
+                    style.display !== "none" &&
+                    style.visibility !== "hidden" &&
+                    style.opacity !== "0"
                   ) {
-                    break;
-                  }
-                  if (
-                    node !== document.documentElement &&
-                    node !== document.body
-                  ) {
-                    const style = window.getComputedStyle(node);
+                    const r = node.getBoundingClientRect();
                     if (
-                      (style.position === "fixed" ||
-                        style.position === "sticky") &&
-                      style.display !== "none" &&
-                      style.visibility !== "hidden" &&
-                      style.opacity !== "0"
+                      r.width > 0 &&
+                      r.height > 0 &&
+                      node.scrollHeight <= vh * 1.5 &&
+                      !(r.width >= vw * 0.9 && r.height >= vh * 0.85)
                     ) {
-                      const r = node.getBoundingClientRect();
-                      if (
-                        r.width > 0 &&
-                        r.height > 0 &&
-                        node.scrollHeight <= vh * 1.5 &&
-                        !(r.width >= vw * 0.9 && r.height >= vh * 0.85)
-                      ) {
-                        toHide.push(node);
-                      }
+                      toHide.push(node);
                     }
                   }
-                  node = walker.nextNode() as Element | null;
                 }
-                if (toHide.length > 0) {
-                  for (const el of toHide) {
-                    el.setAttribute(cfg.stAttr, "1");
-                  }
-                  const styleEl = document.createElement("style");
-                  styleEl.setAttribute(cfg.sAttr, "sticky");
-                  styleEl.textContent = `[${cfg.stAttr}="1"] { visibility: hidden !important; }`;
-                  (document.head ?? document.documentElement).appendChild(
-                    styleEl,
-                  );
-                }
-              },
-              { sAttr: styleAttr, stAttr: stickyAttr },
-            )
+                node = walker.nextNode() as Element | null;
+              }
+              for (const el of toHide) {
+                state.hiddenEls.push({
+                  el,
+                  prevVis: el.style.getPropertyValue("visibility"),
+                  prevPri: el.style.getPropertyPriority("visibility"),
+                });
+                el.style.setProperty("visibility", "hidden", "important");
+              }
+            }, restoreHandle)
             .catch(() => {});
         }
       }
@@ -1170,29 +1213,41 @@ async function captureTiledPng(options: {
     });
     return { data: stitched, tiles: tiles.length, dpr: lastDpr };
   } finally {
-    // Step 6: 100% restore original scroll position and remove all temporary styles/attributes
-    await page
-      .evaluate(
-        ({ sAttr, stAttr, pos }) => {
-          for (const el of Array.from(
-            document.querySelectorAll(`[${stAttr}]`),
-          )) {
-            el.removeAttribute(stAttr);
+    // Step 6: 100% restore original scroll position, inline visibilities, and remove temporary style
+    if (restoreHandle) {
+      await page
+        .evaluate((state) => {
+          for (const item of state.hiddenEls) {
+            if (item.prevVis) {
+              item.el.style.setProperty(
+                "visibility",
+                item.prevVis,
+                item.prevPri,
+              );
+            } else {
+              item.el.style.removeProperty("visibility");
+            }
           }
-          for (const style of Array.from(
-            document.querySelectorAll(`style[${sAttr}]`),
-          )) {
-            style.remove();
-          }
+          state.styleEl?.remove();
+          window.scrollTo({
+            left: state.origScroll.x,
+            top: state.origScroll.y,
+            behavior: "instant",
+          });
+        }, restoreHandle)
+        .catch(() => {});
+      await restoreHandle.dispose().catch(() => {});
+    } else {
+      await page
+        .evaluate((pos) => {
           window.scrollTo({
             left: pos.x,
             top: pos.y,
             behavior: "instant",
           });
-        },
-        { sAttr: styleAttr, stAttr: stickyAttr, pos: origScroll },
-      )
-      .catch(() => {});
+        }, fallbackOrigScroll)
+        .catch(() => {});
+    }
   }
 }
 
@@ -1249,6 +1304,7 @@ export async function runScreenshotCommand(ctx: StepContext): Promise<void> {
     maxSide === undefined &&
     !hiddenTabs.forceHidden;
 
+  let tier0BackgroundFallback = false;
   if (canTryTier0) {
     const tabId = ctx.native.requireTabId();
     const nativeCall = ctx.native.captureVisibleTab(tabId, {
@@ -1285,6 +1341,12 @@ export async function runScreenshotCommand(ctx: StepContext): Promise<void> {
           `Native viewport screenshot unavailable (${nativeResult.fallbackReason}): ${nativeResult.message ?? "keep the tab active in a visible window, or switch to --mode auto / --mode debugger"}`,
         );
       }
+      if (
+        nativeResult.fallbackReason === "tab-not-active" ||
+        nativeResult.fallbackReason === "window-not-visible"
+      ) {
+        tier0BackgroundFallback = true;
+      }
       // In `auto` mode, transparently fall through to Tier 1 CDP capture.
     }
   } else if (
@@ -1296,124 +1358,172 @@ export async function runScreenshotCommand(ctx: StepContext): Promise<void> {
     );
   }
 
-  // --- Tier 1: CDP background wakeup + bounded settle + smart single/tiled routing ---
+  // --- Tier 1: CDP capture (foreground active tabs skip unnecessary focus emulation & screencast) ---
   const page = await ctx.page();
   const cdp = await ctx.internalCdp();
-  await hiddenTabs.ensureVisible(page);
-  await hiddenTabs.wakeLifecycle(cdp);
+  const tabIsActive = ctx.isTabActive?.() ?? false;
+  const foregroundVisible =
+    tabIsActive &&
+    !tier0BackgroundFallback &&
+    (await hiddenTabs.isVisible(page));
+  if (!foregroundVisible) {
+    await hiddenTabs.ensureVisible(page);
+    await hiddenTabs.wakeLifecycle(cdp);
+  }
   await setCursorHidden(page, true);
 
   let data: Buffer;
   let meta: ScreenshotMetadata;
 
   try {
-    const captured = await hiddenTabs.withFocusEmulation(page, () =>
-      hiddenTabs.withScreencastWakeup(
-        cdp,
-        async () => {
-          // Plain viewport capture (NO CDP `clip` by default to avoid Retina corner-shrink bug!)
-          if (isPlainViewport) {
-            const totalBudgetMs = computeScreenshotTimeoutMs(
+    const runCapture = async () => {
+      // Plain viewport capture (NO CDP `clip` by default to avoid Retina corner-shrink bug!)
+      if (isPlainViewport) {
+        const totalBudgetMs = computeScreenshotTimeoutMs(1, explicitTimeout);
+        const deadline = startedAt + totalBudgetMs;
+        if (settle) {
+          const settleBudget = Math.min(
+            5_000,
+            Math.max(0, (deadline - Date.now()) * 0.4),
+          );
+          await settleBeforeScreenshot(page, settleBudget, ctx.signal);
+        }
+        const metrics = await readPageMetrics(page, cdp);
+        const needsViewportScale =
+          (explicitScale !== undefined && explicitScale !== 1) ||
+          (maxSide !== undefined &&
+            Math.max(metrics.viewportW, metrics.viewportH) > maxSide);
+
+        let format = requestedFormat;
+        let downgradedFrom: ScreenshotFormat | undefined;
+        const physW = Math.ceil(metrics.viewportW * metrics.dpr);
+        const physH = Math.ceil(metrics.viewportH * metrics.dpr);
+        if (
+          format === "webp" &&
+          (physW > WEBP_MAX_SIDE_PX || physH > WEBP_MAX_SIDE_PX)
+        ) {
+          downgradedFrom = "webp";
+          format = "png";
+        }
+
+        const params: CaptureScreenshotCdpParams = {
+          format,
+          ...(format !== "png" ? { quality } : {}),
+          fromSurface: true,
+          captureBeyondViewport: false,
+          optimizeForSpeed: true,
+        };
+        if (needsViewportScale) {
+          const scale =
+            explicitScale ??
+            Math.min(
               1,
-              explicitTimeout,
+              maxSide! / Math.max(metrics.viewportW, metrics.viewportH),
             );
-            const deadline = startedAt + totalBudgetMs;
-            if (settle) {
-              const settleBudget = Math.min(
-                5_000,
-                Math.max(0, (deadline - Date.now()) * 0.4),
-              );
-              await settleBeforeScreenshot(page, settleBudget, ctx.signal);
-            }
-            const metrics = await readPageMetrics(page, cdp);
-            const needsViewportScale =
-              (explicitScale !== undefined && explicitScale !== 1) ||
-              (maxSide !== undefined &&
-                Math.max(metrics.viewportW, metrics.viewportH) > maxSide);
+          params.clip = {
+            x: Math.max(0, Math.round(metrics.x)),
+            y: Math.max(0, Math.round(metrics.y)),
+            width: Math.max(1, Math.round(metrics.viewportW)),
+            height: Math.max(1, Math.round(metrics.viewportH)),
+            scale,
+          };
+        }
 
-            let format = requestedFormat;
-            let downgradedFrom: ScreenshotFormat | undefined;
-            const physW = Math.ceil(metrics.viewportW * metrics.dpr);
-            const physH = Math.ceil(metrics.viewportH * metrics.dpr);
-            if (
-              format === "webp" &&
-              (physW > WEBP_MAX_SIDE_PX || physH > WEBP_MAX_SIDE_PX)
-            ) {
-              downgradedFrom = "webp";
-              format = "png";
-            }
-
-            const params: CaptureScreenshotCdpParams = {
+        const tileTimeout = Math.min(
+          hiddenTabs.tileTimeoutMs,
+          Math.max(1_000, deadline - Date.now()),
+        );
+        try {
+          const buf = await hiddenTabs.captureScreenshotNudged(
+            cdp,
+            params,
+            tileTimeout,
+            ctx.signal,
+          );
+          const size = readImageSize(buf);
+          return {
+            data: buf,
+            meta: {
               format,
-              ...(format !== "png" ? { quality } : {}),
-              fromSurface: true,
-              captureBeyondViewport: false,
-              optimizeForSpeed: true,
-            };
-            if (needsViewportScale) {
-              const scale =
-                explicitScale ??
-                Math.min(
-                  1,
-                  maxSide! / Math.max(metrics.viewportW, metrics.viewportH),
-                );
-              params.clip = {
-                x: Math.max(0, Math.round(metrics.x)),
-                y: Math.max(0, Math.round(metrics.y)),
-                width: Math.max(1, Math.round(metrics.viewportW)),
-                height: Math.max(1, Math.round(metrics.viewportH)),
-                scale,
-              };
-            }
+              mimeType: mimeTypeForFormat(format),
+              width: size?.width ?? physW,
+              height: size?.height ?? physH,
+              dpr: metrics.dpr,
+              tiles: 1,
+              strategy: "cdp-single" as const,
+              ...(downgradedFrom ? { downgradedFrom } : {}),
+            },
+          };
+        } catch (error) {
+          const visible = await hiddenTabs.isVisible(page);
+          throw classifyCaptureError(error, visible, tileTimeout);
+        }
+      }
 
-            const tileTimeout = Math.min(
-              hiddenTabs.tileTimeoutMs,
-              Math.max(1_000, deadline - Date.now()),
-            );
-            try {
-              const buf = await hiddenTabs.captureScreenshotNudged(
-                cdp,
-                params,
-                tileTimeout,
-                ctx.signal,
-              );
-              const size = readImageSize(buf);
-              return {
-                data: buf,
-                meta: {
-                  format,
-                  mimeType: mimeTypeForFormat(format),
-                  width: size?.width ?? physW,
-                  height: size?.height ?? physH,
-                  dpr: metrics.dpr,
-                  tiles: 1,
-                  strategy: "cdp-single" as const,
-                  ...(downgradedFrom ? { downgradedFrom } : {}),
-                },
-              };
-            } catch (error) {
-              const visible = await hiddenTabs.isVisible(page);
-              throw classifyCaptureError(error, visible, tileTimeout);
-            }
+      // Target element or --full capture
+      let locator: Locator | undefined;
+      let rect: RectCss;
+      const initialMetrics = await readPageMetrics(page, cdp);
+
+      if (target) {
+        locator = await resolveOne(page, target);
+        await locator.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          if (box.bottom < 0 || box.top > window.innerHeight) {
+            el.scrollIntoView({ block: "start", behavior: "instant" });
           }
+        });
+        const box = await locator.boundingBox();
+        if (!box || box.width <= 0 || box.height <= 0) {
+          throw new StepError(`${target.source} isn't visible`);
+        }
+        const scroll = await page.evaluate(() => ({
+          x: window.scrollX,
+          y: window.scrollY,
+        }));
+        rect = {
+          x: box.x + scroll.x,
+          y: box.y + scroll.y,
+          width: box.width,
+          height: box.height,
+        };
+      } else {
+        rect = {
+          x: 0,
+          y: 0,
+          width: initialMetrics.scrollWidth,
+          height: initialMetrics.scrollHeight,
+        };
+      }
 
-          // Target element or --full capture
-          let locator: Locator | undefined;
-          let rect: RectCss;
-          const initialMetrics = await readPageMetrics(page, cdp);
+      const estimatedTiles = Math.max(
+        1,
+        Math.ceil(rect.height / Math.max(1, initialMetrics.viewportH)),
+      );
+      const totalBudgetMs = computeScreenshotTimeoutMs(
+        estimatedTiles,
+        explicitTimeout,
+      );
+      const deadline = startedAt + totalBudgetMs;
 
-          if (target) {
-            locator = await resolveOne(page, target);
-            await locator.evaluate((el) => {
-              const box = el.getBoundingClientRect();
-              if (box.bottom < 0 || box.top > window.innerHeight) {
-                el.scrollIntoView({ block: "start", behavior: "instant" });
-              }
-            });
-            const box = await locator.boundingBox();
-            if (!box || box.width <= 0 || box.height <= 0) {
-              throw new StepError(`${target.source} isn't visible`);
-            }
+      const physW = Math.ceil(rect.width * initialMetrics.dpr);
+      const physH = Math.ceil(rect.height * initialMetrics.dpr);
+      const canSingleShot =
+        physH <= MAX_TILE_PHYS_PX && physW <= MAX_TILE_PHYS_PX;
+
+      if (canSingleShot) {
+        if (settle) {
+          const settleBudget = Math.min(
+            5_000,
+            Math.max(0, (deadline - Date.now()) * 0.35),
+          );
+          await settleBeforeScreenshot(page, settleBudget, ctx.signal);
+        }
+
+        // Re-read rect after settle if target may have shifted
+        if (locator) {
+          const box = await locator.boundingBox().catch(() => null);
+          if (box && box.width > 0 && box.height > 0) {
             const scroll = await page.evaluate(() => ({
               x: window.scrollX,
               y: window.scrollY,
@@ -1424,187 +1534,143 @@ export async function runScreenshotCommand(ctx: StepContext): Promise<void> {
               width: box.width,
               height: box.height,
             };
-          } else {
-            rect = {
-              x: 0,
-              y: 0,
-              width: initialMetrics.scrollWidth,
-              height: initialMetrics.scrollHeight,
-            };
           }
+        }
 
-          const estimatedTiles = Math.max(
-            1,
-            Math.ceil(rect.height / Math.max(1, initialMetrics.viewportH)),
-          );
-          const totalBudgetMs = computeScreenshotTimeoutMs(
-            estimatedTiles,
-            explicitTimeout,
-          );
-          const deadline = startedAt + totalBudgetMs;
-
-          const physW = Math.ceil(rect.width * initialMetrics.dpr);
-          const physH = Math.ceil(rect.height * initialMetrics.dpr);
-          const canSingleShot =
-            physH <= MAX_TILE_PHYS_PX && physW <= MAX_TILE_PHYS_PX;
-
-          if (canSingleShot) {
-            if (settle) {
-              const settleBudget = Math.min(
-                5_000,
-                Math.max(0, (deadline - Date.now()) * 0.35),
-              );
-              await settleBeforeScreenshot(page, settleBudget, ctx.signal);
-            }
-
-            // Re-read rect after settle if target may have shifted
-            if (locator) {
-              const box = await locator.boundingBox().catch(() => null);
-              if (box && box.width > 0 && box.height > 0) {
-                const scroll = await page.evaluate(() => ({
-                  x: window.scrollX,
-                  y: window.scrollY,
-                }));
-                rect = {
-                  x: box.x + scroll.x,
-                  y: box.y + scroll.y,
-                  width: box.width,
-                  height: box.height,
-                };
-              }
-            }
-
-            // Determine single-shot scale:
-            // - `--path` without `--max-side`/`--scale` preserves full native resolution!
-            // - `--full-res` preserves full native resolution even inline!
-            // - Explicit `--scale` or `--max-side` is always honored.
-            // - Inline without `--path`/`--full-res`/`--max-side`/`--scale` uses a readable cap.
-            let scale = 1;
-            if (explicitScale !== undefined) {
-              scale = explicitScale;
-            } else if (fullRes || (pathArg && maxSide === undefined)) {
-              scale = 1;
-            } else if (maxSide !== undefined) {
-              scale = Math.min(1, maxSide / Math.max(rect.width, rect.height));
-            } else {
-              const longest = Math.max(rect.width, rect.height);
-              if (longest > DEFAULT_INLINE_MAX_SIDE) {
-                const rawScale = DEFAULT_INLINE_MAX_SIDE / longest;
-                const minReadableScale = Math.min(
-                  1,
-                  MIN_READABLE_INLINE_WIDTH / Math.max(1, rect.width),
-                );
-                scale = Math.max(rawScale, minReadableScale);
-              }
-            }
-
-            let format = requestedFormat;
-            let downgradedFrom: ScreenshotFormat | undefined;
-            const outW = Math.ceil(rect.width * initialMetrics.dpr * scale);
-            const outH = Math.ceil(rect.height * initialMetrics.dpr * scale);
-            if (
-              format === "webp" &&
-              (outW > WEBP_MAX_SIDE_PX || outH > WEBP_MAX_SIDE_PX)
-            ) {
-              downgradedFrom = "webp";
-              format = "png";
-            } else if (
-              format === "jpeg" &&
-              (outW > JPEG_MAX_SIDE_PX || outH > JPEG_MAX_SIDE_PX)
-            ) {
-              downgradedFrom = "jpeg";
-              format = "png";
-            }
-
-            const singleParams: CaptureScreenshotCdpParams = {
-              format,
-              ...(format !== "png" ? { quality } : {}),
-              clip: {
-                x: Math.max(0, Math.round(rect.x)),
-                y: Math.max(0, Math.round(rect.y)),
-                width: Math.max(1, Math.round(rect.width)),
-                height: Math.max(1, Math.round(rect.height)),
-                scale,
-              },
-              captureBeyondViewport: true,
-              fromSurface: true,
-              optimizeForSpeed: true,
-            };
-
-            const singleTimeout = Math.min(
-              hiddenTabs.tileTimeoutMs,
-              Math.max(1_000, deadline - Date.now()),
+        // Determine single-shot scale:
+        // - `--path` without `--max-side`/`--scale` preserves full native resolution!
+        // - `--full-res` preserves full native resolution even inline!
+        // - Explicit `--scale` or `--max-side` is always honored.
+        // - Inline without `--path`/`--full-res`/`--max-side`/`--scale` uses a readable cap.
+        let scale = 1;
+        if (explicitScale !== undefined) {
+          scale = explicitScale;
+        } else if (fullRes || (pathArg && maxSide === undefined)) {
+          scale = 1;
+        } else if (maxSide !== undefined) {
+          scale = Math.min(1, maxSide / Math.max(rect.width, rect.height));
+        } else {
+          const longest = Math.max(rect.width, rect.height);
+          if (longest > DEFAULT_INLINE_MAX_SIDE) {
+            const rawScale = DEFAULT_INLINE_MAX_SIDE / longest;
+            const minReadableScale = Math.min(
+              1,
+              MIN_READABLE_INLINE_WIDTH / Math.max(1, rect.width),
             );
-
-            try {
-              const buf = await hiddenTabs.captureScreenshotNudged(
-                cdp,
-                singleParams,
-                singleTimeout,
-                ctx.signal,
-              );
-              const size = readImageSize(buf);
-              return {
-                data: buf,
-                meta: {
-                  format,
-                  mimeType: mimeTypeForFormat(format),
-                  width: size?.width ?? outW,
-                  height: size?.height ?? outH,
-                  dpr: initialMetrics.dpr,
-                  tiles: 1,
-                  strategy: "cdp-single" as const,
-                  ...(downgradedFrom ? { downgradedFrom } : {}),
-                },
-              };
-            } catch (singleError) {
-              // If hidden tab or overall budget already expired, report immediately;
-              // otherwise seamlessly fall back to the 6-step tiled capture pipeline.
-              const visible = await hiddenTabs.isVisible(page);
-              if (!visible || deadline - Date.now() < 2_000) {
-                throw classifyCaptureError(singleError, visible, singleTimeout);
-              }
-            }
+            scale = Math.max(rawScale, minReadableScale);
           }
+        }
 
-          // Six-step tiled scroll-and-stitch lossless PNG path (physH > 8192 or single-shot fallback)
-          try {
-            const tiled = await captureTiledPng({
-              page,
-              cdp,
-              rect,
-              metrics: initialMetrics,
-              locator,
-              settle,
-              keepSticky,
-              deadline,
-              totalBudgetMs,
-              signal: ctx.signal,
-            });
-            const size = readImageSize(tiled.data);
-            const downgradedFrom =
-              requestedFormat !== "png" ? requestedFormat : undefined;
-            return {
-              data: tiled.data,
-              meta: {
-                format: "png" as const,
-                mimeType: "image/png" as const,
-                width: size?.width ?? physW,
-                height: size?.height ?? physH,
-                dpr: tiled.dpr,
-                tiles: tiled.tiles,
-                strategy: "cdp-tiled" as const,
-                ...(downgradedFrom ? { downgradedFrom } : {}),
-              },
-            };
-          } catch (tiledError) {
-            const visible = await hiddenTabs.isVisible(page);
-            throw classifyCaptureError(tiledError, visible, totalBudgetMs);
+        let format = requestedFormat;
+        let downgradedFrom: ScreenshotFormat | undefined;
+        const outW = Math.ceil(rect.width * initialMetrics.dpr * scale);
+        const outH = Math.ceil(rect.height * initialMetrics.dpr * scale);
+        if (
+          format === "webp" &&
+          (outW > WEBP_MAX_SIDE_PX || outH > WEBP_MAX_SIDE_PX)
+        ) {
+          downgradedFrom = "webp";
+          format = "png";
+        } else if (
+          format === "jpeg" &&
+          (outW > JPEG_MAX_SIDE_PX || outH > JPEG_MAX_SIDE_PX)
+        ) {
+          downgradedFrom = "jpeg";
+          format = "png";
+        }
+
+        const singleParams: CaptureScreenshotCdpParams = {
+          format,
+          ...(format !== "png" ? { quality } : {}),
+          clip: {
+            x: Math.max(0, Math.round(rect.x)),
+            y: Math.max(0, Math.round(rect.y)),
+            width: Math.max(1, Math.round(rect.width)),
+            height: Math.max(1, Math.round(rect.height)),
+            scale,
+          },
+          captureBeyondViewport: true,
+          fromSurface: true,
+          optimizeForSpeed: true,
+        };
+
+        const singleTimeout = Math.min(
+          hiddenTabs.tileTimeoutMs,
+          Math.max(1_000, deadline - Date.now()),
+        );
+
+        try {
+          const buf = await hiddenTabs.captureScreenshotNudged(
+            cdp,
+            singleParams,
+            singleTimeout,
+            ctx.signal,
+          );
+          const size = readImageSize(buf);
+          return {
+            data: buf,
+            meta: {
+              format,
+              mimeType: mimeTypeForFormat(format),
+              width: size?.width ?? outW,
+              height: size?.height ?? outH,
+              dpr: initialMetrics.dpr,
+              tiles: 1,
+              strategy: "cdp-single" as const,
+              ...(downgradedFrom ? { downgradedFrom } : {}),
+            },
+          };
+        } catch (singleError) {
+          // If hidden tab or overall budget already expired, report immediately;
+          // otherwise seamlessly fall back to the 6-step tiled capture pipeline.
+          const visible = await hiddenTabs.isVisible(page);
+          if (!visible || deadline - Date.now() < 2_000) {
+            throw classifyCaptureError(singleError, visible, singleTimeout);
           }
-        },
-        ctx.signal,
-      ),
-    );
+        }
+      }
+
+      // Six-step tiled scroll-and-stitch lossless PNG path (physH > 8192 or single-shot fallback)
+      try {
+        const tiled = await captureTiledPng({
+          page,
+          cdp,
+          rect,
+          metrics: initialMetrics,
+          locator,
+          settle,
+          keepSticky,
+          deadline,
+          totalBudgetMs,
+          signal: ctx.signal,
+        });
+        const size = readImageSize(tiled.data);
+        const downgradedFrom =
+          requestedFormat !== "png" ? requestedFormat : undefined;
+        return {
+          data: tiled.data,
+          meta: {
+            format: "png" as const,
+            mimeType: "image/png" as const,
+            width: size?.width ?? physW,
+            height: size?.height ?? physH,
+            dpr: tiled.dpr,
+            tiles: tiled.tiles,
+            strategy: "cdp-tiled" as const,
+            ...(downgradedFrom ? { downgradedFrom } : {}),
+          },
+        };
+      } catch (tiledError) {
+        const visible = await hiddenTabs.isVisible(page);
+        throw classifyCaptureError(tiledError, visible, totalBudgetMs);
+      }
+    };
+
+    const captured = foregroundVisible
+      ? await runCapture()
+      : await hiddenTabs.withFocusEmulation(page, () =>
+          hiddenTabs.withScreencastWakeup(cdp, runCapture, ctx.signal),
+        );
 
     data = captured.data;
     meta = captured.meta;

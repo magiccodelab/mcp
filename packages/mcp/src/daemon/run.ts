@@ -126,9 +126,17 @@ export async function runDaemon(options: {
   ensureHome(home);
   const log = createFileLogger(daemonLogPath(home, port), { echo: stderr });
   let activeDaemon: Awaited<ReturnType<typeof startDaemon>> | null = null;
+  const forceExitAfterStopTimeout = (reason: string, exitCode: number) => {
+    const fallback = setTimeout(() => {
+      log(`Force exiting after stop timeout (${reason})`);
+      process.exit(exitCode);
+    }, 5_000);
+    fallback.unref?.();
+  };
   const guards = installDaemonProcessGuards(log, {
     onFatalUncaughtException: () => {
       if (activeDaemon) {
+        forceExitAfterStopTimeout("repeated uncaughtException", 1);
         void activeDaemon.stop("repeated uncaughtException");
       } else {
         process.exit(1);
@@ -149,7 +157,10 @@ export async function runDaemon(options: {
     });
     activeDaemon = daemon;
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.on(signal, () => void daemon.stop(signal));
+      process.on(signal, () => {
+        forceExitAfterStopTimeout(signal, 0);
+        void daemon.stop(signal);
+      });
     }
     await daemon.stopped;
     guards.dispose();

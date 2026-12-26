@@ -110,6 +110,44 @@ export class UserTabProtectedError extends OpenApiError {
   }
 }
 
+export class UserWindowProtectedError extends OpenApiError {
+  constructor(windowId: number, message?: string) {
+    super(
+      403,
+      "USER_WINDOW_PROTECTED",
+      message ??
+        `Window ${windowId} contains user-owned tabs and cannot be closed by automated requests`,
+      { windowId },
+    );
+    this.name = "UserWindowProtectedError";
+  }
+}
+
+export class WindowNotFoundError extends OpenApiError {
+  constructor(windowId: number) {
+    super(404, "WINDOW_NOT_FOUND", `Window ${windowId} was not found`, {
+      windowId,
+    });
+    this.name = "WindowNotFoundError";
+  }
+}
+
+export class GroupNotFoundError extends OpenApiError {
+  constructor(groupId: number) {
+    super(404, "GROUP_NOT_FOUND", `Tab group ${groupId} was not found`, {
+      groupId,
+    });
+    this.name = "GroupNotFoundError";
+  }
+}
+
+export class RequestCancelledError extends OpenApiError {
+  constructor(message = "Request cancelled") {
+    super(408, "CANCELLED", message);
+    this.name = "RequestCancelledError";
+  }
+}
+
 export class NativeTimeoutError extends OpenApiError {
   constructor(message: string, details?: unknown) {
     super(504, "TIMEOUT", message, details);
@@ -117,18 +155,84 @@ export class NativeTimeoutError extends OpenApiError {
   }
 }
 
-/** Classifies raw extension RPC errors into structured HTTP errors */
+/** Classifies raw or structured extension RPC errors into structured HTTP errors */
 export function classifyExtensionError(error: unknown): OpenApiError {
   if (error instanceof OpenApiError) {
     return error;
   }
   const message = error instanceof Error ? error.message : String(error);
+  const structured =
+    error && typeof error === "object"
+      ? (error as {
+          code?: unknown;
+          retryable?: unknown;
+          retryAfterMs?: unknown;
+          details?: unknown;
+        })
+      : undefined;
+  const code =
+    typeof structured?.code === "string" ? structured.code : undefined;
+  const details =
+    structured?.details && typeof structured.details === "object"
+      ? (structured.details as Record<string, unknown>)
+      : undefined;
+  if (code) {
+    switch (code) {
+      case "USER_TAB_PROTECTED":
+        return new OpenApiError(403, "USER_TAB_PROTECTED", message, details);
+      case "USER_WINDOW_PROTECTED":
+        return new OpenApiError(403, "USER_WINDOW_PROTECTED", message, details);
+      case "TAB_NOT_FOUND":
+        return new OpenApiError(404, "TAB_NOT_FOUND", message, details);
+      case "WINDOW_NOT_FOUND":
+        return new OpenApiError(404, "WINDOW_NOT_FOUND", message, details);
+      case "GROUP_NOT_FOUND":
+        return new OpenApiError(404, "GROUP_NOT_FOUND", message, details);
+      case "TIMEOUT":
+        return new NativeTimeoutError(message, details);
+      case "CANCELLED":
+        return new RequestCancelledError(message);
+      case "PAUSED":
+        return new ExtensionPausedError(message);
+      case "NOT_PAIRED":
+        return new ExtensionNotPairedError(message);
+      case "FORBIDDEN_TAB":
+        return new OpenApiError(403, "FORBIDDEN_TAB", message, details);
+      case "UNSUPPORTED":
+        return new OpenApiError(
+          501,
+          "EXTENSION_CAPABILITY_MISSING",
+          message,
+          details,
+        );
+      case "INVALID_PARAMS":
+        return new OpenApiError(400, "VALIDATION_ERROR", message, details);
+      case "TRANSIENT_CHROME_LOCK":
+      case "BACKPRESSURE":
+        return new OpenApiError(503, code, message, {
+          ...details,
+          retryable: true,
+          ...(typeof structured?.retryAfterMs === "number"
+            ? { retryAfterMs: structured.retryAfterMs }
+            : {}),
+        });
+    }
+  }
   if (
     /only ai-opened tabs can be closed|cannot close user|user-owned|user tab/i.test(
       message,
     )
   ) {
+    if (/window/i.test(message)) {
+      return new OpenApiError(403, "USER_WINDOW_PROTECTED", message);
+    }
     return new OpenApiError(403, "USER_TAB_PROTECTED", message);
+  }
+  if (/no window with id|window \d+ was not found/i.test(message)) {
+    return new OpenApiError(404, "WINDOW_NOT_FOUND", message);
+  }
+  if (/no group with id|group \d+ was not found/i.test(message)) {
+    return new OpenApiError(404, "GROUP_NOT_FOUND", message);
   }
   if (
     /doesn't exist|no tab with id|tab \d+ was not found|no such tab/i.test(
@@ -139,6 +243,9 @@ export function classifyExtensionError(error: unknown): OpenApiError {
   }
   if (/timed out|didn't answer .* in time|timeout/i.test(message)) {
     return new NativeTimeoutError(message);
+  }
+  if (/cancelled|aborted/i.test(message)) {
+    return new RequestCancelledError(message);
   }
   if (/paused Browser MCP|Click Resume/i.test(message)) {
     return new ExtensionPausedError(message);

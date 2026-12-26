@@ -8,7 +8,7 @@ export const PAUSED_MESSAGE =
 
 export const UPDATE_EXTENSION_MESSAGE = `The Browser MCP extension is outdated. Update it: open chrome://extensions, turn on Developer mode and click Update, then accept the new permission Chrome asks for. If you use the self-built extension, run \`pnpm --filter @browsermcp/extension build\` and reload it in chrome://extensions. Steps: ${HOME_PAGE}`;
 
-export const UPDATE_SERVER_MESSAGE = `The Browser MCP extension is newer than this server. Use @browsermcp/mcp@latest in the AI app's MCP config and restart the AI app. Steps: ${HOME_PAGE}`;
+export const UPDATE_SERVER_MESSAGE = `The Browser MCP extension is newer than this server. Update @browsermcp/mcp (or run \`browsermcp daemon restart\` after rebuilding) and retry. Steps: ${HOME_PAGE}`;
 
 /** A tab or browser named by an agent belongs to a browser (profile) that isn't connected now */
 export function browserDisconnectedMessage(label: string): string {
@@ -37,5 +37,5 @@ export const TAB_DETACHED_MESSAGE =
 
 /** `browser`: the tab's browser's label, while several are connected */
 export function noSuchTabMessage(tabId: number, browser?: string): string {
-  return `There's no tab ${tabId} in ${browser ?? "the connected browser"}. Run \`tab list\` (MCP) or \`browsermcp tab list\` (CLI)`;
+  return `There's no tab ${tabId} in ${browser ?? "the connected browser"} (it or its window may have been closed). Run \`tab list\` (or \`browsermcp tab list\`), or open a fresh tab with \`tab new\` / \`goto\``;
 }

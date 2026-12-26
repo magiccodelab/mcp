@@ -18,9 +18,11 @@ import {
   RelayUpdateReason,
   createPairingNonce,
   isDefaultInstanceSyncMessage,
+  isRelayCancelMessage,
 } from "@browsermcp/protocol";
 
 import type { ConnectionStatus } from "../types";
+import { createStructuredError, extractStructuredError } from "./chrome-retry";
 import type { DiagnosticEventInput } from "./diagnostics";
 import { createChallenge, getPairingCode } from "./pairing";
 
@@ -72,7 +74,10 @@ export type RelayConnectionOptions = {
     port: number,
     code: string | null,
   ) => Promise<void>;
-  onRequest: (request: ExtensionRequest) => Promise<unknown>;
+  onRequest: (
+    request: ExtensionRequest,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   setStatus: (status: ConnectionStatus) => Promise<void>;
   /** A 0.1.x server answers on the legacy port, or stopped answering */
   setLegacyServer: (present: boolean) => Promise<void>;
@@ -124,6 +129,7 @@ export class RelayConnection {
   #lastCloseCode: number | null = null;
   #pendingCloseReason: string | null = null;
   #stopped = false;
+  readonly #inflightRequests = new Map<number, AbortController>();
   readonly #maxBufferedBytes: number;
   #droppedBackpressureEvents = 0;
   #lastBackpressureDiagAt = 0;
@@ -282,11 +288,20 @@ export class RelayConnection {
     try {
       void this.#probeLegacy();
       let outcome: ConnectionStatus = { state: "searching" };
-      for (const port of await this.#options.getPorts()) {
-        if (this.#stopped) {
-          return;
-        }
-        const status = await this.#probe(port);
+      const ports = await this.#options.getPorts();
+      if (this.#stopped) {
+        return;
+      }
+      // Probe all configured relay ports concurrently while preserving priority order (prevents a hung first port from stalling reconnect by 2-6s)
+      const statuses = await Promise.all(
+        ports.map((port) => this.#probe(port)),
+      );
+      if (this.#stopped) {
+        return;
+      }
+      for (let i = 0; i < ports.length; i++) {
+        const port = ports[i]!;
+        const status = statuses[i];
         if (!status) {
           continue;
         }
@@ -468,7 +483,32 @@ export class RelayConnection {
         });
       } else if (message.type === "request") {
         void this.#ready.then(() => this.#handleRequest(ws, message));
+      } else if (isRelayCancelMessage(message)) {
+        const controller = this.#inflightRequests.get(message.id);
+        if (controller && !controller.signal.aborted) {
+          controller.abort(
+            createStructuredError(message.reason ?? "Request cancelled", {
+              errorCode: "CANCELLED",
+              retryable: false,
+            }),
+          );
+          this.#diag(
+            "ws_request_cancelled",
+            "info",
+            message.reason ?? `cancelled request #${message.id}`,
+            { id: message.id },
+          );
+        }
       }
+    });
+
+    ws.addEventListener("error", () => {
+      if (this.#socket !== ws) {
+        return;
+      }
+      this.#diag("ws_error", "warn", `WebSocket error on port ${port}`, {
+        port,
+      });
     });
 
     ws.addEventListener("close", (event: CloseEvent) => {
@@ -568,6 +608,7 @@ export class RelayConnection {
     this.#clearSocketTimers();
     this.#socket = null;
     this.#revealWaiter?.(null);
+    this.#abortAllInflight("Connection closed due to silence timeout");
     this.#welcomed = false;
     this.#connectedAt = null;
     this.#lastCloseCode = 1006;
@@ -648,23 +689,64 @@ export class RelayConnection {
     ws.close(UNTRUSTED_CLOSE_CODE, reason);
   }
 
+  #abortAllInflight(reason: string): void {
+    if (this.#inflightRequests.size === 0) {
+      return;
+    }
+    const err = createStructuredError(reason, {
+      errorCode: "CANCELLED",
+      retryable: true,
+    });
+    for (const controller of this.#inflightRequests.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort(err);
+      }
+    }
+    this.#inflightRequests.clear();
+  }
+
   async #handleRequest(
     ws: WebSocket,
     message: Extract<DaemonMessage, { type: "request" }>,
   ): Promise<void> {
     const { id, type: _type, ...request } = message;
+    const controller = new AbortController();
+    this.#inflightRequests.set(id, controller);
     try {
       if (!this.#welcomed) {
-        throw new Error("The extension hasn't accepted this connection");
+        throw createStructuredError(
+          "The extension hasn't accepted this connection",
+          { errorCode: "NOT_PAIRED", retryable: false },
+        );
       }
-      const result = await this.#options.onRequest(request as ExtensionRequest);
+      const result = await this.#options.onRequest(
+        request as ExtensionRequest,
+        controller.signal,
+      );
       this.#send(ws, { type: "response", id, result });
     } catch (error) {
+      const structured = extractStructuredError(error);
       this.#send(ws, {
         type: "response",
         id,
         error: error instanceof Error ? error.message : String(error),
+        ...(structured && {
+          errorCode: structured.errorCode,
+          ...(structured.retryable !== undefined && {
+            retryable: structured.retryable,
+          }),
+          ...(structured.retryAfterMs !== undefined && {
+            retryAfterMs: structured.retryAfterMs,
+          }),
+          ...(structured.details !== undefined && {
+            details: structured.details,
+          }),
+        }),
       });
+    } finally {
+      if (this.#inflightRequests.get(id) === controller) {
+        this.#inflightRequests.delete(id);
+      }
     }
   }
 
@@ -675,6 +757,7 @@ export class RelayConnection {
     this.#clearSocketTimers();
     this.#socket = null;
     this.#revealWaiter?.(null);
+    this.#abortAllInflight("Connection closed");
     this.#welcomed = false;
     this.#connectedAt = null;
     this.#lastCloseCode = code;
@@ -731,13 +814,17 @@ export class RelayConnection {
         { messageType: message.type, byteLength },
       );
       if (message.type === "response") {
-        ws.send(
-          JSON.stringify({
-            type: "response",
-            id: message.id,
-            error: `Response exceeded the ${RELAY_MAX_MESSAGE_BYTES} byte relay frame limit (${byteLength} bytes). Narrow the CSS selector, use \`get text\` / \`get markdown\`, or read in chunks with \`--offset\` / \`--max\``,
-          } satisfies ExtensionMessage),
-        );
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "response",
+              id: message.id,
+              error: `Response exceeded the ${RELAY_MAX_MESSAGE_BYTES} byte relay frame limit (${byteLength} bytes). Narrow the CSS selector, use \`get text\` / \`get markdown\`, or read in chunks with \`--offset\` / \`--max\``,
+            } satisfies ExtensionMessage),
+          );
+        } catch (error) {
+          this.#handleSendFailure(ws, error);
+        }
       } else {
         console.warn(
           `Dropped oversized relay ${message.type} frame (${byteLength} bytes)`,
@@ -745,7 +832,24 @@ export class RelayConnection {
       }
       return;
     }
-    ws.send(serialized);
+    try {
+      ws.send(serialized);
+    } catch (error) {
+      this.#handleSendFailure(ws, error);
+    }
+  }
+
+  #handleSendFailure(ws: WebSocket, error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    this.#diag("ws_send_error", "error", detail);
+    if (this.#socket === ws) {
+      this.#pendingCloseReason = `send-error: ${detail}`;
+      try {
+        ws.close();
+      } catch {
+        // Already closed
+      }
+    }
   }
 
   #diag(

@@ -8,6 +8,7 @@ export type HelpCommandEntry = {
     | "inspection"
     | "storage"
     | "session"
+    | "window"
     | "instance"
     | "batch"
     | "debug"
@@ -27,19 +28,21 @@ export const TARGETS_HELP =
 export const MAIN_HELP_TEXT = `browsermcp — control connected Chrome profiles from CLI (shares daemon with MCP)
 
 Concepts:
-  Instance (--instance <id>) = independent Chrome profile (own cookies, logins & pages; max 8)
-  Session  (--session <id>)  = isolated task tab-group (task-1, task-2...) inside an instance
+  Instance (--instance <id>) = independent Chrome profile (own cookies, logins & pages; default max 16)
+  Window   (--window <id|new>) = isolated background window inside an instance (parallel capture, no focus steal)
+  Session  (--session <id>)  = isolated task tab-group (task-1, task-2...) inside an instance/window
 
-Multi-agent & Instance Switching:
-  S=$(browsermcp session new)                 # allocate task-N; pass --session $S or export BROWSERMCP_SESSION=$S
-  browsermcp instance list                    # list instance-xxxxxx IDs, labels & default target
-  browsermcp --session $S --instance <id> goto https://example.com
-  browsermcp --session $S instance use <id>   # switch target instance within this session
+Multi-agent, Multi-window & Parallel Concurrency:
+  S=$(browsermcp session new --name research --window new) # isolated window + named tab group; export BROWSERMCP_SESSION=$S
+  browsermcp instance list                    # list instance-xxxxxx IDs, labels, load & default target
+  browsermcp window list                      # list windows across connected instances
+  browsermcp --session $S --tab <id> get title # target one tab without changing session current tab
+  browsermcp parallel --concurrency 4 --stdin <<< '[["tab","new","https://a.com"],["tab","new","https://b.com"]]'
 
 Core Commands:
   goto <url> [--wait-until <state>] [--timeout <ms>] | back | forward | reload
-  click <t> [--force] | hover <t> | drag <s> <t> | scroll down|up|top|bottom|<t> [--in <t>]
-  fill <t> "<text>" [--submit] | type "<text>" | press <key> | select | check | uncheck | upload <t> <p>...
+  click <t> [--force] [--no-settle] [--wait-nav [<ms>]] | hover <t> | drag <s> <t> | scroll down|up|top|bottom|<t> [--in <t>]
+  fill <t> "<text>" [--submit] [--no-settle] [--wait-nav [<ms>]] | type "<text>" | press <key> [--no-settle] [--wait-nav [<ms>]] | select | check | uncheck | upload <t> <p>...
   snapshot [<t>] [-i] [--depth N] [--max N|all] [--timeout <ms>] [--path <f>|--save]
   find "<text>" [-i] [--role r] [--limit N] [--max N|all] [--timeout <ms>] [--path <f>|--save]
   get text|html|markdown|links|meta|value|attr|box|count|url|title [<t>] [--outer] [--all] [--limit N] [--offset N] [--path <f>|--save]
@@ -48,10 +51,11 @@ Core Commands:
   pdf [<path>] [--landscape] | download <url>|<t> [--path <f>] [--timeout <ms>] | dialog accept|dismiss
   wait <ms>|--text|--gone|--gone-target|--url|--response <glob>|--network|--load|--quiet <ms>|--fn "<js>"|<t>
   console [--errors] [--filter <t>] [--level <l>] [--format text|json] [--clear] [--path <f>|--save]
-  requests [--static] [--filter <t>] [--method <m>] [--status <s>] [--type <t>] [--format text|json] [--clear] [--path <f>|--save]
+  requests [--arm] [--static] [--filter <t>] [--method <m>] [--status <s>] [--type <t>] [--format text|json] [--clear] [--path <f>|--save]
   request <id> [--body|--body-only] [--format text|json] [--timeout <ms>] [--path <f>|--save]
   cookies get [--format text|json|header] [--path <f>|--save] | set|clear | storage local|session keys|get [--format text|json] [--path <f>|--save] | set|delete|clear
-  tab list | new [--instance <id>] [<url>] | select <id> | close [<id>]
+  tab list [--instance <id>] [--window <id>] [--session <id>] [--yours] | new [--instance <id>] [--window <id|new>] [--active] [<url>] | select <id> | activate <id> [--focus] | close [<id>|--all-ai]
+  window list [--instance <id>] | new [--instance <id>] [--url <url>] [--focus] [--state normal|minimized|maximized] | focus <id> | close <id>
   cdp <Method> [<json>] [--max N|all] [--timeout <ms>] [--path <f>|--save] | on|events [--peek]|wait  # --caps cdp
 
 Output Limits & Exports:
@@ -59,14 +63,15 @@ Output Limits & Exports:
   in CLI pipelines, pass --full / --no-cap to disable truncation. Prefer get html --outer or eval --raw for HTML.
 
 Session, Instance, Daemon & Batch:
-  session new|list|info|close [--all]         # new|close are CLI-only (MCP: list|info); close aliases session close
-  instance list|use <id|label>|default|current  # browser aliases instance; default sets global default
-  daemon start|status|restart|stop|token      # status aliases daemon status; doctor [--strict] [--json]
-  batch "<cmd1>" "<cmd2>"... | batch --stdin  # JSON string[][] (starts with [) avoids quoting; or line DSL
+  session new [<id>] [--name <t>] [--color <c>] [--window <id|new>] [--new-window] [--isolation tab-group|window] | list | info | gc | close [--all]
+  instance list [--verbose] | use <id|label> | default [<id|label>|--clear] | current   # alias: browser
+  daemon start|status|restart|stop|token      # status aliases daemon status; doctor [--fix] [--strict] [--json]
+  batch "<cmd1>" "<cmd2>"... [--parallel] [--concurrency N] | parallel [--concurrency N] "<cmd1>"... | parallel --stdin
   help [<cmd>] [--json] | version [--json]
 
 Global Flags:
   -s, --session <id> (env: BROWSERMCP_SESSION) | -i, --instance <id> (before snapshot/find/tab; env: BROWSERMCP_INSTANCE)
+  --window <id|new> | --tab <id> | --parallel | --concurrency <1..16> | --no-retry
   --json | -q, --quiet | --full/--no-cap | --bail/--keep-going | --mode auto|native|debugger | --port <p> | --caps cdp | -h | -V`;
 
 export const HELP_COMMANDS: HelpCommandEntry[] = [
@@ -94,11 +99,13 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
     name: "click",
     category: "interaction",
     usage:
-      "click <target> [--double] [--force] [--button left|right|middle] [--modifiers ...]",
-    help: "Clicks an element's center (ref e12, Playwright locator, or CSS selector). --force bypasses actionability/occlusion checks.",
+      "click <target> [--double] [--force] [--no-settle] [--wait-nav [<ms>]] [--button left|right|middle] [--modifiers ...]",
+    help: "Clicks an element's center (ref e12, Playwright locator, or CSS selector). Runs zero-CDP natively for plain CSS targets in auto mode; --force bypasses actionability/occlusion checks, --no-settle skips post-click settle wait, and --wait-nav waits for navigation.",
     flags: {
       double: "boolean",
       force: "boolean",
+      "no-settle": "boolean",
+      "wait-nav": "string",
       button: "string",
       modifiers: "string",
     },
@@ -134,9 +141,14 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
   {
     name: "fill",
     category: "interaction",
-    usage: 'fill <target> "<text>" [--submit]',
-    help: "Replaces an input/textarea/contenteditable value; --submit presses Enter.",
-    flags: { submit: "boolean" },
+    usage:
+      'fill <target> "<text>" [--submit] [--no-settle] [--wait-nav [<ms>]]',
+    help: "Replaces an input/textarea/contenteditable value (zero-CDP native-first for CSS targets); --submit presses Enter, --no-settle skips settle wait.",
+    flags: {
+      submit: "boolean",
+      "no-settle": "boolean",
+      "wait-nav": "string",
+    },
     maxArgs: 2,
     example: 'browsermcp fill e4 "alice@example.com" --submit',
   },
@@ -152,8 +164,9 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
   {
     name: "press",
     category: "interaction",
-    usage: "press <key>",
+    usage: "press <key> [--no-settle] [--wait-nav [<ms>]]",
     help: "Presses a key or shortcut (Enter, Escape, Tab, Control+a).",
+    flags: { "no-settle": "boolean", "wait-nav": "string" },
     maxArgs: 1,
     example: "browsermcp press Enter",
   },
@@ -215,20 +228,45 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
     name: "tab",
     category: "session",
     usage:
-      "tab list | tab new [--instance <id>] [<url>] | tab select <id> | tab close [<id>]",
-    help: "Lists tabs, opens a session AI tab (optionally in --instance), selects, or closes an AI tab.",
-    flags: { instance: "string", browser: "string" },
+      "tab list [--instance <id>] [--window <id>] [--session <id>] [--yours] | tab new [--instance <id>] [--window <id|new>] [--active] [<url>] | tab select <id> | tab activate <id> [--focus] | tab close [<id> | --all-ai]",
+    help: "Lists tabs (with optional instance/window/session/yours filters), opens a background AI tab (optionally in a specific instance or window), switches/activates a tab, or closes AI-opened tabs (never closes user tabs).",
+    flags: {
+      instance: "string",
+      browser: "string",
+      window: "string",
+      session: "string",
+      yours: "boolean",
+      active: "boolean",
+      focus: "boolean",
+      "all-ai": "boolean",
+    },
     maxArgs: 2,
     example:
-      "browsermcp tab new --instance instance-a1b2c3 https://example.com",
+      "browsermcp tab new --instance instance-a1b2c3 --window new https://example.com",
+  },
+  {
+    name: "window",
+    category: "window",
+    usage:
+      "window list [--instance <id>] | window new [--instance <id>] [--url <url>] [--focus] [--state normal|minimized|maximized] | window focus <windowId> | window close <windowId>",
+    help: "Lists browser windows, creates an isolated background normal window (focused:false by default so it never steals focus), focuses a window, or closes a pure AI-owned window (refuses if any user tab is open).",
+    flags: {
+      instance: "string",
+      browser: "string",
+      url: "string",
+      focus: "boolean",
+      state: "string",
+    },
+    maxArgs: 2,
+    example: "browsermcp window new --url https://example.com",
   },
   {
     name: "instance",
     category: "instance",
     usage:
-      "instance list | instance use <id|label> | instance default [<id|label> | --clear] | instance current",
-    help: "Lists Chrome profiles (max 8), binds this session (use), or gets/sets/clears the persisted global default browser.",
-    flags: { clear: "boolean" },
+      "instance list [--verbose] | instance use <id|label> | instance default [<id|label> | --clear] | instance current",
+    help: "Lists Chrome profiles (default max 16; configurable via BROWSERMCP_MAX_BROWSERS), binds this session (use), or gets/sets/clears the persisted global default browser.",
+    flags: { clear: "boolean", verbose: "boolean" },
     maxArgs: 2,
     aliases: ["browser"],
     example: "browsermcp instance default instance-a1b2c3",
@@ -237,12 +275,19 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
     name: "session",
     category: "session",
     usage:
-      "session new [<id>] | session list | session info [<id>] | session close [<id>] [--all]",
-    help: "Allocates/closes isolated task-N sessions (CLI only; MCP exposes list|info). Never closes user tabs.",
-    flags: { all: "boolean" },
+      "session new [<id>] [--name <title>] [--color <color>] [--window <id|new>] [--new-window] [--isolation tab-group|window] | session list | session info [<id>] | session gc | session close [<id>] [--all]",
+    help: "Allocates, inspects, garbage-collects, or closes isolated task-N sessions (with optional named/colored tab group and dedicated window; MCP exposes list|info|gc). Never closes user tabs.",
+    flags: {
+      all: "boolean",
+      name: "string",
+      color: "string",
+      window: "string",
+      "new-window": "boolean",
+      isolation: "string",
+    },
     maxArgs: 2,
     aliases: ["close"],
-    example: "S=$(browsermcp session new)",
+    example: "S=$(browsermcp session new --name research --window new)",
   },
   {
     name: "snapshot",
@@ -420,9 +465,10 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
     name: "requests",
     category: "debug",
     usage:
-      'requests [--static] [--filter "<text>"] [--method <m>] [--status <s>] [--type <t>] [--format text|json] [--clear] [--max N|all] [--path <file>|--save]',
-    help: "Lists/clears recent network requests (up to 500). --status accepts codes, 2xx/4xx/5xx, or failed. --path/--save exports complete output.",
+      'requests [--arm] [--static] [--filter "<text>"] [--method <m>] [--status <s>] [--type <t>] [--format text|json] [--clear] [--max N|all] [--path <file>|--save]',
+    help: "Lists/clears recent network requests (up to 500); --arm enables passive zero-CDP capture in auto/native mode. --status accepts codes, 2xx/4xx/5xx, or failed. --path/--save exports complete output.",
     flags: {
+      arm: "boolean",
       static: "boolean",
       filter: "string",
       method: "string",
@@ -477,12 +523,20 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
   {
     name: "batch",
     category: "batch",
-    usage: 'batch "<cmd1>" "<cmd2>"... [--bail|--keep-going] | batch --stdin',
-    help: "Runs multiple commands in one call; --stdin accepts JSON string[][] (starts with [, avoids shell escaping) or line DSL.",
-    flags: { stdin: "boolean", bail: "boolean", "keep-going": "boolean" },
+    usage:
+      'batch "<cmd1>" "<cmd2>"... [--bail|--keep-going] [--parallel] [--concurrency <1..16>] | parallel [--concurrency <1..16>] "<cmd1>"... | parallel --stdin',
+    help: "Runs multiple commands in one call; add --parallel (or use `parallel`) with optional --concurrency 1..16 (default 4) to execute independent steps concurrently without one failure aborting siblings. --stdin accepts JSON string[][] (starts with [, avoids shell escaping) or line DSL.",
+    flags: {
+      stdin: "boolean",
+      bail: "boolean",
+      "keep-going": "boolean",
+      parallel: "boolean",
+      concurrency: "string",
+    },
+    aliases: ["parallel"],
     maxArgs: null,
     example:
-      'browsermcp batch --stdin --json <<< \'[["goto","https://example.com"],["get","markdown","--save"]]\'',
+      'browsermcp parallel --concurrency 4 --stdin --json <<< \'[["tab","new","https://example.com"],["tab","new","https://iana.org"]]\'',
   },
   {
     name: "help",
@@ -513,16 +567,17 @@ export const HELP_COMMANDS: HelpCommandEntry[] = [
   {
     name: "doctor",
     category: "debug",
-    usage: "doctor [--port <p>] [--max-events <n>] [--strict] [--json]",
-    help: "Checks CLI/daemon versions, stale dist builds, port ownership, extension capabilities, and diagnostics. Exits non-zero on errors (or warnings with --strict).",
+    usage: "doctor [--port <p>] [--max-events <n>] [--fix] [--strict] [--json]",
+    help: "Checks CLI/daemon versions, stale dist builds, sandbox network isolation, port ownership, extension capabilities, and diagnostics. Exits non-zero on blocking errors (or any warning with --strict); --fix cleans zombie locks and restarts stale daemons safely.",
     flags: {
       port: "string",
       "max-events": "string",
+      fix: "boolean",
       strict: "boolean",
       json: "boolean",
     },
     maxArgs: 0,
-    example: "browsermcp doctor --strict --json",
+    example: "browsermcp doctor --fix --json",
   },
   {
     name: "version",
@@ -589,9 +644,11 @@ export function helpJsonPayload(command?: HelpCommandEntry): unknown {
     ok: true,
     concepts: {
       instance:
-        "Independent Chrome profile with its own cookies, logins, and pages (max 8); select with --instance <id> or instance use <id>.",
+        "Independent Chrome profile with its own cookies, logins, and pages (default max 16; BROWSERMCP_MAX_BROWSERS); select with --instance <id> or instance use <id>.",
+      window:
+        "Isolated Chrome window inside an instance (created background/normal by default to avoid stealing focus); manage with window list|new|focus|close or --window <id|new>.",
       session:
-        "Isolated task tab group (task-1, task-2...) inside an instance; allocate with session new and pass --session <id>.",
+        "Isolated task tab group (task-1, task-2...) inside an instance/window; allocate with session new and pass --session <id>.",
     },
     commands: HELP_COMMANDS,
     targets: TARGETS_HELP,

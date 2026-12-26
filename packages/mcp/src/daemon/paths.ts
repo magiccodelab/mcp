@@ -48,6 +48,16 @@ export function daemonStartingPath(home: string, port?: number): string {
   );
 }
 
+/** Exclusive (`O_EXCL`) cold-start lock acquired by one client before spawning a daemon, preventing concurrent cold-start split-brain storms */
+export function daemonStartLockPath(home: string, port?: number): string {
+  return path.join(
+    home,
+    isDefaultRelayPort(port)
+      ? "daemon.start.lock"
+      : `daemon-${port}.start.lock`,
+  );
+}
+
 export function daemonLogPath(home: string, port?: number): string {
   return path.join(
     home,

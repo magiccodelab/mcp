@@ -51,8 +51,28 @@ export async function settled(
   ctx: StepContext,
   page: Page,
   action: () => Promise<unknown>,
+  options?: { settle?: boolean; waitNavMs?: number },
 ) {
-  const { loadTimedOut } = await withSettle(page, action);
+  const noSettle =
+    options?.settle === false || Boolean(ctx.args.flags["no-settle"]);
+  const waitNavFlag = ctx.args.flags["wait-nav"];
+  let waitNavMs = options?.waitNavMs;
+  if (waitNavMs === undefined && waitNavFlag !== undefined) {
+    if (waitNavFlag === true) {
+      waitNavMs = 500;
+    } else {
+      const parsed = Number(waitNavFlag);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new StepError("--wait-nav takes milliseconds (>= 0)");
+      }
+      waitNavMs = Math.min(parsed, 10_000);
+    }
+  }
+  const { loadTimedOut } = await withSettle(page, action, {
+    settle: !noSettle,
+    waitNavMs,
+    signal: ctx.signal,
+  });
   if (loadTimedOut) ctx.note("the page is still loading");
 }
 
@@ -168,7 +188,7 @@ async function getOrCreateIsolatedWorld(
   const frameId = tree.frameTree.frame.id;
   const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
     frameId,
-    worldName: "browsermcp-isolated",
+    worldName: "",
     grantUniveralAccess: true,
   });
   const onNav = (frame: unknown) => {

@@ -9,6 +9,7 @@ import type {
   SessionIO,
   SessionInfo,
   SessionSummary,
+  ToolCallOptions,
 } from "@/contracts";
 
 type StubSession = SessionInfo & {
@@ -32,6 +33,8 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
     mode: session.mode ?? (session.kind === "api" ? "native" : "auto"),
     persistent: session.persistent,
     ...(session.instanceId ? { instanceId: session.instanceId } : {}),
+    ...(session.windowId !== undefined ? { windowId: session.windowId } : {}),
+    ...(session.isolation ? { isolation: session.isolation } : {}),
     ...(session.groupColor ? { groupColor: session.groupColor } : {}),
     currentTabId: session.currentTabId,
     tabs: [...session.tabs.entries()].map(([tabId, origin]) => ({
@@ -46,14 +49,39 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
   const executeStep = async (
     session: StubSession,
     tokens: string[],
+    callOptions?: { io?: SessionIO; signal?: AbortSignal },
   ): Promise<string> => {
+    const io = callOptions?.io ?? session.io;
+    const signal = callOptions?.signal;
     const [command = "", ...rest] = tokens;
     const argument = rest.join(" ");
     switch (command) {
       case "echo":
         return argument;
       case "sleep":
-        await new Promise((resolve) => setTimeout(resolve, Number(argument)));
+        await new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error("Aborted"),
+            );
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(
+              signal?.reason instanceof Error
+                ? signal.reason
+                : new Error("Aborted"),
+            );
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, Number(argument));
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
         return "slept";
       case "app":
         return `${session.group.id} ${session.group.clientName ?? session.group.name}`;
@@ -64,6 +92,8 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
           mode: session.mode,
           persistent: session.persistent,
           instanceId: session.instanceId,
+          windowId: session.windowId,
+          isolation: session.isolation,
           group: session.group,
         });
       case "caps":
@@ -71,12 +101,12 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
       case "pid":
         return String(process.pid);
       case "read": {
-        const file = await session.io.readFile(argument);
+        const file = await io.readFile(argument);
         return `${file.name} ${file.mimeType} ${file.buffer.toString()}`;
       }
       case "write": {
         const [path = "", ...content] = rest;
-        return await session.io.writeFile(path, Buffer.from(content.join(" ")));
+        return await io.writeFile(path, Buffer.from(content.join(" ")));
       }
       case "unavailable":
         return backend.unavailableReason() ?? "available";
@@ -187,7 +217,7 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
       return browser;
     },
     busy: () => inFlight > 0,
-    async callTool(sessionId, _name, args) {
+    async callTool(sessionId, _name, args, options?: ToolCallOptions) {
       const session = sessions.get(sessionId);
       if (!session) {
         throw new Error(`No session ${sessionId}`);
@@ -196,7 +226,10 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
       inFlight++;
       try {
         const tokens = String(args?.commands ?? "").split(" ");
-        const text = await executeStep(session, tokens);
+        const text = await executeStep(session, tokens, {
+          io: options?.io,
+          signal: options?.signal,
+        });
         return { content: [{ type: "text", text }] };
       } catch (error) {
         return {
@@ -258,7 +291,10 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
         let firstError: string | undefined;
         for (const [index, step] of rawSteps.entries()) {
           try {
-            const output = await executeStep(session, step.tokens);
+            const output = await executeStep(session, step.tokens, {
+              io: options?.io,
+              signal: options?.signal,
+            });
             steps.push({
               step: index + 1,
               command: step.command,

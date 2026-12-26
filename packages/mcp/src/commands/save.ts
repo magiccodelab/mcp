@@ -7,7 +7,7 @@ import type { Locator, Page } from "playwright-core";
 
 import { ACTION_TIMEOUT_MS, resolveOne } from "@/commands/actions";
 import type { StepContext } from "@/commands/commands";
-import { timeoutFlag } from "@/commands/handlers/shared";
+import { isNativeFallbackError, timeoutFlag } from "@/commands/handlers/shared";
 import { StepError } from "@/commands/output";
 import { parseTarget } from "@/commands/targets";
 import { TIMEOUT_MAX_MS } from "@/commands/types";
@@ -110,13 +110,31 @@ function pathArg(value: string | true | undefined): string | undefined {
 }
 
 export async function pdf(ctx: StepContext): Promise<void> {
+  if (ctx.signal?.aborted) throw new StepError("PDF export aborted");
   const page = await ctx.page();
   const cdp = await ctx.internalCdp();
-  const { data } = await cdp.send("Page.printToPDF", {
+  const printPromise = cdp.send("Page.printToPDF", {
     printBackground: true,
     landscape: !!ctx.args.flags.landscape,
     preferCSSPageSize: true,
   });
+  printPromise.catch(() => {});
+  let onAbort: (() => void) | undefined;
+  const { data } = await (ctx.signal
+    ? Promise.race([
+        printPromise,
+        new Promise<never>((_, reject) => {
+          if (ctx.signal!.aborted) {
+            reject(new StepError("PDF export aborted"));
+            return;
+          }
+          onAbort = () => reject(new StepError("PDF export aborted"));
+          ctx.signal!.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]).finally(() => {
+        if (onAbort) ctx.signal?.removeEventListener("abort", onAbort);
+      })
+    : printPromise);
   const buffer = Buffer.from(data, "base64");
   const title = await page.title().catch(() => "");
   const saved = await save(
@@ -307,25 +325,163 @@ async function targetUrl(
   return { ...found, locator };
 }
 
+const NATIVE_FETCH_SCRIPT = `async (url, max, timeoutMs) => {
+  const absolute = new URL(url, document.baseURI).href;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetch(absolute, { signal: controller.signal, credentials: "include" });
+    } catch (error) {
+      if (timedOut) return { ok: false, reason: "timeout", url: absolute };
+      return { ok: false, reason: "fetch", message: String(error?.message ?? error), url: absolute };
+    }
+    if (!response.ok) {
+      return { ok: false, reason: "status", status: response.status, text: response.statusText, url: response.url || absolute };
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (declared > max) {
+      void response.body?.cancel();
+      return { ok: false, reason: "size", size: declared, url: response.url };
+    }
+    const chunks = [];
+    let size = 0;
+    const reader = response.body?.getReader();
+    try {
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > max) {
+          void reader.cancel();
+          return { ok: false, reason: "size", size, url: response.url };
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      if (timedOut) return { ok: false, reason: "timeout", url: response.url || absolute };
+      return { ok: false, reason: "fetch", message: String(error?.message ?? error), url: response.url || absolute };
+    }
+    let binary = "";
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i += 0x8000) {
+        binary += String.fromCharCode(...chunk.subarray(i, i + 0x8000));
+      }
+    }
+    return {
+      ok: true,
+      base64: btoa(binary),
+      size,
+      type: response.headers.get("content-type") ?? "",
+      disposition: response.headers.get("content-disposition"),
+      url: response.url || absolute,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}`;
+
 export async function download(ctx: StepContext): Promise<void> {
-  const page = await ctx.page();
   const arg = ctx.args.positional[0]?.text;
   if (!arg) throw new StepError("Missing <url> or <target>");
   const path = pathArg(ctx.args.flags.path);
   const timeoutMs = timeoutFlag(ctx.args, DEFAULT_DOWNLOAD_TIMEOUT_MS);
-  const {
-    url,
-    name: linkName,
-    locator,
-  } = isUrlArgument(arg)
-    ? { url: arg, name: null, locator: undefined }
-    : await targetUrl(page, arg);
-  const result = await fetchInPage(
-    locator ?? page,
-    url,
-    DOWNLOAD_MAX_BYTES,
-    timeoutMs,
-  );
+
+  let result: Fetched | null = null;
+  let linkName: string | null = null;
+
+  // Zero-CDP native download fast path for URL arguments or plain CSS targets
+  const parsedTarget = isUrlArgument(arg) ? undefined : parseTarget(arg);
+  if (
+    ctx.native?.preferred &&
+    ctx.native?.available &&
+    (!parsedTarget || parsedTarget.kind === "css")
+  ) {
+    const tabId = ctx.native.requireTabId();
+    try {
+      let fetchUrl = arg;
+      if (parsedTarget && parsedTarget.kind === "css") {
+        const { value } = await ctx.native.executeScript(tabId, {
+          world: "ISOLATED",
+          args: [parsedTarget.selector],
+          code: `(sel) => {
+            const els = document.querySelectorAll(sel);
+            if (els.length === 0) return { status: "missing" };
+            if (els.length > 1) return { status: "multiple", count: els.length };
+            const el = els[0];
+            const link = el.closest("a[href], area[href]");
+            if (link) return { status: "ok", url: link.href, name: link.getAttribute("download") };
+            const url = el.currentSrc || el.src || (el instanceof HTMLObjectElement ? el.data : "") || el.querySelector("source[src]")?.getAttribute("src") || "";
+            if (!url) return { status: "no-src" };
+            return { status: "ok", url: new URL(url, document.baseURI).href, name: null };
+          }`,
+          timeoutMs: 5_000,
+        });
+        const resolved = value as {
+          status?: string;
+          count?: number;
+          url?: string;
+          name?: string | null;
+        };
+        if (resolved?.status === "multiple") {
+          throw new StepError(
+            `${parsedTarget.source} matched ${resolved.count} elements. Narrow the selector or use a ref`,
+          );
+        }
+        if (resolved?.status === "no-src") {
+          throw new StepError(
+            `${parsedTarget.source} isn't a link and has no src. Target the <a>, <img>, <video> or <object>, or pass the URL`,
+          );
+        }
+        if (resolved?.status === "missing") {
+          if (ctx.native.strict) {
+            throw new StepError(`Nothing matches ${parsedTarget.source}`);
+          }
+          fetchUrl = "";
+        } else if (resolved?.url) {
+          fetchUrl = resolved.url;
+          linkName = resolved.name ?? null;
+        }
+      }
+      if (fetchUrl) {
+        const { value } = await ctx.native.executeScript(tabId, {
+          world: "MAIN",
+          args: [fetchUrl, DOWNLOAD_MAX_BYTES, timeoutMs],
+          code: NATIVE_FETCH_SCRIPT,
+          timeoutMs: timeoutMs + 2_000,
+        });
+        if (value && typeof value === "object" && "ok" in value) {
+          result = value as Fetched;
+        }
+      }
+    } catch (error) {
+      if (error instanceof StepError) throw error;
+      if (ctx.native.strict || !isNativeFallbackError(error)) {
+        throw error;
+      }
+      result = null;
+    }
+  }
+
+  if (!result) {
+    const page = await ctx.page();
+    const {
+      url,
+      name: resolvedLinkName,
+      locator,
+    } = isUrlArgument(arg)
+      ? { url: arg, name: null, locator: undefined }
+      : await targetUrl(page, arg);
+    linkName = resolvedLinkName;
+    result = await fetchInPage(
+      locator ?? page,
+      url,
+      DOWNLOAD_MAX_BYTES,
+      timeoutMs,
+    );
+  }
   if (!result.ok) {
     if (result.reason === "timeout") {
       throw new StepError(

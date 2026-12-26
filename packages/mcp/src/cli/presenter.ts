@@ -27,7 +27,13 @@ export function presentError(
   message: string,
   exitCode: 1 | 2,
   mode: OutputMode,
-  extra?: { sessionId?: string; instanceId?: string },
+  extra?: {
+    sessionId?: string;
+    instanceId?: string;
+    errorCode?: string;
+    retryable?: boolean;
+    recoveryHint?: string;
+  },
 ): PresentedOutput {
   if (mode === "json") {
     return {
@@ -37,6 +43,11 @@ export function presentError(
         ...(extra?.instanceId ? { instanceId: extra.instanceId } : {}),
         steps: [],
         error: message,
+        ...(extra?.errorCode ? { errorCode: extra.errorCode } : {}),
+        ...(extra?.retryable !== undefined
+          ? { retryable: extra.retryable }
+          : {}),
+        ...(extra?.recoveryHint ? { recoveryHint: extra.recoveryHint } : {}),
         exitCode,
       }),
       stderr: "",
@@ -45,7 +56,9 @@ export function presentError(
   }
   return {
     stdout: "",
-    stderr: `✗ ${message}`,
+    stderr: extra?.recoveryHint
+      ? `✗ ${message}\n  Hint: ${extra.recoveryHint}`
+      : `✗ ${message}`,
     exitCode,
   };
 }
@@ -209,6 +222,9 @@ export function presentRunResult(
   if (!result.ok && result.error && !printedFailedError) {
     errLines.push(`✗ ${result.error}`);
   }
+  if (!result.ok && result.recoveryHint) {
+    errLines.push(`  Hint: ${result.recoveryHint}`);
+  }
 
   return {
     stdout: outLines.join("\n"),
@@ -257,6 +273,7 @@ export type FormatInstanceListOptions = {
   currentInstanceId?: string;
   defaultInstance?: DefaultInstanceRecord;
   resolvedDefault?: ResolvedDefaultBrowser | null;
+  verbose?: boolean;
 };
 
 export function formatInstanceList(
@@ -306,7 +323,26 @@ export function formatInstanceList(
           ? "*"
           : " ";
     const suffix = tags.length > 0 ? `  [${tags.join(", ")}]` : "";
-    return `${marker} ${instance.instanceId}  ${JSON.stringify(instance.label)}  ${state}  tabs=${instance.tabs}${suffix}`;
+    const telemetry: string[] = [];
+    if (options?.verbose) {
+      if (typeof instance.windowCount === "number") {
+        telemetry.push(`windows=${instance.windowCount}`);
+      }
+      if (typeof instance.inFlightRequests === "number") {
+        telemetry.push(`inFlight=${instance.inFlightRequests}`);
+      }
+      if (typeof instance.attachedTabCount === "number") {
+        telemetry.push(`attached=${instance.attachedTabCount}`);
+      }
+      if (typeof instance.reconnectCount === "number") {
+        telemetry.push(`reconnects=${instance.reconnectCount}`);
+      }
+      if (typeof instance.lastPingRttMs === "number") {
+        telemetry.push(`rtt=${Math.round(instance.lastPingRttMs)}ms`);
+      }
+    }
+    const telemetryStr = telemetry.length > 0 ? `  ${telemetry.join(" ")}` : "";
+    return `${marker} ${instance.instanceId}  ${JSON.stringify(instance.label)}  ${state}  tabs=${instance.tabs}${telemetryStr}${suffix}`;
   });
 
   if (persistedDefaultId) {

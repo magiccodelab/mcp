@@ -14,6 +14,7 @@ import {
 } from "@/commands/actions";
 import {
   fillLike,
+  isNativeFallbackError,
   positional,
   setChecked,
   settled,
@@ -22,7 +23,7 @@ import {
   withCommandPointer,
 } from "@/commands/handlers/shared";
 import { hiddenTabs } from "@/commands/hidden-tabs";
-import { StepError } from "@/commands/output";
+import { sleep, StepError } from "@/commands/output";
 import { parseTarget } from "@/commands/targets";
 import type { CommandDef } from "@/commands/types";
 
@@ -33,37 +34,135 @@ export const interactionCommands: CommandDef[] = [
   {
     name: "click",
     usage:
-      "click <target> [--double] [--button right|middle] [--modifiers Shift,Control] [--force]",
-    help: "Clicks the element's center after scrolling it into view. Fails if it's hidden, disabled or covered (naming what covers it); --force skips those actionability checks. Waits for a navigation it starts.",
-    flags: { double: false, button: true, modifiers: true, force: false },
+      "click <target> [--double] [--button right|middle] [--modifiers Shift,Control] [--force] [--no-settle] [--wait-nav [<ms>]]",
+    help: "Clicks the element's center after scrolling it into view. Fails if it's hidden, disabled or covered (naming what covers it); --force skips those actionability checks. Uses zero-CDP native click for plain CSS targets in auto/native mode. Observes briefly for navigation (--no-settle to skip, --wait-nav [ms] to extend).",
+    flags: {
+      double: false,
+      button: true,
+      modifiers: true,
+      force: false,
+      "no-settle": false,
+      "wait-nav": true,
+    },
     maxArgs: 1,
     async run(ctx) {
-      const page = await ctx.page();
       const t = target(ctx.args);
-      const locator = await resolveOne(page, t);
+      const button = ctx.args.flags.button;
+      if (
+        button !== undefined &&
+        !["left", "right", "middle"].includes(String(button))
+      ) {
+        throw new StepError("--button is left, right or middle");
+      }
+      const modifiers =
+        typeof ctx.args.flags.modifiers === "string"
+          ? ctx.args.flags.modifiers.split(",").map((key) => {
+              const name = key.trim();
+              if (!MODIFIERS.includes(name as (typeof MODIFIERS)[number])) {
+                throw new StepError(
+                  `--modifiers takes ${MODIFIERS.join(", ")}`,
+                );
+              }
+              return name as (typeof MODIFIERS)[number];
+            })
+          : undefined;
+
+      // Zero-CDP native click fast path for plain CSS targets when CDP is not already attached
+      // (in `auto` mode, an already-attached tab reuses its CDP session + `settled()` so console/network
+      // observers and SPA event ticks settle consistently without extra debugger overhead).
+      const alreadyAttached = Boolean(ctx.isCdpAttached?.());
+      const canUseNative =
+        Boolean(ctx.native?.preferred && ctx.native?.available) &&
+        (Boolean(ctx.native?.strict) || !alreadyAttached) &&
+        t.kind === "css" &&
+        !ctx.args.flags.double &&
+        (button === undefined || button === "left") &&
+        !modifiers;
+      if (canUseNative) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          const queryRes = (
+            await ctx.native.interact(tabId, {
+              action: "query",
+              params: { selector: t.selector },
+            })
+          ).value as { count?: number; visible?: boolean } | undefined;
+          const count = queryRes?.count ?? 0;
+          if (count > 1) {
+            throw new StepError(
+              `${t.source} matched ${count} elements. Use a ref from \`snapshot -i\`, add { exact: true }, or pick one with .first() or .nth(i)`,
+            );
+          }
+          if (
+            count === 1 &&
+            (queryRes?.visible !== false || ctx.args.flags.force)
+          ) {
+            const beforeTab = !ctx.args.flags["no-settle"]
+              ? await ctx.native.getTab(tabId).catch(() => null)
+              : null;
+            await ctx.native.interact(tabId, {
+              action: "click",
+              params: { selector: t.selector },
+            });
+            if (!ctx.args.flags["no-settle"] && !ctx.signal?.aborted) {
+              const waitNavFlag = ctx.args.flags["wait-nav"];
+              let observeMs = 80;
+              if (waitNavFlag !== undefined) {
+                if (waitNavFlag === true) {
+                  observeMs = 500;
+                } else {
+                  const parsed = Number(waitNavFlag);
+                  if (!Number.isFinite(parsed) || parsed < 0) {
+                    throw new StepError("--wait-nav takes milliseconds (>= 0)");
+                  }
+                  observeMs = Math.min(parsed, 10_000);
+                }
+              }
+              if (observeMs > 0) {
+                await sleep(observeMs);
+              }
+              if (!ctx.signal?.aborted) {
+                const afterTab = await ctx.native
+                  .getTab(tabId)
+                  .catch(() => null);
+                if (
+                  afterTab &&
+                  (afterTab.status === "loading" ||
+                    (beforeTab &&
+                      afterTab.url !== beforeTab.url &&
+                      afterTab.status !== "complete"))
+                ) {
+                  await ctx.native
+                    .wait(tabId, { timeoutMs: 10_000 })
+                    .catch(() => {
+                      ctx.note("the page is still loading");
+                    });
+                }
+              }
+            }
+            return;
+          }
+          if (ctx.native.strict) {
+            throw new StepError(
+              count === 0
+                ? `Nothing matches ${t.source}. Run \`find "<text>"\` or \`snapshot -i\` to see what's on the page`
+                : `${t.source} isn't visible`,
+            );
+          }
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
+      const page = await ctx.page();
+      const locator = await resolveOne(page, t, undefined, ctx.signal);
       await withPointer(
         locator,
         t.source,
         async (point) => {
-          const button = ctx.args.flags.button;
-          if (
-            button !== undefined &&
-            !["left", "right", "middle"].includes(String(button))
-          ) {
-            throw new StepError("--button is left, right or middle");
-          }
-          const modifiers =
-            typeof ctx.args.flags.modifiers === "string"
-              ? ctx.args.flags.modifiers.split(",").map((key) => {
-                  const name = key.trim();
-                  if (!MODIFIERS.includes(name as (typeof MODIFIERS)[number])) {
-                    throw new StepError(
-                      `--modifiers takes ${MODIFIERS.join(", ")}`,
-                    );
-                  }
-                  return name as (typeof MODIFIERS)[number];
-                })
-              : undefined;
           await settled(ctx, page, () =>
             click(page, point, {
               button: button as "left" | undefined,
@@ -117,7 +216,6 @@ export const interactionCommands: CommandDef[] = [
     flags: { in: true },
     maxArgs: 2,
     async run(ctx) {
-      const page = await ctx.page();
       const first = ctx.args.positional[0];
       if (!first) {
         throw new StepError("Missing down, up, top, bottom or <target>");
@@ -131,7 +229,49 @@ export const interactionCommands: CommandDef[] = [
             "scroll <target> takes no <px> or --in. Use scroll down|up [<px>] --in <target>",
           );
         }
-        const locator = await resolveOne(page, parseTarget(first.text));
+        const parsedTarget = parseTarget(first.text);
+        if (
+          ctx.native?.preferred &&
+          ctx.native?.available &&
+          parsedTarget.kind === "css"
+        ) {
+          const tabId = ctx.native.requireTabId();
+          try {
+            const { value } = await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [parsedTarget.selector],
+              code: `(sel) => {
+                const els = document.querySelectorAll(sel);
+                if (els.length === 0) return { status: "missing" };
+                if (els.length > 1) return { status: "multiple", count: els.length };
+                els[0].scrollIntoView({ block: "center", behavior: "instant" });
+                return { status: "ok" };
+              }`,
+            });
+            const outcome = value as { status?: string; count?: number };
+            if (outcome?.status === "ok") return;
+            if (outcome?.status === "multiple") {
+              throw new StepError(
+                `${parsedTarget.source} matched ${outcome.count} elements. Narrow the selector or use a ref`,
+              );
+            }
+            if (ctx.native.strict) {
+              throw new StepError(`Nothing matches ${parsedTarget.source}`);
+            }
+          } catch (error) {
+            if (error instanceof StepError) throw error;
+            if (ctx.native.strict || !isNativeFallbackError(error)) {
+              throw error;
+            }
+          }
+        }
+        const page = await ctx.page();
+        const locator = await resolveOne(
+          page,
+          parsedTarget,
+          undefined,
+          ctx.signal,
+        );
         await hiddenTabs.ensureVisible(page);
         await locator.evaluate(
           (el) => el.scrollIntoView({ block: "center", behavior: "instant" }),
@@ -149,10 +289,63 @@ export const interactionCommands: CommandDef[] = [
         throw new StepError("<px> is a number of pixels, more than 0");
       }
       const inFlag = ctx.args.flags.in;
-      const area =
-        typeof inFlag === "string"
-          ? await resolveOne(page, parseTarget(inFlag))
-          : page.locator(":root");
+      const inTarget =
+        typeof inFlag === "string" ? parseTarget(inFlag) : undefined;
+
+      // Zero-CDP native scroll fast path
+      if (
+        ctx.native?.preferred &&
+        ctx.native?.available &&
+        (!inTarget || inTarget.kind === "css")
+      ) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          const { value } = await ctx.native.interact(tabId, {
+            action: "scroll",
+            params: {
+              direction,
+              ...(px !== null ? { distance: px } : {}),
+              ...(inTarget ? { selector: inTarget.selector } : {}),
+              steps: 1,
+              minStepDelayMs: 0,
+              maxStepDelayMs: 0,
+            },
+          });
+          const res = value as
+            | {
+                scrollTop?: number;
+                scrollHeight?: number;
+                clientHeight?: number;
+              }
+            | undefined;
+          const max = Math.max(
+            0,
+            Math.round((res?.scrollHeight ?? 0) - (res?.clientHeight ?? 0)),
+          );
+          const top = Math.round(res?.scrollTop ?? 0);
+          // If the root didn't scroll at all and user didn't pass `--in`, an inner pane may scroll:
+          // allow CDP fallback in `auto` mode only if needed, or report cleanly in `native` mode.
+          if (max > 0 || inTarget || ctx.native.strict) {
+            const what = inTarget ? "the scroll area" : "the page";
+            if (max <= 0) ctx.note(`${what} doesn't scroll`);
+            else if (top >= max - 1)
+              ctx.note(`at the bottom of ${what}, ${max} px`);
+            else if (top <= 0) ctx.note(`at the top of ${what}`);
+            else ctx.note(`at ${top} of ${max} px`);
+            return;
+          }
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
+      const page = await ctx.page();
+      const area = inTarget
+        ? await resolveOne(page, inTarget, undefined, ctx.signal)
+        : page.locator(":root");
       await hiddenTabs.ensureVisible(page);
       const { top, max, inner } = await area.evaluate(
         (el, [dir, stepPx, isPage]) => {
@@ -275,9 +468,10 @@ export const interactionCommands: CommandDef[] = [
   },
   {
     name: "fill",
-    usage: 'fill <target> "<text>" [--submit]',
-    help: "Replaces the field's value (input, textarea, contenteditable) at once, without key presses. For a field that reacts to typing (autocomplete, search as you type), click it and use type. --submit presses Enter after. The text isn't echoed back.",
-    flags: { submit: false },
+    usage:
+      'fill <target> "<text>" [--submit] [--no-settle] [--wait-nav [<ms>]]',
+    help: "Replaces the field's value (input, textarea, contenteditable) at once, without key presses. Uses zero-CDP native input for CSS targets in auto/native mode. For a field that reacts to typing (autocomplete, search as you type), click it and use type. --submit presses Enter after. The text isn't echoed back.",
+    flags: { submit: false, "no-settle": false, "wait-nav": true },
     maxArgs: 2,
     echo: (args) =>
       `fill${args.positional.length >= 2 ? ` ${args.positional[0].text}` : ""}${args.flags.submit ? " --submit" : ""}`,
@@ -287,10 +481,58 @@ export const interactionCommands: CommandDef[] = [
           'fill takes a target and the text: fill <target> "<text>"',
         );
       }
-      const page = await ctx.page();
       const t = target(ctx.args);
       const text = positional(ctx.args, 1, '"<text>"');
-      const locator = await resolveOne(page, t);
+
+      // Zero-CDP native input fast path for plain CSS targets when CDP is not already attached
+      const alreadyAttached = Boolean(ctx.isCdpAttached?.());
+      if (
+        ctx.native?.preferred &&
+        ctx.native?.available &&
+        (ctx.native.strict || !alreadyAttached) &&
+        t.kind === "css"
+      ) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          const queryRes = (
+            await ctx.native.interact(tabId, {
+              action: "query",
+              params: { selector: t.selector },
+            })
+          ).value as { count?: number } | undefined;
+          const count = queryRes?.count ?? 0;
+          if (count > 1) {
+            throw new StepError(
+              `${t.source} matched ${count} elements. Use a ref from \`snapshot -i\` or pick one with .first() or .nth(i)`,
+            );
+          }
+          if (count === 1) {
+            await ctx.native.interact(tabId, {
+              action: "input",
+              params: {
+                selector: t.selector,
+                value: text,
+                clear: true,
+                submit: Boolean(ctx.args.flags.submit),
+              },
+            });
+            return;
+          }
+          if (ctx.native.strict) {
+            throw new StepError(
+              `Nothing matches ${t.source}. Run \`find "<text>"\` or \`snapshot -i\` to see what's on the page`,
+            );
+          }
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
+      const page = await ctx.page();
+      const locator = await resolveOne(page, t, undefined, ctx.signal);
       const box = await locator.boundingBox().catch(() => null);
       if (box) {
         await moveCursor(page, box.x + box.width / 2, box.y + box.height / 2);
@@ -336,8 +578,10 @@ export const interactionCommands: CommandDef[] = [
   },
   {
     name: "press",
-    usage: "press <key>   # Enter, Escape, ArrowDown, Control+a",
-    help: "Presses a key or combination on the focused element: Enter, Tab, Escape, ArrowDown, Control+a, Meta+Shift+K. Waits for a navigation it starts.",
+    usage:
+      "press <key> [--no-settle] [--wait-nav [<ms>]]   # Enter, Escape, ArrowDown, Control+a",
+    help: "Presses a key or combination on the focused element: Enter, Tab, Escape, ArrowDown, Control+a, Meta+Shift+K. Observes briefly for navigation (--no-settle to skip, --wait-nav [ms] to extend).",
+    flags: { "no-settle": false, "wait-nav": true },
     maxArgs: 1,
     async run(ctx) {
       const page = await ctx.page();

@@ -2470,4 +2470,390 @@ describe("nativeTabOps zero-debugger channel", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("supports native window & group ops (list/create/update/close) and protects windows containing user tabs", async () => {
+    chrome.addTab({
+      id: 1,
+      windowId: 1,
+      url: "https://user-home.example/",
+      active: true,
+    });
+    const key = await createDaemonKey();
+    const { ws } = await startPaired(key);
+
+    // 1. nativeCreateWindow opens a background normal AI window with optional session group
+    const createdWinRes = await request(ws, {
+      method: "nativeCreateWindow",
+      params: {
+        url: "https://worker-a.example/",
+        sessionId: "task-win",
+        groupTitle: "task-win",
+        groupColor: "purple",
+      },
+    });
+    expect(createdWinRes.error).toBeUndefined();
+    const createdWin = createdWinRes.result as {
+      window: {
+        windowId: number;
+        focused: boolean;
+        state: string;
+        aiOwned?: boolean;
+      };
+      tab?: { id: number; windowId: number; origin: string; groupId: number };
+    };
+    expect(createdWin.window.focused).toBe(false);
+    expect(createdWin.window.state).toBe("normal");
+    expect(createdWin.window.aiOwned).toBe(true);
+    expect(createdWin.tab?.origin).toBe("ai");
+    expect(createdWin.tab?.windowId).toBe(createdWin.window.windowId);
+
+    // 2. nativeListWindows & nativeListGroups report the new window & group
+    const listWins = (
+      await request(ws, {
+        method: "nativeListWindows",
+        params: { populateTabs: true },
+      })
+    ).result as {
+      windows: Array<{
+        windowId: number;
+        aiOwned?: boolean;
+        tabIds?: number[];
+      }>;
+    };
+    expect(listWins.windows.map((w) => w.windowId)).toContain(
+      createdWin.window.windowId,
+    );
+    expect(
+      listWins.windows.find((w) => w.windowId === createdWin.window.windowId)
+        ?.aiOwned,
+    ).toBe(true);
+
+    const listGroups = (
+      await request(ws, {
+        method: "nativeListGroups",
+        params: { windowId: createdWin.window.windowId },
+      })
+    ).result as {
+      groups: Array<{
+        groupId: number;
+        title: string;
+        color: string;
+        tabIds: number[];
+      }>;
+    };
+    expect(listGroups.groups).toHaveLength(1);
+    expect(listGroups.groups[0]!.title).toBe("task-win");
+
+    // 3. nativeUpdateGroup updates title, color, collapsed
+    const updatedGroup = (
+      await request(ws, {
+        method: "nativeUpdateGroup",
+        params: {
+          groupId: listGroups.groups[0]!.groupId,
+          title: "renamed-win",
+          color: "cyan",
+          collapsed: true,
+        },
+      })
+    ).result as { group: { title: string; color: string; collapsed: boolean } };
+    expect(updatedGroup.group).toMatchObject({
+      title: "renamed-win",
+      color: "cyan",
+      collapsed: true,
+    });
+
+    // 4. nativeUpdateWindow updates window geometry/state
+    const updatedWin = (
+      await request(ws, {
+        method: "nativeUpdateWindow",
+        params: {
+          windowId: createdWin.window.windowId,
+          width: 1280,
+          height: 800,
+        },
+      })
+    ).result as { window: { width?: number; height?: number } };
+    expect(updatedWin.window.width).toBe(1280);
+    expect(updatedWin.window.height).toBe(800);
+
+    // 5. nativeCloseWindow refuses to close window 1 because it contains a user tab
+    const refusedClose = await request(ws, {
+      method: "nativeCloseWindow",
+      params: { windowId: 1 },
+    });
+    expect(refusedClose.error).toMatch(/user-owned tab/i);
+    expect((refusedClose as { errorCode?: string }).errorCode).toBe(
+      "USER_WINDOW_PROTECTED",
+    );
+    expect(chrome.windows.has(1)).toBe(true);
+
+    // 6. nativeCloseWindow succeeds on the pure-AI window
+    const closedRes = await request(ws, {
+      method: "nativeCloseWindow",
+      params: { windowId: createdWin.window.windowId },
+    });
+    expect(closedRes.error).toBeUndefined();
+    expect(closedRes.result).toMatchObject({ closed: true });
+    expect(chrome.windows.has(createdWin.window.windowId)).toBe(false);
+  });
+
+  it("captures two different windows concurrently without cross-window serialization and defaults nativeActivateTab focusWindow to false", async () => {
+    const win2 = await fakeBrowser.windows.create({
+      url: "https://win2.example/",
+      focused: false,
+      state: "normal",
+    });
+    const win2Id = win2!.id!;
+    const tab1 = chrome.addTab({
+      id: 210,
+      windowId: 1,
+      url: "https://win1.example/",
+      active: true,
+    });
+    const tab2Id = win2!.tabs![0]!.id!;
+
+    const key = await createDaemonKey();
+    const { ws } = await startPaired(key, { captureMinIntervalMs: 120 });
+
+    // nativeActivateTab defaults focusWindow to false (no windows.update({ focused: true }))
+    const winUpdateSpy = vi.spyOn(fakeBrowser.windows, "update");
+    await request(ws, {
+      method: "nativeActivateTab",
+      params: { tabId: tab2Id },
+    });
+    expect(winUpdateSpy).not.toHaveBeenCalled();
+
+    // Slow DPR script on tab1 MUST NOT block tab2's captureVisibleTab in window 2
+    vi.spyOn(fakeBrowser.scripting, "executeScript").mockImplementation(
+      async (inj) => {
+        const target = (inj as { target: { tabId: number } }).target;
+        if (target.tabId === tab1.id) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        return [{ result: 2, frameId: 0, documentId: `doc-${target.tabId}` }];
+      },
+    );
+
+    const captureStarts: Array<{ windowId: number | undefined; at: number }> =
+      [];
+    vi.spyOn(fakeBrowser.tabs, "captureVisibleTab").mockImplementation(
+      async (windowId) => {
+        captureStarts.push({ windowId, at: Date.now() });
+        return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAADklEQVR42mNk+M9QzwAEAAgAAf/7B1IAAAAASUVORK5CYII=";
+      },
+    );
+
+    const [res1, res2] = await Promise.all([
+      request(ws, {
+        method: "nativeCaptureVisibleTab",
+        params: { tabId: tab1.id },
+      }),
+      request(ws, {
+        method: "nativeCaptureVisibleTab",
+        params: { tabId: tab2Id },
+      }),
+    ]);
+    expect((res1.result as NativeCaptureVisibleTabResult).ok).toBe(true);
+    expect((res2.result as NativeCaptureVisibleTabResult).ok).toBe(true);
+    expect(captureStarts).toHaveLength(2);
+    // Both windows captured within a burst (< 80ms apart), NOT delayed by 120ms serial lock!
+    expect(Math.abs(captureStarts[1]!.at - captureStarts[0]!.at)).toBeLessThan(
+      80,
+    );
+    expect(new Set(captureStarts.map((s) => s.windowId))).toEqual(
+      new Set([1, win2Id]),
+    );
+  });
+
+  it("aborts in-flight nativeWait immediately when a cancel frame arrives from the daemon", async () => {
+    const tab = chrome.addTab({ id: 310, url: "https://waiting.example/" });
+    const key = await createDaemonKey();
+    const { ws } = await startPaired(key);
+
+    const reqId = 9876;
+    ws.receive({
+      type: "request",
+      id: reqId,
+      method: "nativeWait",
+      params: {
+        tabId: tab.id,
+        urlIncludes: "never-matches",
+        timeoutMs: 30_000,
+        pollMs: 500,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Send cancel frame
+    ws.receive({ type: "cancel", id: reqId, reason: "caller aborted" });
+
+    const response = await vi.waitFor(() => {
+      const found = ws
+        .messages("response")
+        .find((m) => (m as { id?: number }).id === reqId);
+      if (!found) throw new Error("not yet");
+      return found as { id: number; error?: string; errorCode?: string };
+    });
+    expect(response.error).toMatch(/caller aborted/i);
+    expect(response.errorCode).toBe("CANCELLED");
+  });
+
+  it("skips Chrome-throttled page timers in hidden background tabs and emits realistic click/input events", async () => {
+    const tab = chrome.addTab({
+      id: 320,
+      url: "https://bg-interact.example/",
+      active: false,
+    });
+    const key = await createDaemonKey();
+    const { ws } = await startPaired(key);
+
+    const dispatchedEvents: Array<{
+      type: string;
+      screenX?: number;
+      screenY?: number;
+      detail?: number;
+      code?: string;
+    }> = [];
+    const scrollToCalls: number[] = [];
+
+    class FakeHTMLElement {
+      tagName = "INPUT";
+      value = "";
+      isContentEditable = false;
+      form = null;
+      scrollIntoView() {}
+      focus() {}
+      getBoundingClientRect() {
+        return {
+          left: 100,
+          top: 200,
+          right: 200,
+          bottom: 240,
+          width: 100,
+          height: 40,
+          x: 100,
+          y: 200,
+        };
+      }
+      dispatchEvent(
+        ev: Event & {
+          screenX?: number;
+          screenY?: number;
+          detail?: number;
+          code?: string;
+        },
+      ) {
+        dispatchedEvents.push({
+          type: ev.type,
+          ...(ev.screenX !== undefined && { screenX: ev.screenX }),
+          ...(ev.screenY !== undefined && { screenY: ev.screenY }),
+          ...(ev.detail !== undefined && { detail: ev.detail }),
+          ...(ev.code !== undefined && { code: ev.code }),
+        });
+        return true;
+      }
+    }
+    const targetEl = new FakeHTMLElement();
+    const rootEl = { scrollTop: 0, scrollHeight: 3000, clientHeight: 800 };
+    class FakeUIEvent {
+      type: string;
+      screenX?: number;
+      screenY?: number;
+      detail?: number;
+      code?: string;
+      constructor(type: string, init: Record<string, unknown> = {}) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    }
+
+    vi.stubGlobal("MouseEvent", FakeUIEvent);
+    vi.stubGlobal("PointerEvent", FakeUIEvent);
+    vi.stubGlobal("InputEvent", FakeUIEvent);
+    vi.stubGlobal("KeyboardEvent", FakeUIEvent);
+    vi.stubGlobal("HTMLElement", FakeHTMLElement);
+    vi.stubGlobal("HTMLInputElement", FakeHTMLElement);
+    vi.stubGlobal("HTMLTextAreaElement", class {});
+    vi.stubGlobal("document", {
+      hidden: true,
+      scrollingElement: rootEl,
+      documentElement: rootEl,
+      querySelector: () => targetEl,
+      querySelectorAll: () => [targetEl],
+    });
+    vi.stubGlobal("window", {
+      screenX: 50,
+      screenY: 30,
+      outerHeight: 900,
+      innerHeight: 800,
+      innerWidth: 1200,
+      scrollX: 0,
+      scrollTo: (_x: number, y: number) => {
+        rootEl.scrollTop = y;
+        scrollToCalls.push(y);
+      },
+      getComputedStyle: () => ({
+        display: "block",
+        visibility: "visible",
+        opacity: "1",
+      }),
+    });
+
+    vi.spyOn(fakeBrowser.scripting, "executeScript").mockImplementation(
+      async (injection) => {
+        const spec = injection as {
+          func: (...args: unknown[]) => unknown;
+          args?: unknown[];
+        };
+        const result = await spec.func(...(spec.args ?? []));
+        return [{ result, frameId: 0, documentId: "doc-320" }];
+      },
+    );
+
+    try {
+      const t0 = Date.now();
+      const scrollRes = await request(ws, {
+        method: "nativeInteract",
+        params: {
+          tabId: tab.id,
+          action: "scroll",
+          params: { toBottom: true, maxScrolls: 5 },
+        },
+      });
+      expect(scrollRes.error).toBeUndefined();
+      expect(scrollToCalls.length).toBeGreaterThan(0);
+
+      const clickRes = await request(ws, {
+        method: "nativeInteract",
+        params: {
+          tabId: tab.id,
+          action: "click",
+          params: { selector: "input" },
+        },
+      });
+      expect(clickRes.error).toBeUndefined();
+      const clickEv = dispatchedEvents.find((e) => e.type === "click");
+      expect(clickEv?.detail).toBe(1);
+      // screenX includes window.screenX (50) + clientX (~150) => >= 190
+      expect(clickEv?.screenX).toBeGreaterThanOrEqual(190);
+      // screenY includes window.screenY (30) + chromeOffset (100) + clientY (~220) => >= 340
+      expect(clickEv?.screenY).toBeGreaterThanOrEqual(340);
+
+      const inputRes = await request(ws, {
+        method: "nativeInteract",
+        params: {
+          tabId: tab.id,
+          action: "input",
+          params: { selector: "input", value: "hello world 1234567890" },
+        },
+      });
+      expect(inputRes.error).toBeUndefined();
+      expect(targetEl.value).toBe("hello world 1234567890");
+      expect(dispatchedEvents.some((e) => e.type === "beforeinput")).toBe(true);
+      // All 3 interactions in hidden background tab completed fast (< 500ms), never throttled!
+      expect(Date.now() - t0).toBeLessThan(500);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

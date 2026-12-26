@@ -165,6 +165,8 @@ export function toSessionSummary(
     ...(instanceId ? { instanceId } : {}),
     ...(instanceLabel ? { instanceLabel } : {}),
     ...(instanceSource ? { instanceSource } : {}),
+    ...(session.windowId !== undefined ? { windowId: session.windowId } : {}),
+    ...(session.isolation ? { isolation: session.isolation } : {}),
     ...(session.groupColor ? { groupColor: session.groupColor } : {}),
     currentTabId: session.current,
     tabs: session.ownership.entries(),

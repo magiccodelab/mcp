@@ -5,12 +5,15 @@ import type { Protocol } from "devtools-protocol/types/protocol";
 
 import {
   type BG_PROTECT_CAPABILITY,
+  type CANCEL_CAPABILITY,
   type DEFAULT_INSTANCE_CAPABILITY,
   type DIAGNOSTICS_CAPABILITY,
   type NATIVE_CAPTURE_CAPABILITY,
   type NATIVE_TAB_OPS_CAPABILITY,
   RELAY_MAX_MESSAGE_BYTES,
   type RELAY_PRODUCT,
+  type STRUCTURED_ERRORS_CAPABILITY,
+  type WINDOW_OPS_CAPABILITY,
 } from "./constants.ts";
 
 /** `GET /browsermcp/status`, served with CORS for `chrome-extension://` origins */
@@ -45,6 +48,12 @@ export type RelayCapability =
   | typeof BG_PROTECT_CAPABILITY
   /** Extension and daemon support global unique default browser instance selection and state sync */
   | typeof DEFAULT_INSTANCE_CAPABILITY
+  /** Extension supports native window & tab-group management RPCs (`nativeListWindows`, `nativeCreateWindow`, etc.) */
+  | typeof WINDOW_OPS_CAPABILITY
+  /** Both sides support `{ type: "cancel", id }` cancellation frames for in-flight requests */
+  | typeof CANCEL_CAPABILITY
+  /** Extension error responses include structured `errorCode`, `retryable`, and `retryAfterMs` metadata */
+  | typeof STRUCTURED_ERRORS_CAPABILITY
   | (string & {});
 
 /** Ownership origin of a tab within a task session; only `"ai"` tabs may ever be closed on cleanup */
@@ -329,6 +338,84 @@ export const NATIVE_TAB_OPS_METHODS = [
 
 export type NativeTabOpsMethod = (typeof NATIVE_TAB_OPS_METHODS)[number];
 
+export const WINDOW_OPS_METHODS = [
+  "nativeListWindows",
+  "nativeCreateWindow",
+  "nativeCloseWindow",
+  "nativeUpdateWindow",
+  "nativeListGroups",
+  "nativeUpdateGroup",
+] as const;
+
+export type WindowOpsMethod = (typeof WINDOW_OPS_METHODS)[number];
+
+/** Standard Chrome tab group colors */
+export type TabGroupColor =
+  | "grey"
+  | "blue"
+  | "red"
+  | "yellow"
+  | "green"
+  | "pink"
+  | "purple"
+  | "cyan"
+  | "orange";
+
+/** Structured error codes carried by extension `response` frames when `structuredErrors` is enabled */
+export type ExtensionErrorCode =
+  | "TRANSIENT_CHROME_LOCK"
+  | "TAB_NOT_FOUND"
+  | "WINDOW_NOT_FOUND"
+  | "GROUP_NOT_FOUND"
+  | "USER_TAB_PROTECTED"
+  | "USER_WINDOW_PROTECTED"
+  | "FORBIDDEN_TAB"
+  | "NOT_PAIRED"
+  | "PAUSED"
+  | "TIMEOUT"
+  | "CANCELLED"
+  | "UNSUPPORTED"
+  | "INVALID_PARAMS"
+  | "INTERNAL_ERROR"
+  | (string & {});
+
+/** A normal browser window reported in `ExtensionState.windows` */
+export type ExposedWindow = {
+  windowId: number;
+  focused: boolean;
+  state: TabWindowState;
+  incognito: boolean;
+  tabCount: number;
+  /** True when the window was created by an AI task (or contains only AI-created tabs) */
+  aiOwned?: boolean;
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
+};
+
+/** Extended window descriptor returned by native window RPCs */
+export type NativeWindowInfo = ExposedWindow & {
+  activeTabId?: number;
+  tabIds?: number[];
+};
+
+/** A Chrome tab group reported in `ExtensionState.groups` */
+export type ExposedTabGroup = {
+  groupId: number;
+  windowId: number;
+  title: string;
+  color: string;
+  collapsed: boolean;
+  sessionId?: string;
+  tabCount?: number;
+};
+
+/** Extended tab group descriptor returned by native group RPCs */
+export type NativeTabGroupInfo = ExposedTabGroup & {
+  tabIds: number[];
+};
+
 /** User-configured cleanup behavior when a task session ends or is idle-reclaimed */
 export type SessionCleanupAction = "close-ai-tabs" | "ungroup-only" | "keep";
 
@@ -380,6 +467,10 @@ export type ExposedTab = {
 
 export type ExtensionState = {
   tabs: ExposedTab[];
+  /** Normal windows known to this browser profile (announced when `windowOps` is supported) */
+  windows?: ExposedWindow[];
+  /** Chrome tab groups known to this browser profile (announced when `windowOps` is supported) */
+  groups?: ExposedTabGroup[];
   /** The user pressed **Stop** (or Cancel on Chrome's debugging bar) and hasn't pressed **Resume** */
   paused: boolean;
   /** `pending` until the user clicks **Allow** for this daemon's key; `tabs` is empty meanwhile */
@@ -414,8 +505,14 @@ export type ExtensionRequestMap = {
   };
   /** Opens a background tab in the session's group (creating the group if needed) and marks it `origin: "ai"` */
   createTab: {
-    params: { url?: string; session: SessionGroupInfo };
-    result: { tabId: number };
+    params: {
+      url?: string;
+      session: SessionGroupInfo;
+      windowId?: number;
+      newWindow?: boolean;
+      active?: boolean;
+    };
+    result: { tabId: number; windowId?: number };
   };
   /** Closes a tab */
   closeTab: { params: { tabId: number }; result: void };
@@ -472,6 +569,9 @@ export type ExtensionRequestMap = {
     params: {
       url?: string;
       session: SessionGroupInfo;
+      windowId?: number;
+      newWindow?: boolean;
+      active?: boolean;
       groupColor?: string;
       waitUntil?: NativeWaitUntil;
       timeoutMs?: number;
@@ -570,6 +670,63 @@ export type ExtensionRequestMap = {
   nativeCaptureVisibleTab: {
     params: NativeCaptureVisibleTabParams;
     result: NativeCaptureVisibleTabResult;
+  };
+  // --- Zero-debugger native window & tab-group operations (`windowOps`) ---
+  nativeListWindows: {
+    params: { populateTabs?: boolean };
+    result: { windows: NativeWindowInfo[] };
+  };
+  nativeCreateWindow: {
+    params: {
+      url?: string;
+      /** Defaults to `false` so creating a worker window never steals OS focus */
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized";
+      incognito?: boolean;
+      sessionId?: string;
+      groupTitle?: string;
+      groupColor?: string;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+      waitUntil?: NativeWaitUntil;
+      timeoutMs?: number;
+    };
+    result: { window: NativeWindowInfo; tab?: NativeTabInfo };
+  };
+  nativeCloseWindow: {
+    params: {
+      windowId: number;
+      /** Defaults to `true`: refuses to close any window containing user-owned tabs */
+      forceAiOnly?: boolean;
+    };
+    result: { closed: boolean; closedTabIds?: number[] };
+  };
+  nativeUpdateWindow: {
+    params: {
+      windowId: number;
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized" | "fullscreen";
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+    };
+    result: { window: NativeWindowInfo };
+  };
+  nativeListGroups: {
+    params: { windowId?: number; sessionId?: string };
+    result: { groups: NativeTabGroupInfo[] };
+  };
+  nativeUpdateGroup: {
+    params: {
+      groupId: number;
+      title?: string;
+      color?: string;
+      collapsed?: boolean;
+    };
+    result: { group: NativeTabGroupInfo };
   };
 };
 
@@ -685,6 +842,13 @@ export type WelcomeMessage = {
   defaultInstance?: DefaultInstanceState;
 };
 
+/** Daemon → extension cancellation frame for an in-flight request ID (`cancel` capability) */
+export type RelayCancelMessage = {
+  type: "cancel";
+  id: number;
+  reason?: string;
+};
+
 /** Frames the extension sends */
 export type ExtensionMessage =
   | {
@@ -708,6 +872,14 @@ export type ExtensionMessage =
       id: number;
       result?: unknown;
       error?: string;
+      /** Structured error code (`structuredErrors` capability) */
+      errorCode?: ExtensionErrorCode;
+      /** Whether the caller may safely retry after a brief backoff (e.g. Chrome transient tab lock) */
+      retryable?: boolean;
+      /** Optional hint in milliseconds before retrying */
+      retryAfterMs?: number;
+      /** Optional structured diagnostic context */
+      details?: Record<string, unknown>;
     }
   | { type: "event"; event: ExtensionEvent }
   | SetDefaultInstanceMessage
@@ -720,6 +892,7 @@ export type DaemonMessage =
   /** The answer to `pairingNonce` */
   | { type: "pairingReveal"; nonce: string }
   | ({ type: "request"; id: number } & ExtensionRequest)
+  | RelayCancelMessage
   | DefaultInstanceSyncMessage
   | RelayPingMessage
   | RelayPongMessage;
@@ -827,6 +1000,21 @@ export function isNativeCaptureFallbackReason(
   return (
     typeof value === "string" &&
     NATIVE_CAPTURE_FALLBACK_REASONS.has(value as NativeCaptureFallbackReason)
+  );
+}
+
+export function isRelayCancelMessage(
+  value: unknown,
+): value is RelayCancelMessage {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const msg = value as Record<string, unknown>;
+  return (
+    msg.type === "cancel" &&
+    typeof msg.id === "number" &&
+    Number.isInteger(msg.id) &&
+    (msg.reason === undefined || typeof msg.reason === "string")
   );
 }
 

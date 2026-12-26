@@ -126,23 +126,39 @@ export function createSessionTabCommands(
     {
       name: "tab",
       usage:
-        "tab list | tab new [--instance <id|label>] [<url>] | tab select <tabId> | tab close [<tabId>]   # close: tabs you opened",
-      help: "Lists the browser's tabs (* marks yours), opens a background tab of your own (optionally in a specific --instance), switches to a tab (one of the user's too), or closes an AI-opened tab.",
+        "tab list [--instance <id>] [--window <id>] [--session <id>] [--yours] | tab new [--instance <id>] [--window <id|new>] [--active] [<url>] | tab select <tabId> | tab activate <tabId> [--focus] | tab close [<tabId>|--all-ai]",
+      help: "Lists the browser's tabs (* marks current; filters: --instance, --window, --session, --yours), opens an AI tab (in a specific --instance or --window <id|new>, background by default unless --active), switches to a tab, activates a tab in its window (--focus also focuses OS window), or closes AI-opened tabs (--all-ai closes all AI tabs in this session).",
       noPage: true,
       navigates: true,
-      flags: { instance: true, browser: true },
+      flags: {
+        instance: true,
+        browser: true,
+        window: true,
+        session: true,
+        yours: false,
+        active: false,
+        focus: false,
+        "all-ai": false,
+      },
       maxArgs: 2,
       whileDialog: true,
       timeoutMs: () => NAVIGATION_STEP_MS,
       async run(ctx) {
-        const sub = positional(ctx.args, 0, "list, new, select or close");
+        const sub = positional(
+          ctx.args,
+          0,
+          "list, new, select, activate or close",
+        );
         const instanceFlag = ctx.args.flags.instance;
         const browserFlag = ctx.args.flags.browser;
         if (
           (instanceFlag !== undefined || browserFlag !== undefined) &&
-          sub !== "new"
+          sub !== "new" &&
+          sub !== "list"
         ) {
-          throw new StepError("--instance / --browser goes with `tab new`");
+          throw new StepError(
+            "--instance / --browser goes with `tab list` or `tab new`",
+          );
         }
         if (
           typeof instanceFlag === "string" &&
@@ -167,12 +183,53 @@ export function createSessionTabCommands(
         };
 
         if (sub === "list") {
-          ctx.print(await ctx.tabs.list());
+          let windowId: number | undefined;
+          if (ctx.args.flags.window !== undefined) {
+            const raw = ctx.args.flags.window;
+            const parsed = typeof raw === "string" ? Number(raw) : NaN;
+            if (!Number.isInteger(parsed) || parsed <= 0) {
+              throw new StepError("--window takes a positive window ID");
+            }
+            windowId = parsed;
+          }
+          const sessionFilter =
+            typeof ctx.args.flags.session === "string"
+              ? ctx.args.flags.session
+              : undefined;
+          ctx.print(
+            await ctx.tabs.list({
+              ...(selector ? { instance: selector } : {}),
+              ...(windowId !== undefined ? { windowId } : {}),
+              ...(sessionFilter ? { sessionId: sessionFilter } : {}),
+              ...(ctx.args.flags.yours ? { yoursOnly: true } : {}),
+            }),
+          );
         } else if (sub === "new") {
           const url = ctx.args.positional[1]?.text;
+          let windowId: number | undefined;
+          let newWindow = false;
+          if (ctx.args.flags.window !== undefined) {
+            const raw = ctx.args.flags.window;
+            if (raw === "new") {
+              newWindow = true;
+            } else {
+              const parsed = typeof raw === "string" ? Number(raw) : NaN;
+              if (!Number.isInteger(parsed) || parsed <= 0) {
+                throw new StepError(
+                  "--window takes a positive window ID or `new`",
+                );
+              }
+              windowId = parsed;
+            }
+          }
           const tabId = await ctx.tabs.create(
             url ? normalizeUrl(url) : undefined,
             selector,
+            {
+              ...(windowId !== undefined ? { windowId } : {}),
+              ...(newWindow ? { newWindow: true } : {}),
+              ...(ctx.args.flags.active ? { active: true } : {}),
+            },
           );
           const label = ctx.tabs.browserOf(tabId);
           ctx.note(label ? `tab ${tabId} in ${label}` : `tab ${tabId}`);
@@ -210,11 +267,142 @@ export function createSessionTabCommands(
             const summary = line ? pattern.exec(line)?.[1] : "";
             ctx.note(summary ? `tab ${tabId}: ${summary}` : `tab ${tabId}`);
           }
+        } else if (sub === "activate") {
+          const tabId = id();
+          if (!ctx.tabs.activate) {
+            throw new StepError(
+              "tab activate is not supported by this backend",
+            );
+          }
+          await ctx.tabs.activate(tabId, {
+            focusWindow: Boolean(ctx.args.flags.focus),
+          });
+          ctx.note(
+            `activated tab ${tabId}${ctx.args.flags.focus ? " (window focused)" : ""}`,
+          );
         } else if (sub === "close") {
+          if (ctx.args.flags["all-ai"]) {
+            if (ctx.args.positional[1]) {
+              throw new StepError("Use either <tabId> or --all-ai, not both");
+            }
+            if (!ctx.tabs.closeAllAi) {
+              throw new StepError("--all-ai is not supported by this backend");
+            }
+            const res = await ctx.tabs.closeAllAi();
+            ctx.note(
+              `closed ${res.closedTabIds.length} AI tab${res.closedTabIds.length === 1 ? "" : "s"}`,
+            );
+            return;
+          }
           await ctx.tabs.close(ctx.args.positional[1] ? id() : undefined);
         } else {
-          throw new StepError("tab takes list, new, select or close");
+          throw new StepError("tab takes list, new, select, activate or close");
         }
+      },
+    },
+    {
+      name: "window",
+      usage:
+        "window list [--instance <id>] | window new [--instance <id>] [--url <url>] [--focus] [--state normal|minimized|maximized] | window focus <winId> | window close <winId>",
+      help: "Lists browser windows, creates a new isolated AI window (unfocused normal window by default so it never steals OS focus and keeps zero-CDP capture working), focuses a window, or safely closes an AI-only window (never closes windows containing user tabs).",
+      noPage: true,
+      navigates: true,
+      flags: {
+        instance: true,
+        browser: true,
+        url: true,
+        focus: false,
+        state: true,
+      },
+      maxArgs: 2,
+      whileDialog: true,
+      timeoutMs: () => NAVIGATION_STEP_MS,
+      async run(ctx) {
+        if (!ctx.windows) {
+          throw new StepError(
+            "window commands require a backend/extension with windowOps support",
+          );
+        }
+        const sub = positional(ctx.args, 0, "list, new, focus or close");
+        const instanceFlag = ctx.args.flags.instance;
+        const browserFlag = ctx.args.flags.browser;
+        const selector =
+          typeof instanceFlag === "string"
+            ? instanceFlag
+            : typeof browserFlag === "string"
+              ? browserFlag
+              : undefined;
+
+        const winId = () => {
+          const value = Number(positional(ctx.args, 1, "<windowId>"));
+          if (!Number.isInteger(value) || value <= 0) {
+            throw new StepError(
+              "<windowId> is a positive number from `window list`",
+            );
+          }
+          return value;
+        };
+
+        if (sub === "list") {
+          ctx.print(
+            await ctx.windows.list(
+              selector ? { instance: selector } : undefined,
+            ),
+          );
+          return;
+        }
+        if (sub === "new") {
+          const rawUrl =
+            typeof ctx.args.flags.url === "string"
+              ? ctx.args.flags.url
+              : ctx.args.positional[1]?.text;
+          const stateRaw = ctx.args.flags.state;
+          let state: "normal" | "minimized" | "maximized" | undefined;
+          if (stateRaw !== undefined) {
+            if (
+              stateRaw !== "normal" &&
+              stateRaw !== "minimized" &&
+              stateRaw !== "maximized"
+            ) {
+              throw new StepError(
+                "--state takes normal, minimized or maximized",
+              );
+            }
+            state = stateRaw;
+          }
+          const created = await ctx.windows.create({
+            ...(rawUrl ? { url: normalizeUrl(rawUrl) } : {}),
+            ...(selector ? { instance: selector } : {}),
+            focused: Boolean(ctx.args.flags.focus),
+            ...(state ? { state } : {}),
+          });
+          const tabSuffix = created.tab ? `, tab ${created.tab.tabId}` : "";
+          ctx.note(`window ${created.window.windowId}${tabSuffix}`);
+          ctx.print(String(created.window.windowId));
+          return;
+        }
+        if (sub === "focus") {
+          const id = winId();
+          await ctx.windows.focus(
+            id,
+            selector ? { instance: selector } : undefined,
+          );
+          ctx.note(`focused window ${id}`);
+          return;
+        }
+        if (sub === "close") {
+          const id = winId();
+          const res = await ctx.windows.close(id, {
+            ...(selector ? { instance: selector } : {}),
+            forceAiOnly: true,
+          });
+          const closedCount = res.closedTabIds?.length ?? 0;
+          ctx.note(
+            `closed AI window ${id}${closedCount ? ` (${closedCount} tab${closedCount === 1 ? "" : "s"})` : ""}`,
+          );
+          return;
+        }
+        throw new StepError("window takes list, new, focus or close");
       },
     },
     {
@@ -244,14 +432,24 @@ export function createSessionTabCommands(
     },
     {
       name: "session",
-      usage: "session list | session info",
-      help: "Lists active task sessions (isolated tab groups inside instances) or prints details of the current task session.",
+      usage: "session list | session info | session gc",
+      help: "Lists active task sessions (isolated tab groups inside instances), prints details of the current task session, or safely garbage-collects AI-opened tabs/windows (`gc`, never touches user tabs).",
       noPage: true,
-      allowWithoutBrowser: true,
+      allowWithoutBrowser: (args) => args.positional[0]?.text !== "gc",
       whileDialog: true,
       maxArgs: 1,
       async run(ctx) {
         const sub = ctx.args.positional[0]?.text ?? "info";
+        if (sub === "gc") {
+          if (!ctx.sessions.gc) {
+            throw new StepError("session gc is not supported by this backend");
+          }
+          const res = await ctx.sessions.gc();
+          ctx.note(
+            `cleaned ${res.closedTabIds.length} AI tab${res.closedTabIds.length === 1 ? "" : "s"}${res.closedWindowIds.length ? `, ${res.closedWindowIds.length} AI window${res.closedWindowIds.length === 1 ? "" : "s"}` : ""}`,
+          );
+          return;
+        }
         if (sub === "info") {
           const s = ctx.sessions.current();
           const tabs =
@@ -264,6 +462,8 @@ export function createSessionTabCommands(
               ...(s.mode ? [`mode: ${s.mode}`] : []),
               `persistent: ${s.persistent}`,
               ...(s.instanceId ? [`instance: ${s.instanceId}`] : []),
+              ...(s.windowId !== undefined ? [`window: ${s.windowId}`] : []),
+              ...(s.isolation ? [`isolation: ${s.isolation}`] : []),
               `currentTab: ${s.currentTabId ?? "none"}`,
               `tabs: ${tabs}`,
             ].join("  "),
@@ -278,19 +478,21 @@ export function createSessionTabCommands(
               ? all
                   .map((s) => {
                     const inst = s.instanceId ? ` [${s.instanceId}]` : "";
+                    const win =
+                      s.windowId !== undefined ? ` win=${s.windowId}` : "";
                     const tabCount = `${s.tabs.length} tab${s.tabs.length === 1 ? "" : "s"}`;
                     const curTab =
                       s.currentTabId !== null
                         ? `, current ${s.currentTabId}`
                         : "";
-                    return `${s.id === cur ? "*" : " "} ${s.id} (${s.kind}${s.persistent ? ", persistent" : ""})${inst} — ${tabCount}${curTab}`;
+                    return `${s.id === cur ? "*" : " "} ${s.id} (${s.kind}${s.persistent ? ", persistent" : ""})${inst}${win} — ${tabCount}${curTab}`;
                   })
                   .join("\n")
               : "(no sessions)",
           );
           return;
         }
-        throw new StepError("session takes list or info");
+        throw new StepError("session takes list, info or gc");
       },
     },
     {

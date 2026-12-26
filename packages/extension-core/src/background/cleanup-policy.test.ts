@@ -365,4 +365,58 @@ describe("cleanup policy & immutable user-tab safety invariant", () => {
 
     expect(chrome.tabs.get(aiTab)?.autoDiscardable).toBe(true);
   });
+
+  it("prevents TOCTOU races: does not close or ungroup a tab reassigned to another session during Phase 2 detach", async () => {
+    const s1 = { id: "task-1", name: "task-1" };
+    const s2 = { id: "task-2", name: "task-2" };
+    const tabA = await createSessionTab("https://a.example/", s1);
+    const tabB = await createSessionTab("https://b.example/", s1);
+
+    const res = await cleanupSession(
+      { sessionId: "task-1", reason: "ended", action: "close-ai-tabs" },
+      {
+        detachTab: async (tabId) => {
+          // While task-1 is detaching tabB, another concurrent task moves tabB into task-2!
+          if (tabId === tabB) {
+            await groupTab(tabB, s2, "ai");
+          }
+          return true;
+        },
+      },
+    );
+
+    // Only tabA is closed; tabB stays alive and intact in task-2!
+    expect(res).toEqual({ closedTabIds: [tabA], ungroupedTabIds: [] });
+    expect(chrome.tabs.has(tabA)).toBe(false);
+    expect(chrome.tabs.has(tabB)).toBe(true);
+    const groups = await sessionGroupsItem.getValue();
+    expect(groups.tabSessions[tabB]).toBe("task-2");
+    expect(groups.tabOrigins[tabB]).toBe("ai");
+  });
+
+  it("retries transient Chrome tab-strip errors during cleanup instead of silently reporting false closures", async () => {
+    const s1 = { id: "task-retry", name: "task-retry" };
+    const tabA = await createSessionTab("https://retry.example/", s1);
+
+    const origRemove = fakeBrowser.tabs.remove;
+    let removeAttempts = 0;
+    vi.spyOn(fakeBrowser.tabs, "remove").mockImplementation(async (ids) => {
+      removeAttempts += 1;
+      if (removeAttempts === 1) {
+        throw new Error(
+          "Tabs cannot be edited right now (user may be dragging a tab).",
+        );
+      }
+      return origRemove(ids);
+    });
+
+    const res = await cleanupSession(
+      { sessionId: "task-retry", reason: "ended", action: "close-ai-tabs" },
+      { detachTab },
+    );
+
+    expect(removeAttempts).toBe(2);
+    expect(res).toEqual({ closedTabIds: [tabA], ungroupedTabIds: [] });
+    expect(chrome.tabs.has(tabA)).toBe(false);
+  });
 });

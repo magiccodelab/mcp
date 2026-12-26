@@ -20,8 +20,10 @@ import {
   type NativeInteractAction,
   type NativeNetCaptureConfig,
   type NativeScriptWorld,
+  type NativeTabGroupInfo,
   type NativeTabInfo,
   type NativeWaitUntil,
+  type NativeWindowInfo,
   NO_EXTENSION_MESSAGE,
   type ProtectTabResult,
   RECONNECTING_MESSAGE,
@@ -32,20 +34,26 @@ import {
   type SessionCleanupAction,
   type SessionGroupInfo,
   type TabOrigin,
+  WINDOW_OPS_CAPABILITY,
   isValidBrowserId,
   isValidInstanceId,
   pairingRequiredMessage,
+  resolveMaxBrowsers,
 } from "@browsermcp/protocol";
 
 import type {
   BackendEvents,
   BackendTab,
+  BackendTabGroup,
+  BackendWindow,
   BrowserBackend,
   BrowserDiagnosticsEntry,
   BrowserSummary,
   DefaultInstanceRecord,
   DefaultInstanceUpdatedBy,
+  NativeTabGroupSummary,
   NativeTabSummary,
+  NativeWindowSummary,
   ResolvedDefaultBrowser,
 } from "@/contracts";
 import {
@@ -58,6 +66,7 @@ import {
   ExtensionConnection,
   type ExtensionConnectionOptions,
   ExtensionProtocolError,
+  ExtensionRpcError,
 } from "@/relay/extension-connection";
 import {
   ambiguousBrowserMessage,
@@ -79,6 +88,7 @@ import {
   ExtensionPausedError,
   InstanceNotFoundError,
   NoExtensionConnectedError,
+  OpenApiError,
   TabNotFoundError,
   UserTabProtectedError,
 } from "@/relay/open-api-errors";
@@ -132,6 +142,12 @@ const DEFAULT_MAX_CLOSED_TAB_REFS = 2_000;
 /** Max claim/re-attach attempts inside `page()` before failing cleanly */
 const MAX_PAGE_CLAIM_ATTEMPTS = 3;
 
+/** Per-instance timeout for multi-instance fan-out reads (`nativeListTabs`, `nativeListWindows`, `nativeListGroups`) */
+const FANOUT_SLOT_TIMEOUT_MS = 8_000;
+
+/** Default retry backoff schedule for structured `retryable: true` extension errors (e.g. Chrome tab drag lock) */
+const TRANSIENT_RETRY_DELAYS_MS = [60, 180] as const;
+
 /**
  * `BrowserBackend` over the relay, for up to `MAX_BROWSERS` browsers (Chrome profiles) at once. Each gets a `BrowserSlot`: its extension connection, its CDP bridge, and Playwright's `connectOverCDP` to the bridge's `/cdp?browser=<id>`. A browser that reconnects (its service worker restarted) lands in its old slot, told apart by `hello.browserId` or, from extensions that send none, by user agent and window IDs.
  *
@@ -157,6 +173,10 @@ export class RelayBackend implements BrowserBackend {
   private readonly startedAt = Date.now();
   private closing = false;
   private defaultInstance: PersistedDefaultInstance = { instanceId: null };
+  /** Serializes concurrent `adopt()` calls for the same browser identity so reconnect storms never overwrite sockets */
+  private adoptQueues = new Map<string, Promise<void>>();
+  /** Single-flight deduplication for concurrent `page(tabId)` claims on the same tab */
+  private pageClaims = new Map<string, Promise<Page>>();
   private readonly listeners = {
     state: new Set(),
     tabAssigned: new Set(),
@@ -220,15 +240,41 @@ export class RelayBackend implements BrowserBackend {
     slot.bridge.attachClient(ws);
   }
 
-  private async adopt(connection: ExtensionConnection) {
+  private async adopt(connection: ExtensionConnection): Promise<void> {
     const { hello } = connection;
-    const { name, userAgent } = hello.browser;
     const instanceId = isValidInstanceId(hello.instanceId)
       ? hello.instanceId
       : undefined;
     const browserId = isValidBrowserId(hello.browserId)
       ? hello.browserId
       : undefined;
+    const lockKey =
+      instanceId ??
+      browserId ??
+      `anon:${hello.browser.name}:${hello.browser.userAgent}`;
+    const prev = this.adoptQueues.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const tail = prev.catch(() => {}).then(() => gate);
+    this.adoptQueues.set(lockKey, tail);
+    await prev.catch(() => {});
+    try {
+      await this.adoptSerialized(connection, instanceId, browserId);
+    } finally {
+      release();
+      if (this.adoptQueues.get(lockKey) === tail) {
+        this.adoptQueues.delete(lockKey);
+      }
+    }
+  }
+
+  private async adoptSerialized(
+    connection: ExtensionConnection,
+    instanceId: string | undefined,
+    browserId: string | undefined,
+  ): Promise<void> {
+    const { hello } = connection;
+    const { name, userAgent } = hello.browser;
     const known =
       (instanceId
         ? this.slots.find((other) => other.instanceId === instanceId)
@@ -259,7 +305,7 @@ export class RelayBackend implements BrowserBackend {
           return;
         }
       } else {
-        this.dropStale(known, old);
+        this.dropStale(known, old, { silent: true });
       }
     }
     if (!instanceId && !browserId && !this.guessSlot(name, userAgent)) {
@@ -274,7 +320,7 @@ export class RelayBackend implements BrowserBackend {
         alike.map(async (other) => {
           const old = other.connection!;
           if (!(await old.ping(this.pingTimeoutMs()))) {
-            this.dropStale(other, old);
+            this.dropStale(other, old, { silent: true });
           }
         }),
       );
@@ -289,7 +335,7 @@ export class RelayBackend implements BrowserBackend {
     let slot =
       (known && !known.connection ? known : undefined) ??
       (instanceId || browserId ? undefined : this.guessSlot(name, userAgent));
-    const max = this.options.maxBrowsers ?? MAX_BROWSERS;
+    const max = this.options.maxBrowsers ?? resolveMaxBrowsers();
     const others = this.connectedSlots().filter((other) => other !== slot);
     if (others.length >= max) {
       this.options.log(
@@ -302,7 +348,11 @@ export class RelayBackend implements BrowserBackend {
       return;
     }
     const guessed = !!slot && !slot.instanceId && !slot.browserId;
+    const isReconnect = Boolean(slot && slot.connectedAt > 0);
     slot ??= this.newSlot(name, userAgent);
+    if (isReconnect) {
+      slot.reconnectCount++;
+    }
     slot.instanceId ??= instanceId;
     slot.browserId ??= browserId;
     // Its paired states check that the tab IDs it had still name the same tabs (`retireReused()`)
@@ -414,12 +464,25 @@ export class RelayBackend implements BrowserBackend {
     slot.cleanupPolicy = state.cleanupPolicy ?? slot.cleanupPolicy;
     if (state.tabs.length > 0) {
       slot.windowIds = new Set(state.tabs.map((tab) => tab.windowId));
+    } else if (state.windows && state.windows.length > 0) {
+      slot.windowIds = new Set(state.windows.map((win) => win.windowId));
     }
+    slot.knownSessionIds.clear();
     for (const tab of state.tabs) {
+      if (tab.sessionId) {
+        slot.knownSessionIds.add(tab.sessionId);
+      }
       const publicTabId = this.publicId(slot, tab.tabId);
       if (tab.origin !== "ai" && this.nativeTabOrigins.has(publicTabId)) {
         // Keep daemon cache aligned when a tab is dragged out of its AI group
         this.nativeTabOrigins.set(publicTabId, "user");
+      }
+    }
+    if (state.groups) {
+      for (const group of state.groups) {
+        if (group.sessionId) {
+          slot.knownSessionIds.add(group.sessionId);
+        }
       }
     }
     this.pruneStaleTabRefs();
@@ -450,14 +513,18 @@ export class RelayBackend implements BrowserBackend {
   }
 
   /** Closes a browser's connection that stopped answering, so its next one takes its slot */
-  private dropStale(slot: BrowserSlot, connection: ExtensionConnection) {
+  private dropStale(
+    slot: BrowserSlot,
+    connection: ExtensionConnection,
+    options?: { silent?: boolean },
+  ) {
     if (slot.connection !== connection) {
       return;
     }
     this.options.log(
       `${slot.id} stopped answering; its new connection replaces it`,
     );
-    this.disconnected(slot, connection);
+    this.disconnected(slot, connection, options);
     connection.close(
       RelayCloseCode.anotherBrowser,
       "This browser connected to Browser MCP again",
@@ -517,13 +584,15 @@ export class RelayBackend implements BrowserBackend {
   }
 
   private newSlot(name: string, userAgent: string): BrowserSlot {
-    // Forget the browsers away longest beyond `REMEMBERED_BROWSERS` (their tab IDs still fail as theirs)
+    // Forget the browsers away longest beyond `rememberedLimit` (their tab IDs still fail as theirs)
+    const max = this.options.maxBrowsers ?? resolveMaxBrowsers();
+    const rememberedLimit = Math.max(REMEMBERED_BROWSERS, 2 * max);
     const away = this.slots
       .filter((slot) => !slot.connection)
       .sort((a, b) => a.disconnectedAt - b.disconnectedAt);
     for (const slot of away.slice(
       0,
-      Math.max(0, this.slots.length + 1 - REMEMBERED_BROWSERS),
+      Math.max(0, this.slots.length + 1 - rememberedLimit),
     )) {
       this.slots = this.slots.filter((other) => other !== slot);
       this.purgeSlotRefs(slot);
@@ -555,11 +624,20 @@ export class RelayBackend implements BrowserBackend {
   }
 
   /** A connection went away (or was replaced by its browser's next one): its slot keeps the browser's tabs for when it's back, and releases its claimed tabs */
-  private disconnected(slot: BrowserSlot, connection: ExtensionConnection) {
+  private disconnected(
+    slot: BrowserSlot,
+    connection: ExtensionConnection,
+    options?: { silent?: boolean },
+  ) {
     if (slot.connection !== connection) {
       return;
     }
     slot.urlsWhenLeft = new Map(slot.tabs().map((tab) => [tab.tabId, tab.url]));
+    for (const tab of slot.tabs()) {
+      if (tab.sessionId) {
+        slot.knownSessionIds.add(tab.sessionId);
+      }
+    }
     slot.connection = null;
     slot.unconfirmed = false;
     slot.disconnectedAt = Date.now();
@@ -567,8 +645,10 @@ export class RelayBackend implements BrowserBackend {
     slot.bridge.releaseAll("disconnected");
     // Release Playwright's `/cdp` instance while the extension is away; it reconnects lazily on next CDP demand
     void slot.closeBrowser();
-    this.broadcastDefaultInstance();
-    this.emit("connection", { connected: this.connected });
+    if (!options?.silent) {
+      this.broadcastDefaultInstance();
+      this.emit("connection", { connected: this.connected });
+    }
   }
 
   // --- BrowserBackend ---
@@ -608,7 +688,32 @@ export class RelayBackend implements BrowserBackend {
         persistedDefaultId !== null &&
         slot.effectiveInstanceId === persistedDefaultId,
       cleanupPolicy: slot.cleanupPolicy,
+      windowCount:
+        slot.windows().length > 0 ? slot.windows().length : slot.windowIds.size,
+      inFlightRequests: slot.connection?.pendingCount ?? 0,
+      attachedTabCount: slot.bridge.claimedTabs().length,
+      reconnectCount: slot.reconnectCount,
+      ...(slot.connection?.lastPingRttMs !== undefined
+        ? { lastPingRttMs: slot.connection.lastPingRttMs }
+        : {}),
+      wsBufferedBytes: slot.connection?.bufferedBytes ?? 0,
     }));
+  }
+
+  /** Session IDs observed across all connected and temporarily-offline browser slots (for collision-free `task-N` allocation) */
+  knownSessionIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const slot of this.slots) {
+      for (const tab of slot.tabs()) {
+        if (tab.sessionId) {
+          ids.add(tab.sessionId);
+        }
+      }
+      for (const id of slot.knownSessionIds) {
+        ids.add(id);
+      }
+    }
+    return ids;
   }
 
   /** Returns the currently persisted global unique default browser instance record */
@@ -650,7 +755,9 @@ export class RelayBackend implements BrowserBackend {
     }
 
     const trimmed = instanceId.trim();
-    const matched = this.findBrowser(trimmed);
+    const matched = this.findUniqueBrowserOrThrow(trimmed, {
+      allowUnknownInstanceId: true,
+    });
     if (!matched && !isValidInstanceId(trimmed)) {
       throw new InstanceNotFoundError(instanceId);
     }
@@ -850,9 +957,13 @@ export class RelayBackend implements BrowserBackend {
       RELAY_RECONNECT_GRACE_MS;
     // After connecting, the extension sends its state as soon as it checked the daemon's key
     const stateBy = Date.now() + FIRST_STATE_WAIT_MS;
-    const ready = () => {
+    const unknownBrowserWaitCap = Math.min(grace, FIRST_STATE_WAIT_MS);
+    const unknownBrowserBy = Date.now() + unknownBrowserWaitCap;
+
+    /** Computes remaining wait in ms (`0` means ready immediately) */
+    const remainingMs = (): number => {
       if (this.closing) {
-        return true;
+        return 0;
       }
       const now = Date.now();
       const connected = this.connectedSlots();
@@ -862,89 +973,110 @@ export class RelayBackend implements BrowserBackend {
           (this.rejectedExtension?.id &&
             now - this.rejectedExtension.at < REJECTED_EXTENSION_MS))
       ) {
-        return true;
+        return 0;
       }
       const tabSlot = tabId == null ? undefined : this.refs.get(tabId)?.slot;
       if (tabSlot) {
         if (tabSlot.connection) {
-          return tabSlot.stateReceived || now >= stateBy;
+          return tabSlot.stateReceived ? 0 : Math.max(0, stateBy - now);
         }
-        // The tab's browser went away a moment ago: it's expected back
-        if (
-          tabSlot.disconnectedAt > 0 &&
-          now < tabSlot.disconnectedAt + grace
-        ) {
-          return false;
+        if (tabSlot.disconnectedAt > 0) {
+          return Math.max(0, tabSlot.disconnectedAt + grace - now);
         }
-        return true;
+        return 0;
       }
       if (options?.browser) {
         const target = this.findBrowser(options.browser);
         if (target) {
           if (target.connection) {
-            return target.stateReceived || now >= stateBy;
+            return target.stateReceived ? 0 : Math.max(0, stateBy - now);
           }
-          if (
-            target.disconnectedAt > 0 &&
-            now < target.disconnectedAt + grace
-          ) {
-            return false;
+          if (target.disconnectedAt > 0) {
+            return Math.max(0, target.disconnectedAt + grace - now);
           }
-          return true;
+          return 0;
         }
         if (connected.some((other) => !other.stateReceived) && now < stateBy) {
-          return false;
+          return Math.max(1, stateBy - now);
         }
         if (connected.length > 0) {
-          return !this.slots.some(
+          // Other browsers are already online: wait only a short cap for a recently disconnected slot instead of stalling 15s on an unknown selector
+          const hasReconnectingSlot = this.slots.some(
             (other) =>
               !other.connection &&
               other.disconnectedAt > 0 &&
               now < other.disconnectedAt + grace,
           );
+          if (!hasReconnectingSlot) {
+            return 0;
+          }
+          return Math.max(0, unknownBrowserBy - now);
         }
         const expectedSince = Math.max(
           this.startedAt,
           ...this.slots.map((other) => other.disconnectedAt),
         );
-        return now >= expectedSince + grace;
+        return Math.max(0, expectedSince + grace - now);
       }
       if (connected.length > 0) {
-        // Track `stateReceived` independently per slot so one settled browser doesn't mask a second reconnecting browser
-        return (
-          connected.every((other) => other.stateReceived) || now >= stateBy
-        );
+        // Wait only for the persisted default (if connected) or at least one usable settled browser, so a slow/unpaired unrelated instance never head-of-line blocks healthy instances
+        const persistedId = this.defaultInstance.instanceId;
+        if (persistedId) {
+          const defSlot = connected.find(
+            (other) => other.effectiveInstanceId === persistedId,
+          );
+          if (defSlot) {
+            return defSlot.stateReceived ? 0 : Math.max(0, stateBy - now);
+          }
+        }
+        if (
+          connected.some((other) => other.stateReceived && other.usable) ||
+          connected.every((other) => other.stateReceived)
+        ) {
+          return 0;
+        }
+        return Math.max(0, stateBy - now);
       }
       const expectedSince = Math.max(
         this.startedAt,
         ...this.slots.map((other) => other.disconnectedAt),
       );
-      return now >= expectedSince + grace;
+      return Math.max(0, expectedSince + grace - now);
     };
-    if (ready()) {
+
+    const initialRemaining = remainingMs();
+    if (initialRemaining <= 0) {
       return;
     }
     await new Promise<void>((resolve) => {
       let done = false;
+      let timer: NodeJS.Timeout | undefined;
       const finish = () => {
         if (done) {
           return;
         }
         done = true;
-        clearInterval(interval);
+        clearTimeout(timer);
         offState();
         offConnection();
         resolve();
       };
-      const check = () => {
-        if (ready()) {
-          finish();
+      const reschedule = () => {
+        if (done) {
+          return;
         }
+        clearTimeout(timer);
+        const rem = remainingMs();
+        if (rem <= 0) {
+          finish();
+          return;
+        }
+        timer = setTimeout(reschedule, rem);
+        timer.unref?.();
       };
-      const offState = this.on("state", check);
-      const offConnection = this.on("connection", check);
-      const interval = setInterval(check, 50);
-      check();
+      const offState = this.on("state", reschedule);
+      const offConnection = this.on("connection", reschedule);
+      reschedule();
     });
   }
 
@@ -954,6 +1086,28 @@ export class RelayBackend implements BrowserBackend {
       slot.tabs().map((tab) => ({
         ...tab,
         tabId: this.publicId(slot, tab.tabId),
+        browser: slot.id,
+        instanceId: slot.effectiveInstanceId,
+      })),
+    );
+  }
+
+  /** Normal windows reported by connected browsers */
+  windows(): BackendWindow[] {
+    return this.connectedSlots().flatMap((slot) =>
+      slot.windows().map((win) => ({
+        ...win,
+        browser: slot.id,
+        instanceId: slot.effectiveInstanceId,
+      })),
+    );
+  }
+
+  /** Chrome tab groups reported by connected browsers */
+  groups(): BackendTabGroup[] {
+    return this.connectedSlots().flatMap((slot) =>
+      slot.groups().map((group) => ({
+        ...group,
         browser: slot.id,
         instanceId: slot.effectiveInstanceId,
       })),
@@ -1000,13 +1154,25 @@ export class RelayBackend implements BrowserBackend {
     url?: string;
     session: SessionGroupInfo;
     browser?: string;
+    windowId?: number;
+    newWindow?: boolean;
+    active?: boolean;
   }): Promise<number> {
     const slot = await this.usableSlot(options.browser);
     const connection = slot.connection!;
-    const { tabId } = await connection.request("createTab", {
-      url: options.url,
-      session: options.session,
-    });
+    const { tabId } = await this.withTransientRetry(() =>
+      connection.request("createTab", {
+        url: options.url,
+        session: options.session,
+        ...(options.windowId !== undefined
+          ? { windowId: options.windowId }
+          : {}),
+        ...(options.newWindow !== undefined
+          ? { newWindow: options.newWindow }
+          : {}),
+        ...(options.active !== undefined ? { active: options.active } : {}),
+      }),
+    );
     const id = this.publicId(slot, tabId);
     // The extension reports the new tab in its next `state` (debounced), after answering. Until then the engine would take it for a closed tab
     await this.waitForTab(slot, tabId);
@@ -1090,9 +1256,29 @@ export class RelayBackend implements BrowserBackend {
         throw new Error(noSuchTabMessage(tabId, this.labelIfSeveral(slot)));
       }
     }
-    // The target can go before Playwright has its Page. Then the bridge either re-attaches it (a navigation that swapped the renderer), so claim it again (bounded), or lets it go, so fail now rather than wait out the timeout. Any failure after `claim()` rolls back the bridge attachment to prevent orphan `chrome.debugger` sessions.
+    const claimKey = `${slot.id}:${tab}`;
+    const existingClaim = this.pageClaims.get(claimKey);
+    if (existingClaim) {
+      return await existingClaim;
+    }
+    const claimPromise = this.claimPage(slot, tab, connection).finally(() => {
+      if (this.pageClaims.get(claimKey) === claimPromise) {
+        this.pageClaims.delete(claimKey);
+      }
+    });
+    this.pageClaims.set(claimKey, claimPromise);
+    return await claimPromise;
+  }
+
+  private async claimPage(
+    slot: BrowserSlot,
+    tab: number,
+    connection: ExtensionConnection,
+  ): Promise<Page> {
+    // The target can go before Playwright has its Page. Then the bridge either re-attaches it (a navigation that swapped the renderer), so claim it again (bounded), or lets it go, so fail now rather than wait out the timeout. Roll back `claim()` only when we created a fresh attachment so a failing concurrent caller never detaches an already-active page.
     slot.cancelIdleBrowserClose();
     for (let attempt = 0; attempt < MAX_PAGE_CLAIM_ATTEMPTS; attempt++) {
+      const wasAlreadyClaimed = slot.bridge.isClaimed(tab);
       const targetInfo = await slot.bridge.claim(tab);
       const gone = slot.bridge.whenGone(tab);
       try {
@@ -1111,7 +1297,7 @@ export class RelayBackend implements BrowserBackend {
           throw new Error(TAB_DETACHED_MESSAGE);
         }
       } catch (error) {
-        if (slot.bridge.isClaimed(tab)) {
+        if (!wasAlreadyClaimed && slot.bridge.isClaimed(tab)) {
           await slot.bridge.release(tab).catch(() => {});
           slot.forgetTarget(targetInfo.targetId);
         }
@@ -1372,9 +1558,11 @@ export class RelayBackend implements BrowserBackend {
         options.instanceId,
       );
       try {
-        const result = await connection.request(
-          "nativeListTabs",
-          options.sessionId ? { sessionId: options.sessionId } : {},
+        const result = await this.withTransientRetry(() =>
+          connection.request(
+            "nativeListTabs",
+            options.sessionId ? { sessionId: options.sessionId } : {},
+          ),
         );
         return result.tabs.map((tab) => this.mapNativeTab(slot, tab));
       } catch (error) {
@@ -1383,20 +1571,38 @@ export class RelayBackend implements BrowserBackend {
     }
 
     const slots = await this.usableNativeSlots();
-    const lists = await Promise.all(
+    const settled = await Promise.allSettled(
       slots.map(async ({ slot, connection }) => {
-        try {
-          const result = await connection.request(
+        const result = await this.withTransientRetry(() =>
+          connection.request(
             "nativeListTabs",
             options?.sessionId ? { sessionId: options.sessionId } : {},
-          );
-          return result.tabs.map((tab) => this.mapNativeTab(slot, tab));
-        } catch (error) {
-          throw classifyExtensionError(error);
-        }
+            FANOUT_SLOT_TIMEOUT_MS,
+          ),
+        );
+        return result.tabs.map((tab) => this.mapNativeTab(slot, tab));
       }),
     );
-    return lists.flat();
+    const tabs: NativeTabSummary[] = [];
+    let firstError: unknown;
+    let succeeded = 0;
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i]!;
+      if (item.status === "fulfilled") {
+        succeeded++;
+        tabs.push(...item.value);
+      } else {
+        firstError ??= item.reason;
+        this.options.log(
+          `nativeListTabs failed on ${slots[i]!.slot.id} (${slots[i]!.slot.label}):`,
+          item.reason,
+        );
+      }
+    }
+    if (succeeded === 0 && firstError !== undefined) {
+      throw classifyExtensionError(firstError);
+    }
+    return tabs;
   }
 
   async nativeGetTab(tabId: number): Promise<NativeTabSummary> {
@@ -1406,9 +1612,11 @@ export class RelayBackend implements BrowserBackend {
       connection,
     } = await this.usableNativeTab(tabId);
     try {
-      const { tab } = await connection.request("nativeGetTab", {
-        tabId: chromeTabId,
-      });
+      const { tab } = await this.withTransientRetry(() =>
+        connection.request("nativeGetTab", {
+          tabId: chromeTabId,
+        }),
+      );
       return this.mapNativeTab(slot, tab);
     } catch (error) {
       throw classifyExtensionError(error);
@@ -1419,34 +1627,54 @@ export class RelayBackend implements BrowserBackend {
     url?: string;
     session: SessionGroupInfo;
     instanceId?: string;
+    windowId?: number;
+    newWindow?: boolean;
+    active?: boolean;
     groupColor?: string;
     waitUntil?: NativeWaitUntil;
     timeoutMs?: number;
     netCapture?: NativeNetCaptureConfig;
+    signal?: AbortSignal;
   }): Promise<{ tab: NativeTabSummary; redirectChain: string[] }> {
     const { slot, connection } = await this.usableNativeSlot(
       options.instanceId,
     );
     try {
-      const result = await connection.request(
-        "nativeCreateTab",
-        {
-          ...(options.url !== undefined ? { url: options.url } : {}),
-          session: options.session,
-          ...(options.groupColor !== undefined
-            ? { groupColor: options.groupColor }
-            : {}),
-          ...(options.waitUntil !== undefined
-            ? { waitUntil: options.waitUntil }
-            : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-          ...(options.netCapture !== undefined
-            ? { netCapture: options.netCapture }
-            : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      const result = await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeCreateTab",
+            {
+              ...(options.url !== undefined ? { url: options.url } : {}),
+              session: options.session,
+              ...(options.windowId !== undefined
+                ? { windowId: options.windowId }
+                : {}),
+              ...(options.newWindow !== undefined
+                ? { newWindow: options.newWindow }
+                : {}),
+              ...(options.active !== undefined
+                ? { active: options.active }
+                : {}),
+              ...(options.groupColor !== undefined
+                ? { groupColor: options.groupColor }
+                : {}),
+              ...(options.waitUntil !== undefined
+                ? { waitUntil: options.waitUntil }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+              ...(options.netCapture !== undefined
+                ? { netCapture: options.netCapture }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
       const mapped = this.mapNativeTab(slot, {
         ...result.tab,
@@ -1469,6 +1697,7 @@ export class RelayBackend implements BrowserBackend {
       waitUntil?: NativeWaitUntil;
       timeoutMs?: number;
       netCapture?: NativeNetCaptureConfig;
+      signal?: AbortSignal;
     },
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }> {
     const {
@@ -1477,22 +1706,29 @@ export class RelayBackend implements BrowserBackend {
       connection,
     } = await this.usableNativeTab(tabId);
     try {
-      const result = await connection.request(
-        "nativeNavigateTab",
-        {
-          tabId: chromeTabId,
-          url: options.url,
-          ...(options.waitUntil !== undefined
-            ? { waitUntil: options.waitUntil }
-            : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-          ...(options.netCapture !== undefined
-            ? { netCapture: options.netCapture }
-            : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      const result = await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeNavigateTab",
+            {
+              tabId: chromeTabId,
+              url: options.url,
+              ...(options.waitUntil !== undefined
+                ? { waitUntil: options.waitUntil }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+              ...(options.netCapture !== undefined
+                ? { netCapture: options.netCapture }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
       return {
         tab: this.mapNativeTab(slot, result.tab),
@@ -1510,6 +1746,7 @@ export class RelayBackend implements BrowserBackend {
       waitUntil?: NativeWaitUntil;
       timeoutMs?: number;
       netCapture?: NativeNetCaptureConfig;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }> {
     const {
@@ -1518,24 +1755,31 @@ export class RelayBackend implements BrowserBackend {
       connection,
     } = await this.usableNativeTab(tabId);
     try {
-      const result = await connection.request(
-        "nativeReloadTab",
-        {
-          tabId: chromeTabId,
-          ...(options.bypassCache !== undefined
-            ? { bypassCache: options.bypassCache }
-            : {}),
-          ...(options.waitUntil !== undefined
-            ? { waitUntil: options.waitUntil }
-            : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-          ...(options.netCapture !== undefined
-            ? { netCapture: options.netCapture }
-            : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      const result = await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeReloadTab",
+            {
+              tabId: chromeTabId,
+              ...(options.bypassCache !== undefined
+                ? { bypassCache: options.bypassCache }
+                : {}),
+              ...(options.waitUntil !== undefined
+                ? { waitUntil: options.waitUntil }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+              ...(options.netCapture !== undefined
+                ? { netCapture: options.netCapture }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
       return {
         tab: this.mapNativeTab(slot, result.tab),
@@ -1556,12 +1800,14 @@ export class RelayBackend implements BrowserBackend {
       connection,
     } = await this.usableNativeTab(tabId);
     try {
-      const { tab } = await connection.request("nativeActivateTab", {
-        tabId: chromeTabId,
-        ...(options.focusWindow !== undefined
-          ? { focusWindow: options.focusWindow }
-          : {}),
-      });
+      const { tab } = await this.withTransientRetry(() =>
+        connection.request("nativeActivateTab", {
+          tabId: chromeTabId,
+          ...(options.focusWindow !== undefined
+            ? { focusWindow: options.focusWindow }
+            : {}),
+        }),
+      );
       return { tab: this.mapNativeTab(slot, tab) };
     } catch (error) {
       throw classifyExtensionError(error);
@@ -1622,23 +1868,31 @@ export class RelayBackend implements BrowserBackend {
       args?: unknown[];
       world?: NativeScriptWorld;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ value: unknown }> {
     const { tabId: chromeTabId, connection } =
       await this.usableNativeTab(tabId);
     try {
-      return await connection.request(
-        "nativeExecuteScript",
-        {
-          tabId: chromeTabId,
-          code: options.code,
-          ...(options.args !== undefined ? { args: options.args } : {}),
-          ...(options.world !== undefined ? { world: options.world } : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      return await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeExecuteScript",
+            {
+              tabId: chromeTabId,
+              code: options.code,
+              ...(options.args !== undefined ? { args: options.args } : {}),
+              ...(options.world !== undefined ? { world: options.world } : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
     } catch (error) {
       throw classifyExtensionError(error);
@@ -1651,22 +1905,32 @@ export class RelayBackend implements BrowserBackend {
       action: NativeInteractAction;
       params?: Record<string, unknown>;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ value: unknown }> {
     const { tabId: chromeTabId, connection } =
       await this.usableNativeTab(tabId);
     try {
-      return await connection.request(
-        "nativeInteract",
-        {
-          tabId: chromeTabId,
-          action: options.action,
-          ...(options.params !== undefined ? { params: options.params } : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      return await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeInteract",
+            {
+              tabId: chromeTabId,
+              action: options.action,
+              ...(options.params !== undefined
+                ? { params: options.params }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
     } catch (error) {
       throw classifyExtensionError(error);
@@ -1686,6 +1950,7 @@ export class RelayBackend implements BrowserBackend {
       domQuiet?: number | NativeDomQuietConfig;
       timeoutMs?: number;
       pollMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{
     matched: boolean;
@@ -1699,36 +1964,45 @@ export class RelayBackend implements BrowserBackend {
       connection,
     } = await this.usableNativeTab(tabId);
     try {
-      const result = await connection.request(
-        "nativeWait",
-        {
-          tabId: chromeTabId,
-          ...(options.urlIncludes !== undefined
-            ? { urlIncludes: options.urlIncludes }
-            : {}),
-          ...(options.urlRegex !== undefined
-            ? { urlRegex: options.urlRegex }
-            : {}),
-          ...(options.selector !== undefined
-            ? { selector: options.selector }
-            : {}),
-          ...(options.text !== undefined ? { text: options.text } : {}),
-          ...(options.goneText !== undefined
-            ? { goneText: options.goneText }
-            : {}),
-          ...(options.netCaptureMatch !== undefined
-            ? { netCaptureMatch: options.netCaptureMatch }
-            : {}),
-          ...(options.world !== undefined ? { world: options.world } : {}),
-          ...(options.domQuiet !== undefined
-            ? { domQuiet: options.domQuiet }
-            : {}),
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-          ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
-        },
-        nativeRpcTimeout(options.timeoutMs),
+      const result = await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeWait",
+            {
+              tabId: chromeTabId,
+              ...(options.urlIncludes !== undefined
+                ? { urlIncludes: options.urlIncludes }
+                : {}),
+              ...(options.urlRegex !== undefined
+                ? { urlRegex: options.urlRegex }
+                : {}),
+              ...(options.selector !== undefined
+                ? { selector: options.selector }
+                : {}),
+              ...(options.text !== undefined ? { text: options.text } : {}),
+              ...(options.goneText !== undefined
+                ? { goneText: options.goneText }
+                : {}),
+              ...(options.netCaptureMatch !== undefined
+                ? { netCaptureMatch: options.netCaptureMatch }
+                : {}),
+              ...(options.world !== undefined ? { world: options.world } : {}),
+              ...(options.domQuiet !== undefined
+                ? { domQuiet: options.domQuiet }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+              ...(options.pollMs !== undefined
+                ? { pollMs: options.pollMs }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
       );
       return {
         matched: result.matched,
@@ -1793,6 +2067,316 @@ export class RelayBackend implements BrowserBackend {
         tabId: chromeTabId,
         ...(options.disarm !== undefined ? { disarm: options.disarm } : {}),
       });
+    } catch (error) {
+      throw classifyExtensionError(error);
+    }
+  }
+
+  // --- Zero-debugger native window & tab-group operations (`windowOps`) ---
+
+  async nativeListWindows(options?: {
+    instanceId?: string;
+    populateTabs?: boolean;
+  }): Promise<NativeWindowSummary[]> {
+    if (options?.instanceId) {
+      const { slot, connection } = await this.usableWindowOpsSlot(
+        options.instanceId,
+      );
+      try {
+        const params =
+          options.populateTabs !== undefined
+            ? { populateTabs: options.populateTabs }
+            : {};
+        const result = await this.withTransientRetry(() =>
+          connection.request("nativeListWindows", params),
+        );
+        return result.windows.map((win) => this.mapNativeWindow(slot, win));
+      } catch (error) {
+        throw classifyExtensionError(error);
+      }
+    }
+
+    const slots = await this.usableWindowOpsSlots();
+    const params =
+      options?.populateTabs !== undefined
+        ? { populateTabs: options.populateTabs }
+        : {};
+    const settled = await Promise.allSettled(
+      slots.map(async ({ slot, connection }) => {
+        const result = await this.withTransientRetry(() =>
+          connection.request(
+            "nativeListWindows",
+            params,
+            FANOUT_SLOT_TIMEOUT_MS,
+          ),
+        );
+        return result.windows.map((win) => this.mapNativeWindow(slot, win));
+      }),
+    );
+    const windows: NativeWindowSummary[] = [];
+    let firstError: unknown;
+    let succeeded = 0;
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i]!;
+      if (item.status === "fulfilled") {
+        succeeded++;
+        windows.push(...item.value);
+      } else {
+        firstError ??= item.reason;
+        this.options.log(
+          `nativeListWindows failed on ${slots[i]!.slot.id} (${slots[i]!.slot.label}):`,
+          item.reason,
+        );
+      }
+    }
+    if (succeeded === 0 && firstError !== undefined) {
+      throw classifyExtensionError(firstError);
+    }
+    return windows;
+  }
+
+  async nativeCreateWindow(
+    options: {
+      url?: string;
+      instanceId?: string;
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized";
+      incognito?: boolean;
+      sessionId?: string;
+      groupTitle?: string;
+      groupColor?: string;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+      waitUntil?: NativeWaitUntil;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ window: NativeWindowSummary; tab?: NativeTabSummary }> {
+    const { slot, connection } = await this.usableWindowOpsSlot(
+      options.instanceId,
+    );
+    try {
+      const result = await this.withTransientRetry(
+        () =>
+          connection.request(
+            "nativeCreateWindow",
+            {
+              ...(options.url !== undefined ? { url: options.url } : {}),
+              focused: options.focused ?? false,
+              ...(options.state !== undefined ? { state: options.state } : {}),
+              ...(options.incognito !== undefined
+                ? { incognito: options.incognito }
+                : {}),
+              ...(options.sessionId !== undefined
+                ? { sessionId: options.sessionId }
+                : {}),
+              ...(options.groupTitle !== undefined
+                ? { groupTitle: options.groupTitle }
+                : {}),
+              ...(options.groupColor !== undefined
+                ? { groupColor: options.groupColor }
+                : {}),
+              ...(options.left !== undefined ? { left: options.left } : {}),
+              ...(options.top !== undefined ? { top: options.top } : {}),
+              ...(options.width !== undefined ? { width: options.width } : {}),
+              ...(options.height !== undefined
+                ? { height: options.height }
+                : {}),
+              ...(options.waitUntil !== undefined
+                ? { waitUntil: options.waitUntil }
+                : {}),
+              ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+            },
+            {
+              timeoutMs: nativeRpcTimeout(options.timeoutMs),
+              signal: options.signal,
+            },
+          ),
+        options.signal,
+      );
+      const tab = result.tab
+        ? this.mapNativeTab(slot, {
+            ...result.tab,
+            origin: "ai",
+            ...(options.sessionId
+              ? { sessionId: result.tab.sessionId ?? options.sessionId }
+              : {}),
+          })
+        : undefined;
+      if (result.tab) {
+        await this.waitForTab(slot, result.tab.id);
+      }
+      return {
+        window: this.mapNativeWindow(slot, result.window),
+        ...(tab ? { tab } : {}),
+      };
+    } catch (error) {
+      throw classifyExtensionError(error);
+    }
+  }
+
+  async nativeCloseWindow(
+    windowId: number,
+    options: { instanceId?: string; forceAiOnly?: boolean } = {},
+  ): Promise<{ closed: boolean; closedTabIds?: number[] }> {
+    const { slot, connection } = await this.usableWindowOpsSlotForWindow(
+      windowId,
+      options.instanceId,
+    );
+    try {
+      const result = await this.withTransientRetry(() =>
+        connection.request("nativeCloseWindow", {
+          windowId,
+          forceAiOnly: options.forceAiOnly ?? true,
+        }),
+      );
+      const closedTabIds = result.closedTabIds?.map((chromeTabId) => {
+        const publicId = this.publicId(slot, chromeTabId);
+        this.nativeTabOrigins.delete(publicId);
+        return publicId;
+      });
+      return {
+        closed: result.closed,
+        ...(closedTabIds ? { closedTabIds } : {}),
+      };
+    } catch (error) {
+      throw classifyExtensionError(error);
+    }
+  }
+
+  async nativeUpdateWindow(
+    windowId: number,
+    options: {
+      instanceId?: string;
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized" | "fullscreen";
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+    },
+  ): Promise<{ window: NativeWindowSummary }> {
+    const { slot, connection } = await this.usableWindowOpsSlotForWindow(
+      windowId,
+      options.instanceId,
+    );
+    try {
+      const result = await this.withTransientRetry(() =>
+        connection.request("nativeUpdateWindow", {
+          windowId,
+          ...(options.focused !== undefined
+            ? { focused: options.focused }
+            : {}),
+          ...(options.state !== undefined ? { state: options.state } : {}),
+          ...(options.left !== undefined ? { left: options.left } : {}),
+          ...(options.top !== undefined ? { top: options.top } : {}),
+          ...(options.width !== undefined ? { width: options.width } : {}),
+          ...(options.height !== undefined ? { height: options.height } : {}),
+        }),
+      );
+      return { window: this.mapNativeWindow(slot, result.window) };
+    } catch (error) {
+      throw classifyExtensionError(error);
+    }
+  }
+
+  async nativeListGroups(options?: {
+    instanceId?: string;
+    windowId?: number;
+    sessionId?: string;
+  }): Promise<NativeTabGroupSummary[]> {
+    if (options?.instanceId) {
+      const { slot, connection } = await this.usableWindowOpsSlot(
+        options.instanceId,
+      );
+      try {
+        const result = await this.withTransientRetry(() =>
+          connection.request("nativeListGroups", {
+            ...(options.windowId !== undefined
+              ? { windowId: options.windowId }
+              : {}),
+            ...(options.sessionId !== undefined
+              ? { sessionId: options.sessionId }
+              : {}),
+          }),
+        );
+        return result.groups.map((grp) => this.mapNativeGroup(slot, grp));
+      } catch (error) {
+        throw classifyExtensionError(error);
+      }
+    }
+
+    const slots = await this.usableWindowOpsSlots();
+    const settled = await Promise.allSettled(
+      slots.map(async ({ slot, connection }) => {
+        const result = await this.withTransientRetry(() =>
+          connection.request(
+            "nativeListGroups",
+            {
+              ...(options?.windowId !== undefined
+                ? { windowId: options.windowId }
+                : {}),
+              ...(options?.sessionId !== undefined
+                ? { sessionId: options.sessionId }
+                : {}),
+            },
+            FANOUT_SLOT_TIMEOUT_MS,
+          ),
+        );
+        return result.groups.map((grp) => this.mapNativeGroup(slot, grp));
+      }),
+    );
+    const groups: NativeTabGroupSummary[] = [];
+    let firstError: unknown;
+    let succeeded = 0;
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i]!;
+      if (item.status === "fulfilled") {
+        succeeded++;
+        groups.push(...item.value);
+      } else {
+        firstError ??= item.reason;
+        this.options.log(
+          `nativeListGroups failed on ${slots[i]!.slot.id} (${slots[i]!.slot.label}):`,
+          item.reason,
+        );
+      }
+    }
+    if (succeeded === 0 && firstError !== undefined) {
+      throw classifyExtensionError(firstError);
+    }
+    return groups;
+  }
+
+  async nativeUpdateGroup(
+    groupId: number,
+    options: {
+      instanceId?: string;
+      title?: string;
+      color?: string;
+      collapsed?: boolean;
+    },
+  ): Promise<{ group: NativeTabGroupSummary }> {
+    const { slot, connection } = await this.usableWindowOpsSlotForGroup(
+      groupId,
+      options.instanceId,
+    );
+    try {
+      const result = await this.withTransientRetry(() =>
+        connection.request("nativeUpdateGroup", {
+          groupId,
+          ...(options.title !== undefined ? { title: options.title } : {}),
+          ...(options.color !== undefined ? { color: options.color } : {}),
+          ...(options.collapsed !== undefined
+            ? { collapsed: options.collapsed }
+            : {}),
+        }),
+      );
+      return { group: this.mapNativeGroup(slot, result.group) };
     } catch (error) {
       throw classifyExtensionError(error);
     }
@@ -1892,6 +2476,10 @@ export class RelayBackend implements BrowserBackend {
     if (cap <= 0) {
       return;
     }
+    // Fast O(1) bailout when total refs are already well below the cap (avoids per-state Set allocations)
+    if (this.refs.size <= cap && this.nativeTabOrigins.size <= cap) {
+      return;
+    }
     const openBySlot = new Map<BrowserSlot, Set<number>>();
     let openCount = 0;
     for (const slot of this.slots) {
@@ -1948,7 +2536,7 @@ export class RelayBackend implements BrowserBackend {
     }
   }
 
-  /** The public ID of a browser's tab: its Chrome ID unless another browser's tab has that number already, then a spare one (`nextSpareId`). Issued once and kept */
+  /** The public ID of a browser's tab: its Chrome ID unless another browser's tab has that number already (or it belongs to a secondary slot after pruning), then a monotonically increasing spare one (`nextSpareId`). Issued once and kept */
   private publicId(slot: BrowserSlot, tabId: number): number {
     const known = slot.publicIds.get(tabId);
     if (known !== undefined) {
@@ -2084,9 +2672,20 @@ export class RelayBackend implements BrowserBackend {
   }
 
   private resolveBrowserOrThrow(selector: string): BrowserSlot {
+    const found = this.findUniqueBrowserOrThrow(selector);
+    if (!found) {
+      throw new Error(noSuchBrowserMessage(selector));
+    }
+    return found;
+  }
+
+  private findUniqueBrowserOrThrow(
+    selector: string,
+    options?: { allowUnknownInstanceId?: boolean; openApi?: boolean },
+  ): BrowserSlot | undefined {
     const trimmed = selector.trim();
     if (!trimmed) {
-      throw new Error(noSuchBrowserMessage(selector));
+      return undefined;
     }
     const byInstance = this.slots.find((slot) => slot.instanceId === trimmed);
     if (byInstance) {
@@ -2104,14 +2703,20 @@ export class RelayBackend implements BrowserBackend {
       return byLabel[0]!;
     }
     if (byLabel.length > 1) {
-      throw new Error(
-        ambiguousBrowserMessage(
+      const ids = byLabel.map((slot) => slot.effectiveInstanceId);
+      const message = ambiguousBrowserMessage(selector, ids);
+      if (options?.openApi) {
+        throw new OpenApiError(409, "AMBIGUOUS_INSTANCE", message, {
           selector,
-          byLabel.map((slot) => slot.effectiveInstanceId),
-        ),
-      );
+          instanceIds: ids,
+        });
+      }
+      throw new Error(message);
     }
-    throw new Error(noSuchBrowserMessage(selector));
+    if (options?.allowUnknownInstanceId) {
+      return undefined;
+    }
+    return undefined;
   }
 
   private mapNativeTab(
@@ -2134,7 +2739,129 @@ export class RelayBackend implements BrowserBackend {
     };
   }
 
-  private async usableNativeSlots(): Promise<
+  private mapNativeWindow(
+    slot: BrowserSlot,
+    win: NativeWindowInfo,
+  ): NativeWindowSummary {
+    return {
+      ...win,
+      ...(win.activeTabId !== undefined
+        ? { activeTabId: this.publicId(slot, win.activeTabId) }
+        : {}),
+      ...(win.tabIds !== undefined
+        ? { tabIds: win.tabIds.map((id) => this.publicId(slot, id)) }
+        : {}),
+      browser: slot.id,
+      instanceId: slot.effectiveInstanceId,
+    };
+  }
+
+  private mapNativeGroup(
+    slot: BrowserSlot,
+    group: NativeTabGroupInfo,
+  ): NativeTabGroupSummary {
+    return {
+      ...group,
+      tabIds: group.tabIds.map((id) => this.publicId(slot, id)),
+      browser: slot.id,
+      instanceId: slot.effectiveInstanceId,
+    };
+  }
+
+  private async withTransientRetry<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await fn();
+      } catch (error) {
+        if (
+          signal?.aborted ||
+          attempt >= TRANSIENT_RETRY_DELAYS_MS.length ||
+          !(error instanceof ExtensionRpcError) ||
+          error.retryable !== true
+        ) {
+          throw error;
+        }
+        const delayMs =
+          typeof error.retryAfterMs === "number" &&
+          Number.isFinite(error.retryAfterMs) &&
+          error.retryAfterMs > 0
+            ? Math.min(error.retryAfterMs, 1_000)
+            : TRANSIENT_RETRY_DELAYS_MS[attempt]!;
+        attempt++;
+        await sleepWithSignal(delayMs, signal);
+      }
+    }
+  }
+
+  private async usableWindowOpsSlots(): Promise<
+    Array<{ slot: BrowserSlot; connection: ExtensionConnection }>
+  > {
+    const slots = await this.usableSlotsForCapability(WINDOW_OPS_CAPABILITY);
+    return slots;
+  }
+
+  private async usableWindowOpsSlot(browser?: string): Promise<{
+    slot: BrowserSlot;
+    connection: ExtensionConnection;
+  }> {
+    return await this.usableSlotForCapability(WINDOW_OPS_CAPABILITY, browser);
+  }
+
+  private async usableWindowOpsSlotForWindow(
+    windowId: number,
+    instanceId?: string,
+  ): Promise<{ slot: BrowserSlot; connection: ExtensionConnection }> {
+    if (instanceId) {
+      return await this.usableWindowOpsSlot(instanceId);
+    }
+    await this.whenReady();
+    const matched = this.connectedSlots().find(
+      (slot) =>
+        slot.usable &&
+        (slot.windows().some((w) => w.windowId === windowId) ||
+          slot.windowIds.has(windowId) ||
+          slot.tabs().some((t) => t.windowId === windowId)),
+    );
+    if (matched) {
+      if (!matched.supports(WINDOW_OPS_CAPABILITY)) {
+        throw new ExtensionCapabilityMissingError(
+          WINDOW_OPS_CAPABILITY,
+          matched.label,
+        );
+      }
+      return { slot: matched, connection: matched.connection! };
+    }
+    return await this.usableWindowOpsSlot(undefined);
+  }
+
+  private async usableWindowOpsSlotForGroup(
+    groupId: number,
+    instanceId?: string,
+  ): Promise<{ slot: BrowserSlot; connection: ExtensionConnection }> {
+    if (instanceId) {
+      return await this.usableWindowOpsSlot(instanceId);
+    }
+    await this.whenReady();
+    const matched = this.connectedSlots().find(
+      (slot) => slot.usable && slot.groups().some((g) => g.groupId === groupId),
+    );
+    if (matched) {
+      if (!matched.supports(WINDOW_OPS_CAPABILITY)) {
+        throw new ExtensionCapabilityMissingError(
+          WINDOW_OPS_CAPABILITY,
+          matched.label,
+        );
+      }
+      return { slot: matched, connection: matched.connection! };
+    }
+    return await this.usableWindowOpsSlot(undefined);
+  }
+
+  private async usableSlotsForCapability(capability: string): Promise<
     Array<{
       slot: BrowserSlot;
       connection: ExtensionConnection;
@@ -2161,22 +2888,20 @@ export class RelayBackend implements BrowserBackend {
     if (usable.length === 0) {
       throw new ExtensionPausedError(PAUSED_MESSAGE);
     }
-    const nativeCapable = usable.filter((slot) =>
-      slot.supports(NATIVE_TAB_OPS_CAPABILITY),
-    );
-    if (nativeCapable.length === 0) {
-      throw new ExtensionCapabilityMissingError(
-        NATIVE_TAB_OPS_CAPABILITY,
-        usable[0]?.label,
-      );
+    const capable = usable.filter((slot) => slot.supports(capability));
+    if (capable.length === 0) {
+      throw new ExtensionCapabilityMissingError(capability, usable[0]?.label);
     }
-    return nativeCapable.map((slot) => ({
+    return capable.map((slot) => ({
       slot,
       connection: slot.connection!,
     }));
   }
 
-  private async usableNativeSlot(browser?: string): Promise<{
+  private async usableSlotForCapability(
+    capability: string,
+    browser?: string,
+  ): Promise<{
     slot: BrowserSlot;
     connection: ExtensionConnection;
   }> {
@@ -2205,7 +2930,7 @@ export class RelayBackend implements BrowserBackend {
       }
       slot = def;
     } else {
-      const found = this.findBrowser(browser);
+      const found = this.findUniqueBrowserOrThrow(browser, { openApi: true });
       if (!found) {
         throw new InstanceNotFoundError(browser);
       }
@@ -2228,13 +2953,29 @@ export class RelayBackend implements BrowserBackend {
         throw new ExtensionPausedError(this.named(slot, PAUSED_MESSAGE));
       }
     }
-    if (!slot.supports(NATIVE_TAB_OPS_CAPABILITY)) {
-      throw new ExtensionCapabilityMissingError(
-        NATIVE_TAB_OPS_CAPABILITY,
-        slot.label,
-      );
+    if (!slot.supports(capability)) {
+      throw new ExtensionCapabilityMissingError(capability, slot.label);
     }
     return { slot, connection: slot.connection! };
+  }
+
+  private async usableNativeSlots(): Promise<
+    Array<{
+      slot: BrowserSlot;
+      connection: ExtensionConnection;
+    }>
+  > {
+    return await this.usableSlotsForCapability(NATIVE_TAB_OPS_CAPABILITY);
+  }
+
+  private async usableNativeSlot(browser?: string): Promise<{
+    slot: BrowserSlot;
+    connection: ExtensionConnection;
+  }> {
+    return await this.usableSlotForCapability(
+      NATIVE_TAB_OPS_CAPABILITY,
+      browser,
+    );
   }
 
   private async usableNativeTab(
@@ -2312,4 +3053,37 @@ function nativeRpcTimeout(timeoutMs?: number): number {
       ? timeoutMs
       : 30_000;
   return Math.max(30_000, Math.min(base + 10_000, 5 * 60_000));
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new ExtensionRpcError("Request cancelled", {
+              code: "CANCELLED",
+              retryable: false,
+            }),
+      );
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new ExtensionRpcError("Request cancelled", {
+              code: "CANCELLED",
+              retryable: false,
+            }),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

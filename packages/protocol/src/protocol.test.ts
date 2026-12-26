@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   BG_PROTECT_CAPABILITY,
+  CANCEL_CAPABILITY,
   DEFAULT_AUTO_DETACH_IDLE_MS,
   DEFAULT_CLEANUP_ACTION,
   DEFAULT_IDLE_TIMEOUT_MINUTES,
@@ -10,6 +11,8 @@ import {
   DIAGNOSTICS_CAPABILITY,
   LEGACY_PORT,
   MAX_BROWSERS,
+  MAX_BROWSERS_LIMIT,
+  MIN_BROWSERS,
   NATIVE_CAPTURE_CAPABILITY,
   NATIVE_TAB_OPS_CAPABILITY,
   NATIVE_TAB_OPS_METHODS,
@@ -24,12 +27,16 @@ import {
   RELAY_PORTS,
   RELAY_PROTOCOL_VERSION,
   RELAY_RECONNECT_GRACE_MS,
+  STRUCTURED_ERRORS_CAPABILITY,
+  WINDOW_OPS_CAPABILITY,
+  WINDOW_OPS_METHODS,
   createBrowserId,
   createInstanceId,
   createPairingNonce,
   isDefaultInstanceState,
   isDefaultInstanceSyncMessage,
   isNativeCaptureFallbackReason,
+  isRelayCancelMessage,
   isRelayPingMessage,
   isRelayPongMessage,
   isSetDefaultInstanceMessage,
@@ -40,9 +47,12 @@ import {
   pairingCode,
   pairingCommitment,
   pairingPayload,
+  resolveMaxBrowsers,
   type DaemonToExtension,
   type DefaultInstanceState,
   type DefaultInstanceSyncMessage,
+  type ExposedTabGroup,
+  type ExposedWindow,
   type ExtensionDiagnostics,
   type ExtensionRequest,
   type ExtensionRequestMap,
@@ -50,7 +60,10 @@ import {
   type NativeCaptureVisibleTabResult,
   type NativeQueryParams,
   type NativeQueryResult,
+  type NativeTabGroupInfo,
+  type NativeWindowInfo,
   type ProtectTabResult,
+  type RelayCancelMessage,
   type RelayCapability,
   type ReleaseTabDebuggerResult,
   type SetDefaultInstanceMessage,
@@ -65,7 +78,14 @@ describe("@browsermcp/protocol constants", () => {
     assert.equal(isValidRelayPort(9010), true);
     assert.equal(isValidRelayPort(9009), false);
     assert.equal(isValidRelayPort(80), false);
-    assert.equal(MAX_BROWSERS, 8);
+    assert.equal(MAX_BROWSERS, 16);
+    assert.equal(MIN_BROWSERS, 1);
+    assert.equal(MAX_BROWSERS_LIMIT, 64);
+    assert.equal(resolveMaxBrowsers({}), 16);
+    assert.equal(resolveMaxBrowsers({ BROWSERMCP_MAX_BROWSERS: "32" }), 32);
+    assert.equal(resolveMaxBrowsers({ BROWSERMCP_MAX_BROWSERS: "0" }), 1);
+    assert.equal(resolveMaxBrowsers({ BROWSERMCP_MAX_BROWSERS: "999" }), 64);
+    assert.equal(resolveMaxBrowsers({ BROWSERMCP_MAX_BROWSERS: "abc" }), 16);
   });
 
   it("exports keepalive, self-healing, and reconnecting constants", () => {
@@ -90,6 +110,9 @@ describe("@browsermcp/protocol constants", () => {
       DIAGNOSTICS_CAPABILITY,
       BG_PROTECT_CAPABILITY,
       DEFAULT_INSTANCE_CAPABILITY,
+      WINDOW_OPS_CAPABILITY,
+      CANCEL_CAPABILITY,
+      STRUCTURED_ERRORS_CAPABILITY,
     ];
     assert.deepEqual(capabilities, [
       "nativeTabOps",
@@ -97,7 +120,21 @@ describe("@browsermcp/protocol constants", () => {
       "diagnostics",
       "bgProtect",
       "defaultInstance",
+      "windowOps",
+      "cancel",
+      "structuredErrors",
     ]);
+    assert.deepEqual(
+      [...WINDOW_OPS_METHODS],
+      [
+        "nativeListWindows",
+        "nativeCreateWindow",
+        "nativeCloseWindow",
+        "nativeUpdateWindow",
+        "nativeListGroups",
+        "nativeUpdateGroup",
+      ],
+    );
   });
 
   it("preserves all 13 native tab ops methods and adds nativeCaptureVisibleTab", () => {
@@ -405,6 +442,59 @@ describe("@browsermcp/protocol frames & guards", () => {
     assert.equal(queryParams.noTruncate, true);
     assert.equal(queryResult.truncated, false);
     assert.equal(queryResult.totalLength, 25);
+
+    const win: ExposedWindow = {
+      windowId: 10,
+      focused: false,
+      state: "normal",
+      incognito: false,
+      tabCount: 2,
+      aiOwned: true,
+    };
+    const nativeWin: NativeWindowInfo = { ...win, activeTabId: 5, tabIds: [5] };
+    const group: ExposedTabGroup = {
+      groupId: 3,
+      windowId: 10,
+      title: "task-1",
+      color: "blue",
+      collapsed: false,
+      sessionId: "task-1",
+    };
+    const nativeGroup: NativeTabGroupInfo = { ...group, tabIds: [5] };
+    const createWinReq: ExtensionRequest = {
+      method: "nativeCreateWindow",
+      params: { url: "https://example.com", focused: false, state: "normal" },
+    };
+    const closeWinReq: ExtensionRequest = {
+      method: "nativeCloseWindow",
+      params: { windowId: 10, forceAiOnly: true },
+    };
+    const updateGroupReq: ExtensionRequest = {
+      method: "nativeUpdateGroup",
+      params: { groupId: 3, collapsed: true },
+    };
+    const cancelMsg: RelayCancelMessage = {
+      type: "cancel",
+      id: 42,
+      reason: "timeout",
+    };
+    const daemonCancel: DaemonToExtension = cancelMsg;
+    const structuredErrResp: ExtensionToDaemon = {
+      type: "response",
+      id: 42,
+      error: "Tabs cannot be edited right now",
+      errorCode: "TRANSIENT_CHROME_LOCK",
+      retryable: true,
+      retryAfterMs: 100,
+    };
+    assert.equal(nativeWin.windowId, 10);
+    assert.equal(nativeGroup.tabIds.length, 1);
+    assert.equal(createWinReq.method, "nativeCreateWindow");
+    assert.equal(closeWinReq.method, "nativeCloseWindow");
+    assert.equal(updateGroupReq.method, "nativeUpdateGroup");
+    assert.equal(isRelayCancelMessage(daemonCancel), true);
+    assert.equal(isRelayCancelMessage({ type: "cancel", id: "x" }), false);
+    assert.equal(structuredErrResp.type, "response");
   });
 
   it("preserves instanceId, browserId, and pairing primitives", async () => {

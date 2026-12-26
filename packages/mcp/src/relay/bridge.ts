@@ -166,6 +166,15 @@ export class CdpBridge {
     return [...new Set([...this.targets.keys(), ...this.reattaching.keys()])];
   }
 
+  /** Whether any tab is claimed, re-attaching, or currently mid-attach (`claiming`) */
+  hasActiveOrPendingClaims(): boolean {
+    return (
+      this.targets.size > 0 ||
+      this.reattaching.size > 0 ||
+      this.claiming.size > 0
+    );
+  }
+
   targetId(tabId: number): string | undefined {
     return this.targets.get(tabId)?.targetInfo.targetId;
   }
@@ -259,6 +268,9 @@ export class CdpBridge {
       return;
     }
     this.client = ws;
+    ws.on("error", (error) =>
+      this.options.log("CDP client socket error:", error),
+    );
     ws.on("message", (data) => this.onClientMessage(data));
     ws.on("close", () => {
       if (this.client !== ws) {
@@ -900,8 +912,18 @@ export class CdpBridge {
         );
         return;
     }
-    // Other browser-level commands (e.g. `Storage.getCookies`) go through any claimed tab, since `chrome.debugger` has no browser target
-    const target = this.targets.values().next().value;
+    // Other browser-level commands (e.g. `Storage.getCookies`) go through the least-busy claimed tab, since `chrome.debugger` has no browser target
+    let target: Target | undefined;
+    for (const candidate of this.targets.values()) {
+      if (
+        !target ||
+        candidate.inFlight.size < target.inFlight.size ||
+        (candidate.inFlight.size === target.inFlight.size &&
+          candidate.lastActivityAt > target.lastActivityAt)
+      ) {
+        target = candidate;
+      }
+    }
     if (!target) {
       fail(new Error(`${message.method} needs a claimed tab`));
       return;
@@ -1300,7 +1322,11 @@ export class CdpBridge {
       }
       return;
     }
-    client.send(JSON.stringify(message));
+    try {
+      client.send(JSON.stringify(message));
+    } catch (error) {
+      this.options.log("Failed sending CDP message to client:", error);
+    }
   }
 }
 

@@ -4,6 +4,7 @@ import type {
   CommandEngine,
   SessionIO,
   SessionInfo,
+  SessionIsolation,
   SessionKind,
   SessionMode,
   SessionRegistry,
@@ -12,7 +13,9 @@ import type {
 
 export type SessionRegistryOptions = {
   engine: CommandEngine;
-  backend: Pick<BrowserBackend, "tabs">;
+  backend: Pick<BrowserBackend, "tabs"> & {
+    knownSessionIds?: () => Set<string>;
+  };
 };
 
 /**
@@ -42,6 +45,11 @@ export class TaskSessionRegistry implements SessionRegistry {
         tabSessionIds.add(tab.sessionId);
       }
     }
+    if (this.options.backend.knownSessionIds) {
+      for (const knownId of this.options.backend.knownSessionIds()) {
+        tabSessionIds.add(knownId);
+      }
+    }
     while (
       activeIds.has(`task-${this.nextIndex}`) ||
       tabSessionIds.has(`task-${this.nextIndex}`)
@@ -61,6 +69,8 @@ export class TaskSessionRegistry implements SessionRegistry {
     clientName?: string;
     capabilities?: Capability[];
     instanceId?: string;
+    windowId?: number;
+    isolation?: SessionIsolation;
     io: SessionIO;
   }): SessionInfo {
     const requested = options.requestedId?.trim() || undefined;
@@ -77,8 +87,18 @@ export class TaskSessionRegistry implements SessionRegistry {
           if (options.mode) {
             existingRecord.mode = options.mode;
           }
-          if (options.instanceId) {
+          // Preserve existing instance binding if already pinned to avoid cross-client hijack
+          if (options.instanceId && !existingRecord.instanceId) {
             existingRecord.instanceId = options.instanceId;
+          }
+          if (
+            options.windowId !== undefined &&
+            existingRecord.windowId === undefined
+          ) {
+            existingRecord.windowId = options.windowId;
+          }
+          if (options.isolation && !existingRecord.isolation) {
+            existingRecord.isolation = options.isolation;
           }
           if (options.groupColor) {
             existingRecord.groupColor = options.groupColor;
@@ -96,7 +116,13 @@ export class TaskSessionRegistry implements SessionRegistry {
           mode: existingSummary.mode ?? defaultMode,
           persistent: existingSummary.persistent || options.persistent,
           capabilities: options.capabilities ?? [],
-          instanceId: options.instanceId ?? existingSummary.instanceId,
+          instanceId: existingSummary.instanceId ?? options.instanceId,
+          ...((existingSummary.windowId ?? options.windowId) !== undefined
+            ? { windowId: existingSummary.windowId ?? options.windowId }
+            : {}),
+          ...((existingSummary.isolation ?? options.isolation)
+            ? { isolation: existingSummary.isolation ?? options.isolation }
+            : {}),
           ...((options.groupColor ?? existingSummary.groupColor)
             ? { groupColor: options.groupColor ?? existingSummary.groupColor }
             : {}),
@@ -121,6 +147,8 @@ export class TaskSessionRegistry implements SessionRegistry {
       persistent: options.persistent,
       capabilities: options.capabilities ?? [],
       ...(options.instanceId ? { instanceId: options.instanceId } : {}),
+      ...(options.windowId !== undefined ? { windowId: options.windowId } : {}),
+      ...(options.isolation ? { isolation: options.isolation } : {}),
       ...(options.groupColor ? { groupColor: options.groupColor } : {}),
       io: options.io,
     };

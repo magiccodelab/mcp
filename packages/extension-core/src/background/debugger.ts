@@ -4,6 +4,7 @@ import type { ExtensionRequestMap } from "@browsermcp/protocol";
 
 import { type FrameScan, removeExtensionFrames } from "../frames";
 import { attachedTabIdsItem } from "../storage";
+import { withSafeTimeout } from "./chrome-retry";
 import type { DiagnosticEventInput } from "./diagnostics";
 
 /** The CDP version `debugger.attach()` asks for */
@@ -27,8 +28,8 @@ const SLOW_CDP_TIMEOUT_MS = 60_000;
 /** Consecutive timeouts on the same tab before the circuit breaker detaches it */
 const MAX_CONSECUTIVE_TIMEOUTS = 3;
 
-/** Safety-net idle auto-detach window on the extension side (5 minutes without CDP activity) */
-const DEFAULT_IDLE_DETACH_MS = 5 * 60_000;
+/** Safety-net idle auto-detach window on the extension side (2 minutes without CDP activity) */
+const DEFAULT_IDLE_DETACH_MS = 2 * 60_000;
 
 /** Max simultaneously attached tabs per browser instance before evicting the least-recently-used tab */
 const DEFAULT_MAX_ATTACHED_TABS = 8;
@@ -935,20 +936,21 @@ export class DebuggerSessions {
     }
     command.catch(() => {});
     this.#noteTimeout(tabId, method, this.#inputTimeoutMs);
-    // `Runtime.evaluate` still answers in a hidden tab
-    const visibility = await Promise.race([
-      browser.debugger
-        .sendCommand({ tabId }, "Runtime.evaluate", {
-          expression: "document.visibilityState",
-          returnByValue: true,
-        })
-        .then(
-          (answer) =>
-            (answer as { result?: { value?: unknown } } | undefined)?.result
-              ?.value,
-        ),
-      new Promise((resolve) => setTimeout(resolve, 1000)),
-    ]).catch(() => undefined);
+    // Check tab/window visibility via native Chrome APIs instead of emitting an extra `Runtime.evaluate` CDP call
+    const visibility = await (async (): Promise<string | undefined> => {
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (!tab) {
+        return undefined;
+      }
+      if (!tab.active) {
+        return "hidden";
+      }
+      const win = await browser.windows.get(tab.windowId).catch(() => null);
+      if (win?.state === "minimized") {
+        return "hidden";
+      }
+      return "visible";
+    })();
     throw new Error(
       `${method} didn't finish in ${this.#inputTimeoutMs / 1000} s${typeof visibility === "string" ? ` (the tab is ${visibility})` : ""}. Chrome doesn't take input in a tab it isn't rendering`,
     );
@@ -1321,19 +1323,13 @@ async function removeOtherExtensionFrames(
   }
 }
 
-/** Rejects when `promise` hasn't settled after `ms`: a frozen, discarded or navigating frame never answers a message */
+/** Rejects when `promise` hasn't settled after `ms` while suppressing late unhandled rejections */
 function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
   message = `no answer within ${ms} ms`,
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
+  return withSafeTimeout(promise, ms, message);
 }
 
 function summarize(

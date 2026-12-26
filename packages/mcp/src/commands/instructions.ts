@@ -1,9 +1,9 @@
 /**
  * The MCP server's `instructions`: concise workflow, output limits, file export patterns,
- * and strict Instance vs Session distinction.
+ * zero-CDP native-first execution, and multi-instance / multi-window / multi-session concurrency.
  */
-export const INSTRUCTIONS = `Browser MCP controls the user's Chrome through the \`browser\` tool:
-1. Batch predictable steps in one call (targets like getByLabel('Email') work without a snapshot). Add \`--wait-until\` / \`--timeout\` on \`goto\`, \`--force\` on \`click\`, or \`wait --response <glob>\` / \`wait --gone-target <target>\` when SPAs or overlays interfere.
+export const INSTRUCTIONS = `Browser MCP controls the user's Chrome through the \`browser\` tool (zero-CDP native-first in default \`auto\` mode, attaching \`chrome.debugger\` lazily only when needed and leaving zero automation markers on pages):
+1. Batch & parallelize efficiently: batch sequential steps in one call (targets like getByLabel('Email') work without a snapshot). For independent multi-tab/multi-URL work, pass \`parallel: true\` (optional \`concurrency\`) on the MCP tool or use CLI \`parallel\` / \`batch --parallel\`. Use \`--wait-until\` / \`--timeout\` on \`goto\`, \`--force\` on \`click\`, or \`wait --response <glob>\` / \`wait --gone-target <target>\` for SPAs and overlays.
 2. Inspect & extract efficiently: \`snapshot -i\`, \`find "<text>" [-i] [--role r] [--limit N]\`, \`get markdown|links|meta\`, or \`get text|html|value|attr|box|count [--outer] [--all] [--limit N] [--offset N]\`.
 3. Output limits & exports: default read cap is 10,000 chars (\`--max all\`: 75,000; whole MCP response: 80,000). Never chunk big pages manually—pass \`--path <file>\` or \`--save\` (auto temp file) to save complete output:
    - HTML: \`get html --outer --path page.html\` (or \`eval --raw --path out.html "..."\`)
@@ -11,8 +11,9 @@ export const INSTRUCTIONS = `Browser MCP controls the user's Chrome through the 
    - Storage/CDP: \`cookies get --format json|header --path c.json\`, \`storage local keys\`, \`cdp ... --path out.json\`, \`cdp events --peek\`
 4. \`eval\` supports \`--world isolated|main\`: use \`isolated\` for clean DOM reads on strict-CSP pages and \`main\` for page globals (\`window.__NEXT_DATA__\`). For multi-line JS or complex quotes in the CLI, prefer \`eval --stdin\` or \`batch --stdin\` with JSON \`string[][]\`.
 5. Screenshots: \`screenshot [<target>] [--full] [--path <file>] [--format png|jpeg|webp] [--full-res] [--timeout <ms>]\` wakes background tabs, settles rendering, and stitches tall pages (>8192px); \`--path\` keeps full resolution by default.
-6. Re-snapshot after navigating: refs from an older page fail. Check \`console --filter|--level|--format|--clear\` and \`requests --method|--status|--type|--format|--clear\` when debugging (note: in stealth \`auto\` mode, events before first CDP attach aren't captured; \`reload\` or use \`--mode debugger\`).
-7. Instance vs Session (keep logins & cookies cleanly separated):
-   - \`Instance (instance-xxxxxx)\` = an independent Chrome profile with its own logins, cookies, and pages (max 8). Run \`instance list\` to see \`★ default\` (global) and \`● current\` (session).
-   - \`instance use <id|label>\` (or \`tab new --instance <id>\`) switches ONLY this session; \`instance default <id|label>\` (or \`--clear\`) updates the global default for new sessions.
-   - \`Session (task-N)\` = your isolated tab group inside an instance (defaults to stealth \`auto\` mode: zero-CDP first, lazy debugger attach, 25s idle auto-detach).`;
+6. Re-snapshot after navigating: refs from an older page fail. Check \`console\` and \`requests [--arm]\` when debugging (use \`requests --arm\` for passive zero-CDP capture in \`auto\`/\`native\` mode; for full CDP console/network before first attach, \`reload\` or pass \`mode: "debugger"\`). Read commands auto-retry once on transient navigation/reconnect errors (\`--no-retry\` disables).
+7. Multi-instance, Multi-window & Multi-session Concurrency (zero collisions, never closes user tabs):
+   - \`Instance (instance-xxxxxx)\` = independent Chrome profile with its own logins and cookies (default max 16; \`BROWSERMCP_MAX_BROWSERS\`). Use \`instance list [--verbose]\` to see \`★ default\` (global), \`● current\` (session), and load; \`instance use <id|label>\` switches only this session while \`instance default <id|label>\` updates the global default.
+   - \`Window (windowId)\` = isolated background normal window (\`focused: false\`) inside an instance for parallel rendering/capture without stealing focus. Use \`window list|new|focus|close\` or \`tab new --window <id|new>\`; \`window close\` refuses any window containing user tabs.
+   - \`Session (task-N)\` = isolated tab group. Concurrent agents must allocate separate sessions (\`session new [--name <t>] [--window new]\` in CLI, or pass optional \`session\` / \`instance\` / \`window\` / \`tab\` arguments on the MCP \`browser\` tool) instead of sharing \`default\`; use \`session gc\` or \`tab close --all-ai\` to clean up AI tabs safely. Passing \`--tab <id>\` / MCP \`tab\` targets one tab without mutating \`session.current\`.
+   - Use \`tab list [--instance <id>] [--window <id>] [--session <id>] [--yours]\` to inspect topology; run \`browsermcp doctor [--fix]\` outside network-isolated sandboxes if a daemon or extension issue occurs.`;

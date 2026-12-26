@@ -298,4 +298,25 @@ describe("task-session tab groups & origin tracking", () => {
     await forgetTab(99999);
     expect(setValueSpy).not.toHaveBeenCalled();
   });
+
+  it("does not hijack arbitrary user-created Chrome tab groups that happen to share a custom session name", async () => {
+    chrome.addTab({ id: 1, active: true });
+    // User manually created a Chrome tab group titled "Work"
+    chrome.groups.set(800, {
+      id: 800,
+      windowId: 1,
+      title: "Work",
+      color: "yellow",
+    });
+    chrome.addTab({ id: 2, windowId: 1, groupId: 800 });
+
+    const aiTabId = await createSessionTab("https://ai-work.example/", {
+      id: "work-session",
+      name: "Work",
+    });
+
+    // Must create a dedicated new group instead of hijacking user's group 800
+    expect(chrome.tabs.get(aiTabId)!.groupId).not.toBe(800);
+    expect(chrome.tabs.get(2)!.groupId).toBe(800);
+  });
 });

@@ -42,6 +42,15 @@ export function InstanceBadge({
   const isCurrentDefault = currentDefaultId === instanceId;
   const hasOtherDefault =
     currentDefaultId !== null && currentDefaultId !== instanceId;
+  const connectedInstances = defaultInstance?.connectedInstances ?? [];
+  const onlineCount = connectedInstances.length;
+  const onlineTitle = connectedInstances
+    .map((item) =>
+      item.name && item.name !== item.instanceId
+        ? `${item.name} (${item.instanceId})`
+        : item.instanceId,
+    )
+    .join(", ");
   const showDefaultControls = Boolean(
     onSetDefault && (connected || currentDefaultId !== null),
   );
@@ -68,6 +77,15 @@ export function InstanceBadge({
               className="shrink-0 rounded bg-success/15 px-1.5 py-0.5 text-[10px] font-medium text-success"
             >
               Default
+            </span>
+          )}
+          {onlineCount > 0 && (
+            <span
+              data-testid="connected-instances-count"
+              title={onlineTitle}
+              className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+            >
+              {onlineCount} online
             </span>
           )}
         </div>

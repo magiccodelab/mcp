@@ -10,7 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
 import {
@@ -820,6 +820,86 @@ describe("startDaemon", () => {
     ctrl.ws.close();
     expect(await daemon.stopped).toBe("idle");
     daemons.length = 0;
+  });
+
+  it("isolates per-call SessionIO when two concurrent clients share a persistent session", async () => {
+    const port = await freePort();
+    await start({ port });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+
+    const cliA = await openSession(port, token, {
+      client: "cli-a",
+      session: { id: "shared-task", kind: "cli", persistent: true },
+    });
+    const cliB = await openSession(port, token, {
+      client: "cli-b",
+      session: { id: "shared-task", kind: "cli", persistent: true },
+    });
+
+    const writesA: string[] = [];
+    const writesB: string[] = [];
+    const attachWriter = (ws: WebSocket, bucket: string[]) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as {
+          id?: number;
+          method?: string;
+          params?: { path: string };
+        };
+        if (msg.method === "writeFile" && msg.id !== undefined) {
+          bucket.push(msg.params!.path);
+          ws.send(
+            JSON.stringify({ id: msg.id, result: { path: msg.params!.path } }),
+          );
+        }
+      });
+    };
+    attachWriter(cliA.ws, writesA);
+    attachWriter(cliB.ws, writesB);
+
+    // Client A runs sleep + write while Client B runs a fast command and closes its socket immediately
+    const runAPromise = callRpc(cliA.ws, "command/run", {
+      sessionId: "shared-task",
+      commands: { kind: "lines", input: ["sleep 120", "write a.txt hello"] },
+    });
+    const runB = await callRpc(cliB.ws, "command/run", {
+      sessionId: "shared-task",
+      commands: { kind: "argv", argv: ["echo", "fast"] },
+    });
+    expect(runB.ok).toBe(true);
+    cliB.ws.close();
+
+    const runA = await runAPromise;
+    expect(runA.ok).toBe(true);
+    expect(writesA).toEqual(["a.txt"]);
+    expect(writesB).toEqual([]);
+    cliA.ws.close();
+  });
+
+  it("aborts in-flight command/run via AbortSignal when the client socket disconnects", async () => {
+    const port = await freePort();
+    const daemon = await start({ port });
+    const { token } = readDaemonInfo(daemonInfoPath(home, port))!;
+
+    const cli = await openSession(port, token, {
+      client: "cli-cancel",
+      session: { id: "cancel-task", kind: "cli", persistent: true },
+    });
+    // Start a long sleep, then disconnect client abruptly
+    cli.ws.send(
+      JSON.stringify({
+        id: 1,
+        method: "command/run",
+        params: {
+          sessionId: "cancel-task",
+          commands: { kind: "argv", argv: ["sleep", "10000"] },
+        },
+      }),
+    );
+    await vi.waitUntil(() => daemon.engine.busy(), { timeout: 2000 });
+    cli.ws.terminate();
+    // Engine busy flag should clear promptly because AbortSignal cancelled the sleep
+    await vi.waitUntil(() => !daemon.engine.busy(), { timeout: 2000 });
+    expect(daemon.engine.busy()).toBe(false);
   });
 });
 

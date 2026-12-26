@@ -89,6 +89,9 @@ const COMMAND_ALIASES: Record<string, string> = {
   profile: "instance",
   profiles: "instance",
   sessions: "session",
+  win: "window",
+  wins: "window",
+  windows: "window",
   dlg: "dialog",
   alert: "dialog",
   confirm: "dialog",
@@ -236,12 +239,23 @@ function checkOne(
         `\`${def.name}\` is off. Start @browsermcp/mcp with \`--caps ${def.capability}\` to turn it on`,
       );
     }
+    const effectiveFlags: FlagSpec = {
+      tab: true,
+      "no-retry": false,
+      ...def.flags,
+    };
     const tokens =
       raw.kind === "argv"
-        ? argvToArgTokens(raw.argv.slice(1), def.flags)
+        ? argvToArgTokens(raw.argv.slice(1), effectiveFlags)
         : tokenize(raw.source).slice(1);
     if (def.echo) echo = truncateLine(def.echo(lenientArgs(tokens)), ECHO_MAX);
-    const args = parseArgs(name, tokens, def.flags ?? {});
+    const args = parseArgs(name, tokens, effectiveFlags);
+    if (args.flags.tab !== undefined) {
+      const parsedTab = Number(args.flags.tab);
+      if (!Number.isInteger(parsedTab) || parsedTab <= 0) {
+        throw new StepError("--tab takes a positive tab ID from `tab list`");
+      }
+    }
     if (def.echo) echo = truncateLine(def.echo(args), ECHO_MAX);
     checkArgCount(def, args);
     return {

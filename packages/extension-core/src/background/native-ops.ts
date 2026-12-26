@@ -15,14 +15,39 @@ import type {
   NativeQueryParams,
   NativeScriptWorld,
   NativeScrollParams,
+  NativeTabGroupInfo,
   NativeTabInfo,
   NativeTabOpsMethod,
   NativeWaitUntil,
+  NativeWindowInfo,
+  TabWindowState,
+  WindowOpsMethod,
 } from "@browsermcp/protocol";
 
-import { sessionGroupsItem } from "../storage";
+import {
+  type PersistedArmedNetTab,
+  armedNetTabsItem,
+  sessionGroupsItem,
+} from "../storage";
+import { TAB_GROUP_COLORS, type TabGroupColor } from "../types";
+import {
+  createStructuredError,
+  retryTransientChromeApi,
+  withSafeTimeout,
+} from "./chrome-retry";
 import { type ExposureRules, getTabUrl, isExposedTab } from "./exposure";
-import { closeAiTab, createSessionTab } from "./tab-groups";
+import {
+  closeAiTab,
+  createSessionTab,
+  getAiWindowIds,
+  getSessionIdForGroup,
+  groupTab,
+  protectTabAutoDiscardable,
+  syncUpdatedGroup,
+  trackAiWindow,
+  untrackAiWindow,
+  withSessionGroups,
+} from "./tab-groups";
 
 const DEFAULT_NAV_TIMEOUT_MS = 30_000;
 /** Default Edge Sleeping Tabs / hung-renderer circuit-breaker timeout for `scripting.executeScript` and `tabs.sendMessage` */
@@ -101,6 +126,10 @@ export type NativeTabOpsDeps = {
   requireAllowedUrl: (url: string) => Promise<void>;
   getExposureRules: () => Promise<ExposureRules>;
   scheduleState: () => void;
+  /** Optional callback before closing tabs inside an AI window (e.g. detach debugger) */
+  detachTab?: (tabId: number) => Promise<boolean | void>;
+  /** Optional notification when in-flight native op count or armed net capture state changes */
+  onActivityChange?: () => void;
   /** Override minimum spacing between `captureVisibleTab` calls (defaults to 550ms) */
   captureMinIntervalMs?: number;
   /** Override default circuit-breaker timeout for `executeScript` / `sendMessage` (defaults to 8000ms) */
@@ -109,7 +138,7 @@ export type NativeTabOpsDeps = {
 
 export type NativeTabOpsRequest = Extract<
   ExtensionRequest,
-  { method: NativeTabOpsMethod }
+  { method: NativeTabOpsMethod | WindowOpsMethod }
 >;
 
 export function isNativeTabOpsRequest(
@@ -184,12 +213,19 @@ export function matchesUrlPattern(url: string, pattern: string): boolean {
 export class NativeTabOps {
   readonly #deps: NativeTabOpsDeps;
   readonly #armedTabs = new Map<number, ArmedNetTab>();
-  /** Randomized per-tab same-world CustomEvent names for zero-global `domQuiet` MutationObserver probes */
+  /** Randomized per-tab ISOLATED-world symbol keys for zero-DOM-event `domQuiet` MutationObserver probes */
   readonly #domQuietCtrlEvents = new Map<number, string>();
   readonly #captureMinIntervalMs: number;
   readonly #defaultScriptTimeoutMs: number;
-  #captureQueue: Promise<unknown> = Promise.resolve();
-  #lastCaptureAt = 0;
+  /** Per-window serialization for `captureVisibleTab` so different windows capture concurrently */
+  readonly #captureWindowQueues = new Map<number, Promise<unknown>>();
+  /** Last capture timestamp per window to enforce per-window spacing */
+  readonly #captureLastByWindow = new Map<number, number>();
+  /** Global sliding-window rate limiter matching Chrome's MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND (= 2) */
+  #captureQuotaQueue: Promise<unknown> = Promise.resolve();
+  readonly #captureGlobalTimestamps: number[] = [];
+  #armedPersistQueue: Promise<void> = Promise.resolve();
+  #inFlightOps = 0;
 
   constructor(deps: NativeTabOpsDeps) {
     this.#deps = deps;
@@ -197,6 +233,90 @@ export class NativeTabOps {
       deps.captureMinIntervalMs ?? DEFAULT_CAPTURE_MIN_INTERVAL_MS;
     this.#defaultScriptTimeoutMs =
       deps.scriptTimeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
+  }
+
+  /** Number of currently running native operations (for Zero-CDP badge / telemetry) */
+  get inFlightCount(): number {
+    return this.#inFlightOps;
+  }
+
+  /** Number of tabs currently armed with passive network capture */
+  get armedTabCount(): number {
+    return this.#armedTabs.size;
+  }
+
+  /** Whether passive network capture is armed on `tabId` */
+  isNetCaptureArmed(tabId: number): boolean {
+    return this.#armedTabs.has(tabId);
+  }
+
+  /** Restores persisted `armedNetTabsItem` control metadata after an MV3 Service Worker restart */
+  async hydrateArmedTabs(): Promise<void> {
+    const persisted = await armedNetTabsItem.getValue().catch(() => ({}));
+    const entries = Object.values(persisted);
+    if (entries.length === 0) {
+      return;
+    }
+    let changed = false;
+    await Promise.all(
+      entries.map(async (item) => {
+        if (this.#armedTabs.has(item.tabId)) {
+          return;
+        }
+        const tab = await browser.tabs.get(item.tabId).catch(() => null);
+        if (!tab) {
+          changed = true;
+          return;
+        }
+        this.#armedTabs.set(item.tabId, {
+          tabId: item.tabId,
+          config: {
+            urlPatterns: [...item.config.urlPatterns],
+            maxEntries: item.config.maxEntries,
+            maxBodyBytes: item.config.maxBodyBytes,
+          },
+          mainCtrlEvent: item.mainCtrlEvent,
+          isolatedCtrlEvent: item.isolatedCtrlEvent,
+          dataChannel: item.dataChannel,
+          sessionToken: item.sessionToken,
+          entries: [],
+          nextIndex: 1,
+          injectQueue: Promise.resolve(),
+          injectInFlight: false,
+          lastInjectedUrl: getTabUrl(tab) || null,
+          lastInjectedDocumentId: null,
+          lastInjectedAt: 0,
+          sawCompleteSinceLastInject: true,
+        });
+      }),
+    );
+    if (changed) {
+      this.#persistArmedTabs();
+    }
+  }
+
+  #persistArmedTabs(): void {
+    const snapshot: Record<number, PersistedArmedNetTab> = {};
+    for (const [tabId, armed] of this.#armedTabs) {
+      snapshot[tabId] = {
+        tabId,
+        config: {
+          urlPatterns: [...armed.config.urlPatterns],
+          maxEntries: armed.config.maxEntries,
+          maxBodyBytes: armed.config.maxBodyBytes,
+        },
+        mainCtrlEvent: armed.mainCtrlEvent,
+        isolatedCtrlEvent: armed.isolatedCtrlEvent,
+        dataChannel: armed.dataChannel,
+        sessionToken: armed.sessionToken,
+      };
+    }
+    const run = async () => {
+      await armedNetTabsItem.setValue(snapshot);
+    };
+    this.#armedPersistQueue = this.#armedPersistQueue
+      .then(run, run)
+      .catch(() => {});
   }
 
   /** Registers listeners for armed-tab network capture re-injection and message collection */
@@ -313,8 +433,12 @@ export class NativeTabOps {
   }
 
   onTabRemoved(tabId: number): void {
-    this.#armedTabs.delete(tabId);
+    const hadArmed = this.#armedTabs.delete(tabId);
     this.#domQuietCtrlEvents.delete(tabId);
+    if (hadArmed) {
+      this.#persistArmedTabs();
+      this.#deps.onActivityChange?.();
+    }
   }
 
   onTabReplaced(addedTabId: number, removedTabId: number): void {
@@ -326,6 +450,7 @@ export class NativeTabOps {
       armed.lastInjectedDocumentId = null;
       armed.sawCompleteSinceLastInject = true;
       this.#armedTabs.set(addedTabId, armed);
+      this.#persistArmedTabs();
       void this.#scheduleInjectNetCapture(addedTabId, {
         kind: "replaced",
         force: true,
@@ -339,6 +464,7 @@ export class NativeTabOps {
     }
     await this.#clearNetCapture({ tabId, disarm: true }).catch(() => {
       this.#armedTabs.delete(tabId);
+      this.#persistArmedTabs();
     });
   }
 
@@ -347,36 +473,58 @@ export class NativeTabOps {
     await Promise.all(tabIds.map((tabId) => this.disarmTab(tabId)));
   }
 
-  async handle(request: NativeTabOpsRequest): Promise<unknown> {
-    switch (request.method) {
-      case "nativeListTabs":
-        return this.#listTabs(request.params);
-      case "nativeGetTab":
-        return this.#getTab(request.params);
-      case "nativeCreateTab":
-        return this.#createTab(request.params);
-      case "nativeNavigateTab":
-        return this.#navigateTab(request.params);
-      case "nativeReloadTab":
-        return this.#reloadTab(request.params);
-      case "nativeActivateTab":
-        return this.#activateTab(request.params);
-      case "nativeCloseTab":
-        return this.#closeTab(request.params);
-      case "nativeExecuteScript":
-        return this.#executeScript(request.params);
-      case "nativeInteract":
-        return this.#interact(request.params);
-      case "nativeWait":
-        return this.#wait(request.params);
-      case "nativeNetArm":
-        return this.#armNetCapture(request.params);
-      case "nativeNetRead":
-        return this.#readNetCapture(request.params);
-      case "nativeNetClear":
-        return this.#clearNetCapture(request.params);
-      case "nativeCaptureVisibleTab":
-        return this.#captureVisibleTab(request.params);
+  async handle(
+    request: NativeTabOpsRequest,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    this.#inFlightOps += 1;
+    this.#deps.onActivityChange?.();
+    try {
+      switch (request.method) {
+        case "nativeListTabs":
+          return await this.#listTabs(request.params);
+        case "nativeGetTab":
+          return await this.#getTab(request.params);
+        case "nativeCreateTab":
+          return await this.#createTab(request.params, signal);
+        case "nativeNavigateTab":
+          return await this.#navigateTab(request.params, signal);
+        case "nativeReloadTab":
+          return await this.#reloadTab(request.params, signal);
+        case "nativeActivateTab":
+          return await this.#activateTab(request.params);
+        case "nativeCloseTab":
+          return await this.#closeTab(request.params);
+        case "nativeExecuteScript":
+          return await this.#executeScript(request.params);
+        case "nativeInteract":
+          return await this.#interact(request.params);
+        case "nativeWait":
+          return await this.#wait(request.params, signal);
+        case "nativeNetArm":
+          return await this.#armNetCapture(request.params);
+        case "nativeNetRead":
+          return await this.#readNetCapture(request.params);
+        case "nativeNetClear":
+          return await this.#clearNetCapture(request.params);
+        case "nativeCaptureVisibleTab":
+          return await this.#captureVisibleTab(request.params);
+        case "nativeListWindows":
+          return await this.#listWindows(request.params);
+        case "nativeCreateWindow":
+          return await this.#createWindow(request.params, signal);
+        case "nativeCloseWindow":
+          return await this.#closeWindow(request.params);
+        case "nativeUpdateWindow":
+          return await this.#updateWindow(request.params);
+        case "nativeListGroups":
+          return await this.#listGroups(request.params);
+        case "nativeUpdateGroup":
+          return await this.#updateGroup(request.params);
+      }
+    } finally {
+      this.#inFlightOps = Math.max(0, this.#inFlightOps - 1);
+      this.#deps.onActivityChange?.();
     }
   }
 
@@ -412,6 +560,7 @@ export class NativeTabOps {
 
   async #createTab(
     params: ExtensionRequestMap["nativeCreateTab"]["params"],
+    signal?: AbortSignal,
   ): Promise<ExtensionRequestMap["nativeCreateTab"]["result"]> {
     const targetUrl = params.url ?? "about:blank";
     await this.#deps.requireAllowedUrl(targetUrl);
@@ -430,6 +579,9 @@ export class NativeTabOps {
     const initialUrl = stageAtBlank ? "about:blank" : targetUrl;
     const tabId = await createSessionTab(initialUrl, params.session, {
       ...(params.groupColor !== undefined && { groupColor: params.groupColor }),
+      ...(params.windowId !== undefined && { windowId: params.windowId }),
+      ...(params.newWindow !== undefined && { newWindow: params.newWindow }),
+      ...(params.active !== undefined && { active: params.active }),
     });
     this.#deps.scheduleState();
 
@@ -444,9 +596,12 @@ export class NativeTabOps {
         waitUntil,
         timeoutMs,
         async () => {
-          await browser.tabs.update(tabId, { url: targetUrl });
+          await retryTransientChromeApi(
+            () => browser.tabs.update(tabId, { url: targetUrl }),
+            { label: `tabs.update(url) on tab ${tabId}` },
+          );
         },
-        { previousUrl: "about:blank", requireFreshLoad: true },
+        { previousUrl: "about:blank", requireFreshLoad: true, signal },
       );
     }
 
@@ -463,6 +618,7 @@ export class NativeTabOps {
 
   async #navigateTab(
     params: ExtensionRequestMap["nativeNavigateTab"]["params"],
+    signal?: AbortSignal,
   ): Promise<ExtensionRequestMap["nativeNavigateTab"]["result"]> {
     const existing = await this.#deps.requireExposedTab(params.tabId);
     await this.#deps.requireAllowedUrl(params.url);
@@ -483,14 +639,18 @@ export class NativeTabOps {
       waitUntil,
       timeoutMs,
       async () => {
-        await browser.tabs.update(params.tabId, { url: params.url });
+        await retryTransientChromeApi(
+          () => browser.tabs.update(params.tabId, { url: params.url }),
+          { label: `tabs.update(url) on tab ${params.tabId}` },
+        );
       },
-      { previousUrl: getTabUrl(existing), requireFreshLoad: true },
+      { previousUrl: getTabUrl(existing), requireFreshLoad: true, signal },
     );
   }
 
   async #reloadTab(
     params: ExtensionRequestMap["nativeReloadTab"]["params"],
+    signal?: AbortSignal,
   ): Promise<ExtensionRequestMap["nativeReloadTab"]["result"]> {
     const existing = await this.#deps.requireExposedTab(params.tabId);
 
@@ -510,16 +670,21 @@ export class NativeTabOps {
       waitUntil,
       timeoutMs,
       async () => {
-        await browser.tabs.reload(params.tabId, {
-          ...(params.bypassCache !== undefined && {
-            bypassCache: params.bypassCache,
-          }),
-        });
+        await retryTransientChromeApi(
+          () =>
+            browser.tabs.reload(params.tabId, {
+              ...(params.bypassCache !== undefined && {
+                bypassCache: params.bypassCache,
+              }),
+            }),
+          { label: `tabs.reload on tab ${params.tabId}` },
+        );
       },
       {
         previousUrl: getTabUrl(existing),
         requireFreshLoad: true,
         isReload: true,
+        signal,
       },
     );
   }
@@ -528,12 +693,17 @@ export class NativeTabOps {
     params: ExtensionRequestMap["nativeActivateTab"]["params"],
   ): Promise<ExtensionRequestMap["nativeActivateTab"]["result"]> {
     const tab = await this.#deps.requireExposedTab(params.tabId);
-    const focusWindow = params.focusWindow ?? true;
-    await browser.tabs.update(params.tabId, { active: true });
+    // Default `focusWindow` to `false` so multi-window concurrent tasks never steal OS window focus from the user or peer windows
+    const focusWindow = params.focusWindow ?? false;
+    await retryTransientChromeApi(
+      () => browser.tabs.update(params.tabId, { active: true }),
+      { label: `tabs.update(active) on tab ${params.tabId}` },
+    );
     if (focusWindow) {
-      await browser.windows
-        .update(tab.windowId, { focused: true })
-        .catch(() => {});
+      await retryTransientChromeApi(
+        () => browser.windows.update(tab.windowId, { focused: true }),
+        { label: `windows.update(focused) on window ${tab.windowId}` },
+      ).catch(() => {});
     }
     const [updated, groups] = await Promise.all([
       browser.tabs.get(params.tabId),
@@ -546,24 +716,634 @@ export class NativeTabOps {
     params: ExtensionRequestMap["nativeCloseTab"]["params"],
   ): Promise<ExtensionRequestMap["nativeCloseTab"]["result"]> {
     await this.#deps.requireExposedTab(params.tabId);
-    this.#armedTabs.delete(params.tabId);
+    const hadArmed = this.#armedTabs.delete(params.tabId);
     this.#domQuietCtrlEvents.delete(params.tabId);
+    if (hadArmed) {
+      this.#persistArmedTabs();
+    }
     await closeAiTab(params.tabId);
     return { closed: true };
   }
 
-  // --- Zero-CDP Active Viewport Capture (`chrome.tabs.captureVisibleTab`) ---
+  // --- Window & Tab Group Operations (`windowOps`) ---
 
-  #captureVisibleTab(
-    params: ExtensionRequestMap["nativeCaptureVisibleTab"]["params"],
-  ): Promise<ExtensionRequestMap["nativeCaptureVisibleTab"]["result"]> {
-    const run = () => this.#captureVisibleTabNow(params);
-    const result = this.#captureQueue.then(run, run);
-    this.#captureQueue = result.catch(() => {});
-    return result;
+  async #listWindows(
+    params: ExtensionRequestMap["nativeListWindows"]["params"],
+  ): Promise<ExtensionRequestMap["nativeListWindows"]["result"]> {
+    const [rawWindows, allTabs, rules, groups, aiWindowIds] = await Promise.all(
+      [
+        browser.windows
+          .getAll({ windowTypes: ["normal"] })
+          .catch(() => [] as Browser.windows.Window[]),
+        browser.tabs.query({ windowType: "normal" }),
+        this.#deps.getExposureRules(),
+        sessionGroupsItem.getValue(),
+        getAiWindowIds(),
+      ],
+    );
+    const tabsByWindow = new Map<number, Browser.tabs.Tab[]>();
+    for (const tab of allTabs) {
+      if (tab.incognito && !rules.incognitoAccess) {
+        continue;
+      }
+      let bucket = tabsByWindow.get(tab.windowId);
+      if (!bucket) {
+        bucket = [];
+        tabsByWindow.set(tab.windowId, bucket);
+      }
+      bucket.push(tab);
+    }
+
+    const result: NativeWindowInfo[] = [];
+    if (rawWindows.length > 0) {
+      for (const win of rawWindows) {
+        if (win.id === undefined) {
+          continue;
+        }
+        if (win.incognito && !rules.incognitoAccess) {
+          continue;
+        }
+        const winTabs = tabsByWindow.get(win.id) ?? [];
+        const activeTab = winTabs.find((t) => t.active);
+        const allTabsAi =
+          winTabs.length > 0 &&
+          winTabs.every(
+            (t) => t.id !== undefined && groups.tabOrigins[t.id] === "ai",
+          );
+        const aiOwned = aiWindowIds.has(win.id) || allTabsAi;
+        result.push({
+          windowId: win.id,
+          focused: Boolean(win.focused),
+          state: toTabWindowState(win.state),
+          incognito: Boolean(win.incognito),
+          tabCount: winTabs.length,
+          ...(aiOwned && { aiOwned: true }),
+          ...(typeof win.left === "number" && { left: win.left }),
+          ...(typeof win.top === "number" && { top: win.top }),
+          ...(typeof win.width === "number" && { width: win.width }),
+          ...(typeof win.height === "number" && { height: win.height }),
+          ...(activeTab?.id !== undefined && { activeTabId: activeTab.id }),
+          ...(params.populateTabs && {
+            tabIds: winTabs
+              .map((t) => t.id)
+              .filter((id): id is number => id !== undefined),
+          }),
+        });
+      }
+    } else {
+      // Android Chromium fallback where `windows.getAll()` returns []
+      for (const [windowId, winTabs] of tabsByWindow) {
+        const activeTab = winTabs.find((t) => t.active);
+        const allTabsAi =
+          winTabs.length > 0 &&
+          winTabs.every(
+            (t) => t.id !== undefined && groups.tabOrigins[t.id] === "ai",
+          );
+        const aiOwned = aiWindowIds.has(windowId) || allTabsAi;
+        result.push({
+          windowId,
+          focused: Boolean(activeTab),
+          state: "normal",
+          incognito: Boolean(winTabs[0]?.incognito),
+          tabCount: winTabs.length,
+          ...(aiOwned && { aiOwned: true }),
+          ...(activeTab?.id !== undefined && { activeTabId: activeTab.id }),
+          ...(params.populateTabs && {
+            tabIds: winTabs
+              .map((t) => t.id)
+              .filter((id): id is number => id !== undefined),
+          }),
+        });
+      }
+    }
+
+    return { windows: result };
   }
 
-  async #captureVisibleTabNow(
+  async #createWindow(
+    params: ExtensionRequestMap["nativeCreateWindow"]["params"],
+    signal?: AbortSignal,
+  ): Promise<ExtensionRequestMap["nativeCreateWindow"]["result"]> {
+    const targetUrl = params.url ?? "about:blank";
+    await this.#deps.requireAllowedUrl(targetUrl);
+    if (params.incognito) {
+      const rules = await this.#deps.getExposureRules();
+      if (!rules.incognitoAccess) {
+        throw createStructuredError(
+          "Agents can't open an incognito window: the extension isn't allowed in incognito",
+          { errorCode: "FORBIDDEN_TAB", retryable: false },
+        );
+      }
+    }
+
+    const state = params.state ?? "normal";
+    const focused = params.focused ?? false;
+    const hasTargetNavigation = Boolean(
+      params.url && params.url !== "about:blank",
+    );
+    const waitUntil = params.waitUntil ?? "complete";
+    const timeoutMs = clampTimeout(params.timeoutMs, DEFAULT_NAV_TIMEOUT_MS);
+    const stageAtBlank = hasTargetNavigation && waitUntil !== "none";
+    const initialUrl = stageAtBlank ? "about:blank" : targetUrl;
+
+    const createData: Browser.windows.CreateData = {
+      url: initialUrl,
+      focused,
+      state,
+      type: "normal",
+      ...(params.incognito !== undefined && { incognito: params.incognito }),
+      ...(state === "normal" &&
+        typeof params.left === "number" && { left: Math.round(params.left) }),
+      ...(state === "normal" &&
+        typeof params.top === "number" && { top: Math.round(params.top) }),
+      ...(state === "normal" &&
+        typeof params.width === "number" && {
+          width: Math.round(params.width),
+        }),
+      ...(state === "normal" &&
+        typeof params.height === "number" && {
+          height: Math.round(params.height),
+        }),
+    };
+
+    const created = await retryTransientChromeApi(
+      () => browser.windows.create(createData),
+      { label: "windows.create" },
+    );
+    if (!created || created.id === undefined) {
+      throw new Error("Couldn't create a browser window");
+    }
+    const windowId = created.id;
+    await trackAiWindow(windowId);
+
+    const initialTab = created.tabs?.[0];
+    let tabInfo: NativeTabInfo | undefined;
+    if (initialTab?.id !== undefined) {
+      const tabId = initialTab.id;
+      // Record AI origin immediately so `nativeCloseWindow` recognizes AI ownership even before grouping
+      await withSessionGroups((groups) => {
+        groups.tabOrigins[tabId] = "ai";
+        if (params.sessionId) {
+          groups.tabSessions[tabId] = params.sessionId;
+        }
+      });
+      await protectTabAutoDiscardable(tabId, false);
+      if (params.sessionId) {
+        await groupTab(
+          tabId,
+          {
+            id: params.sessionId,
+            name: params.groupTitle ?? params.sessionId,
+          },
+          "ai",
+        ).catch((error: unknown) => {
+          console.warn("Couldn't group new window tab", error);
+        });
+        if (
+          params.groupColor &&
+          (TAB_GROUP_COLORS as readonly string[]).includes(params.groupColor)
+        ) {
+          const groupedTab = await browser.tabs.get(tabId).catch(() => null);
+          if (
+            groupedTab &&
+            groupedTab.groupId !== undefined &&
+            groupedTab.groupId !== -1 &&
+            browser.tabGroups
+          ) {
+            await retryTransientChromeApi(
+              () =>
+                browser.tabGroups.update(groupedTab.groupId, {
+                  color: params.groupColor as TabGroupColor,
+                }),
+              {
+                label: `tabGroups.update(color) on group ${groupedTab.groupId}`,
+              },
+            ).catch(() => {});
+          }
+        }
+      }
+      if (stageAtBlank) {
+        const navResult = await this.#runTrackedNavigation(
+          tabId,
+          targetUrl,
+          waitUntil,
+          timeoutMs,
+          async () => {
+            await retryTransientChromeApi(
+              () => browser.tabs.update(tabId, { url: targetUrl }),
+              { label: `tabs.update(url) on tab ${tabId}` },
+            );
+          },
+          { previousUrl: "about:blank", requireFreshLoad: true, signal },
+        );
+        tabInfo = navResult.tab;
+      } else {
+        const [freshTab, groups] = await Promise.all([
+          browser.tabs.get(tabId).catch(() => initialTab),
+          sessionGroupsItem.getValue(),
+        ]);
+        tabInfo = toNativeTabInfo(freshTab, groups);
+      }
+    }
+
+    const latestWin = await browser.windows.get(windowId).catch(() => created);
+    this.#deps.scheduleState();
+
+    const windowInfo: NativeWindowInfo = {
+      windowId,
+      focused: Boolean(latestWin?.focused ?? focused),
+      state: toTabWindowState(latestWin?.state ?? state),
+      incognito: Boolean(latestWin?.incognito ?? params.incognito),
+      tabCount: tabInfo ? 1 : (latestWin?.tabs?.length ?? 0),
+      aiOwned: true,
+      ...(typeof latestWin?.left === "number" && { left: latestWin.left }),
+      ...(typeof latestWin?.top === "number" && { top: latestWin.top }),
+      ...(typeof latestWin?.width === "number" && { width: latestWin.width }),
+      ...(typeof latestWin?.height === "number" && {
+        height: latestWin.height,
+      }),
+      ...(tabInfo && { activeTabId: tabInfo.id, tabIds: [tabInfo.id] }),
+    };
+
+    return { window: windowInfo, ...(tabInfo && { tab: tabInfo }) };
+  }
+
+  async #closeWindow(
+    params: ExtensionRequestMap["nativeCloseWindow"]["params"],
+  ): Promise<ExtensionRequestMap["nativeCloseWindow"]["result"]> {
+    const win = await browser.windows.get(params.windowId).catch(() => null);
+    if (!win) {
+      throw createStructuredError(`Window ${params.windowId} doesn't exist`, {
+        errorCode: "WINDOW_NOT_FOUND",
+        retryable: false,
+      });
+    }
+
+    const forceAiOnly = params.forceAiOnly ?? true;
+    const [winTabs, groups, aiWindowIds] = await Promise.all([
+      browser.tabs.query({ windowId: params.windowId }),
+      sessionGroupsItem.getValue(),
+      getAiWindowIds(),
+    ]);
+
+    const isTrackedAiWindow = aiWindowIds.has(params.windowId);
+    if (forceAiOnly) {
+      const userTabs = winTabs.filter((tab) => {
+        if (tab.id === undefined) {
+          return false;
+        }
+        if (groups.tabOrigins[tab.id] === "ai") {
+          return false;
+        }
+        // Allow closing an AI-created window whose only remaining tab is an empty blank tab
+        const url = getTabUrl(tab);
+        if (
+          isTrackedAiWindow &&
+          winTabs.length === 1 &&
+          (!url || url === "about:blank")
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (userTabs.length > 0) {
+        throw createStructuredError(
+          `Refusing to close window ${params.windowId}: it contains ${userTabs.length} user-owned tab(s). Only pure AI-owned windows can be closed automatically`,
+          {
+            errorCode: "USER_WINDOW_PROTECTED",
+            retryable: false,
+            details: {
+              windowId: params.windowId,
+              userTabIds: userTabs
+                .map((t) => t.id)
+                .filter((id): id is number => id !== undefined),
+            },
+          },
+        );
+      }
+    }
+
+    const closedTabIds = winTabs
+      .map((t) => t.id)
+      .filter((id): id is number => id !== undefined);
+
+    // Detach debuggers & disarm passive net capture before removing the window
+    await Promise.all(
+      closedTabIds.map(async (tabId) => {
+        await Promise.all([
+          this.#deps.detachTab?.(tabId),
+          this.disarmTab(tabId),
+        ]).catch(() => {});
+      }),
+    );
+
+    // Ungroup tabs before closing to avoid Chrome Saved Tab Groups ghost groups
+    await Promise.all(
+      winTabs
+        .filter(
+          (t) =>
+            t.id !== undefined && t.groupId !== undefined && t.groupId !== -1,
+        )
+        .map((t) =>
+          retryTransientChromeApi(() => browser.tabs.ungroup(t.id!), {
+            label: `closeWindow ungroup(${t.id})`,
+          }).catch(() => {}),
+        ),
+    );
+
+    if (typeof browser.windows.remove === "function") {
+      await retryTransientChromeApi(
+        () => browser.windows.remove(params.windowId),
+        { label: `windows.remove(${params.windowId})` },
+      );
+    } else {
+      await Promise.all(
+        closedTabIds.map((tabId) =>
+          retryTransientChromeApi(() => browser.tabs.remove(tabId), {
+            label: `closeWindow remove(${tabId})`,
+          }).catch(() => {}),
+        ),
+      );
+    }
+
+    await untrackAiWindow(params.windowId);
+    await withSessionGroups((g) => {
+      for (const tabId of closedTabIds) {
+        delete g.tabSessions[tabId];
+        delete g.tabOrigins[tabId];
+      }
+    });
+    this.#deps.scheduleState();
+
+    return { closed: true, closedTabIds };
+  }
+
+  async #updateWindow(
+    params: ExtensionRequestMap["nativeUpdateWindow"]["params"],
+  ): Promise<ExtensionRequestMap["nativeUpdateWindow"]["result"]> {
+    const existing = await browser.windows
+      .get(params.windowId)
+      .catch(() => null);
+    if (!existing) {
+      throw createStructuredError(`Window ${params.windowId} doesn't exist`, {
+        errorCode: "WINDOW_NOT_FOUND",
+        retryable: false,
+      });
+    }
+    if (existing.type !== "normal") {
+      throw createStructuredError(
+        `Agents can't modify window ${params.windowId}: it isn't a normal window`,
+        { errorCode: "FORBIDDEN_TAB", retryable: false },
+      );
+    }
+    if (existing.incognito) {
+      const rules = await this.#deps.getExposureRules();
+      if (!rules.incognitoAccess) {
+        throw createStructuredError(
+          `Agents can't modify incognito window ${params.windowId}: the extension isn't allowed in incognito`,
+          { errorCode: "FORBIDDEN_TAB", retryable: false },
+        );
+      }
+    }
+
+    const updateInfo: Browser.windows.UpdateInfo = {
+      ...(params.focused !== undefined && { focused: params.focused }),
+      ...(params.state !== undefined && { state: params.state }),
+      ...(typeof params.left === "number" && { left: Math.round(params.left) }),
+      ...(typeof params.top === "number" && { top: Math.round(params.top) }),
+      ...(typeof params.width === "number" && {
+        width: Math.round(params.width),
+      }),
+      ...(typeof params.height === "number" && {
+        height: Math.round(params.height),
+      }),
+    };
+
+    const updated = await retryTransientChromeApi(
+      () => browser.windows.update(params.windowId, updateInfo),
+      { label: `windows.update(${params.windowId})` },
+    );
+
+    const [winTabs, groups, aiWindowIds] = await Promise.all([
+      browser.tabs.query({ windowId: params.windowId }),
+      sessionGroupsItem.getValue(),
+      getAiWindowIds(),
+    ]);
+    const activeTab = winTabs.find((t) => t.active);
+    const allTabsAi =
+      winTabs.length > 0 &&
+      winTabs.every(
+        (t) => t.id !== undefined && groups.tabOrigins[t.id] === "ai",
+      );
+    this.#deps.scheduleState();
+
+    return {
+      window: {
+        windowId: params.windowId,
+        focused: Boolean(
+          updated?.focused ?? params.focused ?? existing.focused,
+        ),
+        state: toTabWindowState(
+          updated?.state ?? params.state ?? existing.state,
+        ),
+        incognito: Boolean(updated?.incognito ?? existing.incognito),
+        tabCount: winTabs.length,
+        ...(aiWindowIds.has(params.windowId) || allTabsAi
+          ? { aiOwned: true }
+          : {}),
+        ...(typeof updated?.left === "number" && { left: updated.left }),
+        ...(typeof updated?.top === "number" && { top: updated.top }),
+        ...(typeof updated?.width === "number" && { width: updated.width }),
+        ...(typeof updated?.height === "number" && { height: updated.height }),
+        ...(activeTab?.id !== undefined && { activeTabId: activeTab.id }),
+      },
+    };
+  }
+
+  async #listGroups(
+    params: ExtensionRequestMap["nativeListGroups"]["params"],
+  ): Promise<ExtensionRequestMap["nativeListGroups"]["result"]> {
+    if (typeof browser.tabGroups?.query !== "function") {
+      return { groups: [] };
+    }
+    const [chromeGroups, allTabs, rules, sessionGroups] = await Promise.all([
+      browser.tabGroups
+        .query({
+          ...(params.windowId !== undefined && { windowId: params.windowId }),
+        })
+        .catch(() => [] as Browser.tabGroups.TabGroup[]),
+      browser.tabs.query({ windowType: "normal" }),
+      this.#deps.getExposureRules(),
+      sessionGroupsItem.getValue(),
+    ]);
+
+    const tabsByGroup = new Map<number, number[]>();
+    for (const tab of allTabs) {
+      if (
+        tab.id === undefined ||
+        tab.groupId === undefined ||
+        tab.groupId === -1
+      ) {
+        continue;
+      }
+      if (tab.incognito && !rules.incognitoAccess) {
+        continue;
+      }
+      let bucket = tabsByGroup.get(tab.groupId);
+      if (!bucket) {
+        bucket = [];
+        tabsByGroup.set(tab.groupId, bucket);
+      }
+      bucket.push(tab.id);
+    }
+
+    const mapped: NativeTabGroupInfo[] = [];
+    for (const group of chromeGroups) {
+      const sessionId =
+        getSessionIdForGroup(sessionGroups, group.id) ?? undefined;
+      if (params.sessionId !== undefined && sessionId !== params.sessionId) {
+        continue;
+      }
+      const tabIds = tabsByGroup.get(group.id) ?? [];
+      mapped.push({
+        groupId: group.id,
+        windowId: group.windowId,
+        title: group.title ?? "",
+        color: group.color ?? "grey",
+        collapsed: Boolean(group.collapsed),
+        ...(sessionId !== undefined && { sessionId }),
+        tabCount: tabIds.length,
+        tabIds,
+      });
+    }
+    return { groups: mapped };
+  }
+
+  async #updateGroup(
+    params: ExtensionRequestMap["nativeUpdateGroup"]["params"],
+  ): Promise<ExtensionRequestMap["nativeUpdateGroup"]["result"]> {
+    if (!browser.tabGroups) {
+      throw createStructuredError(
+        "Tab groups are not supported in this browser",
+        { errorCode: "UNSUPPORTED", retryable: false },
+      );
+    }
+    const existing = await browser.tabGroups
+      .get(params.groupId)
+      .catch(() => null);
+    if (!existing) {
+      throw createStructuredError(`Group ${params.groupId} doesn't exist`, {
+        errorCode: "GROUP_NOT_FOUND",
+        retryable: false,
+      });
+    }
+
+    const updateProps: Browser.tabGroups.UpdateProperties = {
+      ...(params.title !== undefined && { title: params.title }),
+      ...(params.collapsed !== undefined && { collapsed: params.collapsed }),
+      ...(params.color !== undefined &&
+        (TAB_GROUP_COLORS as readonly string[]).includes(params.color) && {
+          color: params.color as TabGroupColor,
+        }),
+    };
+
+    const updated =
+      (await retryTransientChromeApi(
+        () => browser.tabGroups.update(params.groupId, updateProps),
+        { label: `tabGroups.update(${params.groupId})` },
+      )) ??
+      ({
+        ...existing,
+        ...(params.title !== undefined && { title: params.title }),
+        ...(params.collapsed !== undefined && { collapsed: params.collapsed }),
+        ...(params.color !== undefined && { color: params.color }),
+      } as Browser.tabGroups.TabGroup);
+    await syncUpdatedGroup(updated);
+    this.#deps.scheduleState();
+
+    const [groupTabs, sessionGroups] = await Promise.all([
+      browser.tabs.query({ windowId: updated.windowId }),
+      sessionGroupsItem.getValue(),
+    ]);
+    const tabIds = groupTabs
+      .filter((t) => t.id !== undefined && t.groupId === updated.id)
+      .map((t) => t.id!);
+    const sessionId =
+      getSessionIdForGroup(sessionGroups, updated.id) ?? undefined;
+
+    return {
+      group: {
+        groupId: updated.id,
+        windowId: updated.windowId,
+        title: updated.title ?? "",
+        color: updated.color ?? "grey",
+        collapsed: Boolean(updated.collapsed),
+        ...(sessionId !== undefined && { sessionId }),
+        tabCount: tabIds.length,
+        tabIds,
+      },
+    };
+  }
+
+  // --- Zero-CDP Active Viewport Capture (`chrome.tabs.captureVisibleTab`) ---
+
+  /**
+   * Acquires a slot in the global sliding-window rate limiter matching Chrome's
+   * `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND = 2` (2 calls per sliding window),
+   * allowing 2 different windows to capture concurrently without exceeding quota.
+   */
+  #acquireGlobalCaptureSlot(): Promise<void> {
+    const run = async () => {
+      if (this.#captureMinIntervalMs <= 0) {
+        return;
+      }
+      const windowMs =
+        this.#captureMinIntervalMs === DEFAULT_CAPTURE_MIN_INTERVAL_MS
+          ? 1_050
+          : this.#captureMinIntervalMs * 2;
+      const now = Date.now();
+      while (
+        this.#captureGlobalTimestamps.length > 0 &&
+        now - this.#captureGlobalTimestamps[0]! >= windowMs
+      ) {
+        this.#captureGlobalTimestamps.shift();
+      }
+      if (this.#captureGlobalTimestamps.length >= 2) {
+        const waitMs = windowMs - (now - this.#captureGlobalTimestamps[0]!);
+        if (waitMs > 0) {
+          await sleep(waitMs);
+        }
+        const after = Date.now();
+        while (
+          this.#captureGlobalTimestamps.length > 0 &&
+          after - this.#captureGlobalTimestamps[0]! >= windowMs
+        ) {
+          this.#captureGlobalTimestamps.shift();
+        }
+      }
+      this.#captureGlobalTimestamps.push(Date.now());
+    };
+    const next = this.#captureQuotaQueue.then(run, run);
+    this.#captureQuotaQueue = next.catch(() => {});
+    return next;
+  }
+
+  /** Serializes captures targeting the SAME window while allowing DIFFERENT windows to capture concurrently */
+  #enqueueWindowCapture<T>(windowId: number, fn: () => Promise<T>): Promise<T> {
+    const previous =
+      this.#captureWindowQueues.get(windowId) ?? Promise.resolve();
+    const next = previous.then(fn, fn);
+    const tail = next.catch(() => {});
+    this.#captureWindowQueues.set(windowId, tail);
+    void tail.finally(() => {
+      if (this.#captureWindowQueues.get(windowId) === tail) {
+        this.#captureWindowQueues.delete(windowId);
+      }
+    });
+    return next;
+  }
+
+  async #captureVisibleTab(
     params: ExtensionRequestMap["nativeCaptureVisibleTab"]["params"],
   ): Promise<ExtensionRequestMap["nativeCaptureVisibleTab"]["result"]> {
     if (typeof browser.tabs.captureVisibleTab !== "function") {
@@ -574,6 +1354,7 @@ export class NativeTabOps {
       };
     }
 
+    // Lock-free pre-validation (runs outside window/quota queues)
     const rawTab = await browser.tabs.get(params.tabId).catch(() => null);
     if (!rawTab) {
       return {
@@ -612,41 +1393,6 @@ export class NativeTabOps {
       };
     }
 
-    // Respect Chrome's MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND (= 2) with serialized >=550ms spacing
-    if (this.#lastCaptureAt > 0 && this.#captureMinIntervalMs > 0) {
-      const elapsed = Date.now() - this.#lastCaptureAt;
-      if (elapsed < this.#captureMinIntervalMs) {
-        await sleep(this.#captureMinIntervalMs - elapsed);
-      }
-    }
-
-    // Re-check tab & window state right before capturing in case the user switched tabs while throttled
-    const preTab = await browser.tabs.get(params.tabId).catch(() => null);
-    const preLifecycle = preTab as
-      | (Browser.tabs.Tab & { frozen?: boolean })
-      | null;
-    if (
-      !preTab ||
-      !preTab.active ||
-      preTab.windowId !== tab.windowId ||
-      preTab.discarded ||
-      preLifecycle?.frozen
-    ) {
-      return {
-        ok: false,
-        fallbackReason: "tab-not-active",
-        message: "Target tab became inactive before capture",
-      };
-    }
-    const preWin = await browser.windows.get(preTab.windowId).catch(() => null);
-    if (preWin?.state === "minimized") {
-      return {
-        ok: false,
-        fallbackReason: "window-not-visible",
-        message: `Window ${preTab.windowId} became minimized before capture`,
-      };
-    }
-
     const format: NativeCaptureFormat =
       params.format === "jpeg" ? "jpeg" : "png";
     const quality =
@@ -654,48 +1400,119 @@ export class NativeTabOps {
         ? Math.max(0, Math.min(100, Math.round(params.quality)))
         : undefined;
 
-    this.#lastCaptureAt = Date.now();
-    let dataUrl: string;
-    try {
-      dataUrl = await withTimeout(
-        browser.tabs.captureVisibleTab(preTab.windowId, {
-          format,
-          ...(quality !== undefined && { quality }),
-        }),
-        this.#defaultScriptTimeoutMs,
-        `captureVisibleTab timed out after ${this.#defaultScriptTimeoutMs}ms`,
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/MAX_CAPTURE_VISIBLE_TAB|quota|rate/i.test(message)) {
-        return { ok: false, fallbackReason: "rate-limited", message };
-      }
-      if (/minimized|not visible|no active|cannot capture/i.test(message)) {
-        return { ok: false, fallbackReason: "window-not-visible", message };
-      }
-      return { ok: false, fallbackReason: "error", message };
+    // Start DPR probe concurrently outside the capture lock so slow renderers never block other windows
+    const dprPromise = this.#readTabDpr(params.tabId);
+
+    const captured = await this.#enqueueWindowCapture(
+      tab.windowId,
+      async () => {
+        // Per-window spacing prevents back-to-back captures on the same window from racing Chrome's compositor
+        if (this.#captureMinIntervalMs > 0) {
+          const lastWinAt = this.#captureLastByWindow.get(tab.windowId) ?? 0;
+          if (lastWinAt > 0) {
+            const elapsed = Date.now() - lastWinAt;
+            if (elapsed < this.#captureMinIntervalMs) {
+              await sleep(this.#captureMinIntervalMs - elapsed);
+            }
+          }
+        }
+
+        // Acquire global 2-calls/sec sliding-window slot only for the actual captureVisibleTab call
+        await this.#acquireGlobalCaptureSlot();
+
+        // Re-check tab & window state right before capturing in case the user switched tabs while queued
+        const preTab = await browser.tabs.get(params.tabId).catch(() => null);
+        const preLifecycle = preTab as
+          | (Browser.tabs.Tab & { frozen?: boolean })
+          | null;
+        if (
+          !preTab ||
+          !preTab.active ||
+          preTab.windowId !== tab.windowId ||
+          preTab.discarded ||
+          preLifecycle?.frozen
+        ) {
+          return {
+            ok: false as const,
+            fallbackReason: "tab-not-active" as const,
+            message: "Target tab became inactive before capture",
+          };
+        }
+        const preWin = await browser.windows
+          .get(preTab.windowId)
+          .catch(() => null);
+        if (preWin?.state === "minimized") {
+          return {
+            ok: false as const,
+            fallbackReason: "window-not-visible" as const,
+            message: `Window ${preTab.windowId} became minimized before capture`,
+          };
+        }
+
+        this.#captureLastByWindow.set(preTab.windowId, Date.now());
+        let dataUrl: string;
+        try {
+          dataUrl = await withTimeout(
+            browser.tabs.captureVisibleTab(preTab.windowId, {
+              format,
+              ...(quality !== undefined && { quality }),
+            }),
+            this.#defaultScriptTimeoutMs,
+            `captureVisibleTab timed out after ${this.#defaultScriptTimeoutMs}ms`,
+          );
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          if (/MAX_CAPTURE_VISIBLE_TAB|quota|rate/i.test(message)) {
+            return {
+              ok: false as const,
+              fallbackReason: "rate-limited" as const,
+              message,
+            };
+          }
+          if (/minimized|not visible|no active|cannot capture/i.test(message)) {
+            return {
+              ok: false as const,
+              fallbackReason: "window-not-visible" as const,
+              message,
+            };
+          }
+          return {
+            ok: false as const,
+            fallbackReason: "error" as const,
+            message,
+          };
+        }
+
+        // Post-capture verification: guarantee the target tab stayed active throughout the capture
+        const postTab = await browser.tabs.get(params.tabId).catch(() => null);
+        const postLifecycle = postTab as
+          | (Browser.tabs.Tab & { frozen?: boolean })
+          | null;
+        if (
+          !postTab ||
+          !postTab.active ||
+          postTab.windowId !== preTab.windowId ||
+          postTab.discarded ||
+          postLifecycle?.frozen
+        ) {
+          return {
+            ok: false as const,
+            fallbackReason: "tab-not-active" as const,
+            message: "Active tab changed during capture",
+          };
+        }
+
+        return { ok: true as const, dataUrl };
+      },
+    );
+
+    if (!captured.ok) {
+      return captured;
     }
 
-    // Post-capture verification: guarantee the target tab stayed active throughout the capture
-    const postTab = await browser.tabs.get(params.tabId).catch(() => null);
-    const postLifecycle = postTab as
-      | (Browser.tabs.Tab & { frozen?: boolean })
-      | null;
-    if (
-      !postTab ||
-      !postTab.active ||
-      postTab.windowId !== preTab.windowId ||
-      postTab.discarded ||
-      postLifecycle?.frozen
-    ) {
-      return {
-        ok: false,
-        fallbackReason: "tab-not-active",
-        message: "Active tab changed during capture",
-      };
-    }
-
-    const parsed = parseImageDataUrl(dataUrl, format);
+    // Decode dimensions & collect DPR outside the lock
+    const parsed = parseImageDataUrl(captured.dataUrl, format);
     if (!parsed) {
       return {
         ok: false,
@@ -705,7 +1522,7 @@ export class NativeTabOps {
     }
 
     const dims = readImageDimensions(parsed.data, parsed.mimeType);
-    const dpr = await this.#readTabDpr(params.tabId);
+    const dpr = await dprPromise;
 
     return {
       ok: true,
@@ -751,8 +1568,13 @@ export class NativeTabOps {
       previousUrl?: string;
       requireFreshLoad?: boolean;
       isReload?: boolean;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ tab: NativeTabInfo; redirectChain: string[] }> {
+    const signal = options.signal;
+    if (signal?.aborted) {
+      throw abortReasonToError(signal.reason);
+    }
     const chain: string[] = [];
     const pushUrl = (url: string | undefined) => {
       if (!url || url === "about:blank") {
@@ -950,6 +1772,11 @@ export class NativeTabOps {
     bind(browser.webNavigation?.onErrorOccurred, onErrorOccurred);
     bind(browser.tabs?.onUpdated, onTabUpdated);
     bind(browser.tabs?.onRemoved, onTabRemoved);
+    if (signal) {
+      const onAbort = () => fail(abortReasonToError(signal.reason));
+      signal.addEventListener("abort", onAbort, { once: true });
+      removers.push(() => signal.removeEventListener("abort", onAbort));
+    }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1167,7 +1994,11 @@ export class NativeTabOps {
 
   async #wait(
     params: ExtensionRequestMap["nativeWait"]["params"],
+    signal?: AbortSignal,
   ): Promise<ExtensionRequestMap["nativeWait"]["result"]> {
+    if (signal?.aborted) {
+      throw abortReasonToError(signal.reason);
+    }
     let urlRegex: RegExp | null = null;
     if (params.urlRegex !== undefined) {
       try {
@@ -1201,140 +2032,198 @@ export class NativeTabOps {
       params.netCaptureMatch !== undefined ||
       domQuietConfig !== null;
 
+    const waitAbort = new AbortController();
+    const onParentAbort = () => waitAbort.abort(signal?.reason);
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+    const onTabRemoved = (removedTabId: number) => {
+      if (removedTabId === params.tabId) {
+        waitAbort.abort(
+          createStructuredError(
+            `Tab ${params.tabId} was closed while waiting`,
+            {
+              errorCode: "TAB_NOT_FOUND",
+              retryable: false,
+            },
+          ),
+        );
+      }
+    };
+    browser.tabs?.onRemoved?.addListener(onTabRemoved);
+
     const deadline = Date.now() + timeoutMs;
     let lastUrl = "";
     let attempt = 0;
+    let consecutiveScriptTimeouts = 0;
 
-    for (;;) {
-      const tab = await this.#deps.requireExposedTab(params.tabId);
-      const currentUrl = getTabUrl(tab);
-      lastUrl = currentUrl;
-
-      let ok = true;
-      let matchedCapture: NativeCapturedNetworkEntry | undefined;
-      let domQuietState: NativeDomQuietState | undefined;
-
-      if (!hasExplicitCondition) {
-        ok = (tab.status ?? "complete") === "complete";
-      }
-      if (ok && params.urlIncludes !== undefined) {
-        ok = currentUrl.includes(params.urlIncludes);
-      }
-      if (ok && urlRegex !== null) {
-        ok = urlRegex.test(currentUrl);
-      }
-      if (ok && params.netCaptureMatch !== undefined) {
-        const armed = this.#armedTabs.get(params.tabId);
-        const matches = armed
-          ? armed.entries.filter((entry) =>
-              matchesUrlPattern(entry.url, params.netCaptureMatch!),
-            )
-          : [];
-        matchedCapture = matches.at(-1);
-        ok = matchedCapture !== undefined;
-      }
-      if (ok && needsDomCheck) {
-        try {
-          const domResults = await this.#executeScriptWithTimeout<boolean>(
-            {
-              target: { tabId: params.tabId },
-              world: domWorld,
-              func: checkWaitDomInTab,
-              args: [
-                {
-                  selector: params.selector,
-                  text: params.text,
-                  goneText: params.goneText,
-                },
-              ],
-            },
-            Math.min(
-              this.#defaultScriptTimeoutMs,
-              Math.max(500, deadline - Date.now()),
-            ),
-            `DOM wait check on tab ${params.tabId}`,
-          );
-          ok = Boolean(domResults[0]?.result);
-        } catch {
-          // Tab may be mid-navigation; retry until deadline
-          ok = false;
+    try {
+      for (;;) {
+        if (waitAbort.signal.aborted) {
+          throw abortReasonToError(waitAbort.signal.reason);
         }
-      }
-      if (ok && domQuietConfig !== null) {
-        const probeBudgetMs = Math.min(
-          this.#defaultScriptTimeoutMs,
-          Math.max(500, deadline - Date.now()),
-        );
-        try {
-          const ctrlEvent = this.#getDomQuietCtrlEvent(params.tabId);
-          const probeResults =
-            await this.#executeScriptWithTimeout<NativeDomQuietState>(
+        const tab = await this.#deps.requireExposedTab(params.tabId);
+        if (tab.discarded) {
+          throw createStructuredError(
+            `Tab ${params.tabId} was discarded while waiting`,
+            { errorCode: "FORBIDDEN_TAB", retryable: false },
+          );
+        }
+        const currentUrl = getTabUrl(tab);
+        lastUrl = currentUrl;
+
+        let ok = true;
+        let matchedCapture: NativeCapturedNetworkEntry | undefined;
+        let domQuietState: NativeDomQuietState | undefined;
+
+        if (!hasExplicitCondition) {
+          ok = (tab.status ?? "complete") === "complete";
+        }
+        if (ok && params.urlIncludes !== undefined) {
+          ok = currentUrl.includes(params.urlIncludes);
+        }
+        if (ok && urlRegex !== null) {
+          ok = urlRegex.test(currentUrl);
+        }
+        if (ok && params.netCaptureMatch !== undefined) {
+          const armed = this.#armedTabs.get(params.tabId);
+          const matches = armed
+            ? armed.entries.filter((entry) =>
+                matchesUrlPattern(entry.url, params.netCaptureMatch!),
+              )
+            : [];
+          matchedCapture = matches.at(-1);
+          ok = matchedCapture !== undefined;
+        }
+        if (ok && needsDomCheck) {
+          try {
+            const domResults = await this.#executeScriptWithTimeout<boolean>(
               {
                 target: { tabId: params.tabId },
-                world: "ISOLATED",
-                func: probeDomQuietInTab,
+                world: domWorld,
+                func: checkWaitDomInTab,
                 args: [
-                  ctrlEvent,
-                  domQuietConfig.quietMs,
-                  domQuietConfig.selector ?? null,
-                  probeBudgetMs,
+                  {
+                    selector: params.selector,
+                    text: params.text,
+                    goneText: params.goneText,
+                  },
                 ],
               },
-              probeBudgetMs + 500,
-              `DOM quiet probe on tab ${params.tabId}`,
+              Math.min(
+                this.#defaultScriptTimeoutMs,
+                Math.max(500, deadline - Date.now()),
+              ),
+              `DOM wait check on tab ${params.tabId}`,
             );
-          const state = probeResults[0]?.result;
-          if (!state || typeof state.epoch !== "number") {
+            consecutiveScriptTimeouts = 0;
+            ok = Boolean(domResults[0]?.result);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (/timed out/i.test(msg)) {
+              consecutiveScriptTimeouts += 1;
+              if (consecutiveScriptTimeouts >= 2) {
+                throw createStructuredError(
+                  `Tab ${params.tabId} stopped responding during wait (${msg})`,
+                  { errorCode: "TIMEOUT", retryable: true },
+                );
+              }
+            }
+            // Tab may be mid-navigation; retry until deadline
             ok = false;
-          } else if (state.hidden) {
-            // Background tab: never wait inside the throttled page timer — return immediately so the host can sleep unthrottled and re-poll with `sinceEpoch`
-            const settledByEpoch =
-              domQuietConfig.sinceEpoch !== undefined &&
-              state.epoch === domQuietConfig.sinceEpoch;
-            const groups = await sessionGroupsItem.getValue();
-            return {
-              matched: settledByEpoch,
-              tab: toNativeTabInfo(tab, groups),
-              ...(matchedCapture !== undefined && { capture: matchedCapture }),
-              domQuiet: {
-                epoch: state.epoch,
-                hidden: true,
-                ...(settledByEpoch && { quietForMs: domQuietConfig.quietMs }),
-                settled: settledByEpoch,
-              },
-            };
-          } else {
-            domQuietState = state;
-            ok = Boolean(state.settled);
           }
-        } catch {
-          // Tab may be mid-navigation or temporarily unresponsive; retry until deadline
-          ok = false;
         }
-      }
+        if (ok && domQuietConfig !== null) {
+          const probeBudgetMs = Math.min(
+            this.#defaultScriptTimeoutMs,
+            Math.max(500, deadline - Date.now()),
+          );
+          try {
+            const ctrlEvent = this.#getDomQuietCtrlEvent(params.tabId);
+            const probeResults =
+              await this.#executeScriptWithTimeout<NativeDomQuietState>(
+                {
+                  target: { tabId: params.tabId },
+                  world: "ISOLATED",
+                  func: probeDomQuietInTab,
+                  args: [
+                    ctrlEvent,
+                    domQuietConfig.quietMs,
+                    domQuietConfig.selector ?? null,
+                    probeBudgetMs,
+                  ],
+                },
+                probeBudgetMs + 500,
+                `DOM quiet probe on tab ${params.tabId}`,
+              );
+            consecutiveScriptTimeouts = 0;
+            const state = probeResults[0]?.result;
+            if (!state || typeof state.epoch !== "number") {
+              ok = false;
+            } else if (state.hidden) {
+              // Background tab: never wait inside the throttled page timer — return immediately so the host can sleep unthrottled and re-poll with `sinceEpoch`
+              const settledByEpoch =
+                domQuietConfig.sinceEpoch !== undefined &&
+                state.epoch === domQuietConfig.sinceEpoch;
+              const groups = await sessionGroupsItem.getValue();
+              return {
+                matched: settledByEpoch,
+                tab: toNativeTabInfo(tab, groups),
+                ...(matchedCapture !== undefined && {
+                  capture: matchedCapture,
+                }),
+                domQuiet: {
+                  epoch: state.epoch,
+                  hidden: true,
+                  ...(settledByEpoch && { quietForMs: domQuietConfig.quietMs }),
+                  settled: settledByEpoch,
+                },
+              };
+            } else {
+              domQuietState = state;
+              ok = Boolean(state.settled);
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (/timed out/i.test(msg)) {
+              consecutiveScriptTimeouts += 1;
+              if (consecutiveScriptTimeouts >= 2) {
+                throw createStructuredError(
+                  `Tab ${params.tabId} stopped responding during DOM quiet probe (${msg})`,
+                  { errorCode: "TIMEOUT", retryable: true },
+                );
+              }
+            }
+            // Tab may be mid-navigation or temporarily unresponsive; retry until deadline
+            ok = false;
+          }
+        }
 
-      if (ok) {
-        const groups = await sessionGroupsItem.getValue();
-        return {
-          matched: true,
-          tab: toNativeTabInfo(tab, groups),
-          ...(matchedCapture !== undefined && { capture: matchedCapture }),
-          ...(domQuietState !== undefined && { domQuiet: domQuietState }),
-        };
-      }
+        if (ok) {
+          const groups = await sessionGroupsItem.getValue();
+          return {
+            matched: true,
+            tab: toNativeTabInfo(tab, groups),
+            ...(matchedCapture !== undefined && { capture: matchedCapture }),
+            ...(domQuietState !== undefined && { domQuiet: domQuietState }),
+          };
+        }
 
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error(
-          `Timed out after ${timeoutMs}ms waiting on tab ${params.tabId} (${lastUrl || "about:blank"})`,
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw createStructuredError(
+            `Timed out after ${timeoutMs}ms waiting on tab ${params.tabId} (${lastUrl || "about:blank"})`,
+            { errorCode: "TIMEOUT", retryable: true },
+          );
+        }
+        const nextDelay = Math.min(
+          maxPollMs,
+          Math.round(basePollMs * Math.pow(1.4, Math.min(attempt, 6))),
         );
+        attempt += 1;
+        await sleepAbortable(Math.min(nextDelay, remaining), waitAbort.signal);
       }
-      const nextDelay = Math.min(
-        maxPollMs,
-        Math.round(basePollMs * Math.pow(1.4, Math.min(attempt, 6))),
-      );
-      attempt += 1;
-      await sleep(Math.min(nextDelay, remaining));
+    } finally {
+      signal?.removeEventListener("abort", onParentAbort);
+      browser.tabs?.onRemoved?.removeListener(onTabRemoved);
     }
   }
 
@@ -1372,6 +2261,8 @@ export class NativeTabOps {
       }
     }
 
+    this.#persistArmedTabs();
+    this.#deps.onActivityChange?.();
     await this.#scheduleInjectNetCapture(params.tabId, {
       kind: "arm",
       force: true,
@@ -1418,6 +2309,8 @@ export class NativeTabOps {
       // Remove from #armedTabs BEFORE awaiting injectQueue so any in-flight/queued injection
       // immediately observes disarm and aborts, then run #disarmInTab strictly after it settles.
       this.#armedTabs.delete(params.tabId);
+      this.#persistArmedTabs();
+      this.#deps.onActivityChange?.();
       await armed.injectQueue.catch(() => {});
       await this.#disarmInTab(armed).catch(() => {});
       return { cleared, disarmed: true };
@@ -1904,13 +2797,26 @@ function interactQueryInTab(
   }
 }
 
-/** CSP-immune human-paced segmented smooth scroll (`nativeInteract` action: `scroll`) */
+/** CSP-immune human-paced segmented smooth scroll (`nativeInteract` action: `scroll`). Automatically skips Chrome-throttled page `setTimeout` animations in background (`document.hidden`) tabs or when `fast: true` */
 async function interactScrollInTab(
-  rawParams: NativeScrollParams & { px?: number },
+  rawParams: NativeScrollParams & { px?: number; fast?: boolean },
 ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
   try {
+    const fastMode = Boolean(rawParams.fast || document.hidden);
     const sleepMs = (ms: number) =>
-      new Promise<void>((resolve) => setTimeout(resolve, ms));
+      fastMode || ms <= 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const yieldMicro = () =>
+      new Promise<void>((resolve) => {
+        if (typeof MessageChannel === "function") {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => resolve();
+          ch.port2.postMessage(0);
+        } else {
+          Promise.resolve().then(resolve);
+        }
+      });
     const randBetween = (min: number, max: number) =>
       min + Math.random() * Math.max(0, max - min);
 
@@ -1941,6 +2847,16 @@ async function interactScrollInTab(
       const startTop = container.scrollTop;
       const totalDelta = targetTop - startTop;
       if (Math.abs(totalDelta) < 1) {
+        return;
+      }
+      if (fastMode) {
+        const clamped = Math.max(0, Math.round(targetTop));
+        if (isRoot) {
+          window.scrollTo(window.scrollX, clamped);
+        } else {
+          container.scrollTop = clamped;
+        }
+        await yieldMicro();
         return;
       }
       const steps = Math.max(1, Math.min(30, stepCount));
@@ -1987,11 +2903,17 @@ async function interactScrollInTab(
         const maxTop = Math.max(0, beforeHeight - viewportH);
         const stepDist = Math.round(viewportH * randBetween(0.72, 0.92));
         const nextTarget =
-          rawParams.toBottom && maxTop - container.scrollTop > stepDist * 1.4
+          !fastMode &&
+          rawParams.toBottom &&
+          maxTop - container.scrollTop > stepDist * 1.4
             ? Math.min(maxTop, container.scrollTop + stepDist)
             : maxTop;
         await smoothStepTo(nextTarget, defaultSteps);
-        await sleepMs(Math.round(randBetween(250, 550)));
+        if (fastMode) {
+          await yieldMicro();
+        } else {
+          await sleepMs(Math.round(randBetween(250, 550)));
+        }
         const atEnd =
           container.scrollTop + viewportH >= container.scrollHeight - 2;
         if (atEnd && container.scrollHeight <= beforeHeight + 2) {
@@ -2040,13 +2962,16 @@ async function interactScrollInTab(
   }
 }
 
-/** CSP-immune human-like click primitive (`nativeInteract` action: `click`) */
+/** CSP-immune human-like click primitive (`nativeInteract` action: `click`). Uses realistic screen coordinates, `detail: 1`, and skips throttled page timers in background tabs */
 async function interactClickInTab(
-  params: NativeClickParams,
+  params: NativeClickParams & { fast?: boolean },
 ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
   try {
+    const fastMode = Boolean(params.fast || document.hidden);
     const sleepMs = (ms: number) =>
-      new Promise<void>((resolve) => setTimeout(resolve, ms));
+      fastMode || ms <= 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => setTimeout(resolve, ms));
     const randBetween = (min: number, max: number) =>
       min + Math.random() * Math.max(0, max - min);
 
@@ -2143,7 +3068,7 @@ async function interactClickInTab(
         target.scrollIntoView({
           block: "center",
           inline: "center",
-          behavior: "smooth",
+          behavior: fastMode ? "auto" : "smooth",
         });
         await sleepMs(Math.round(randBetween(80, 160)));
       }
@@ -2160,6 +3085,35 @@ async function interactClickInTab(
     const clientY = Math.round(
       rect.top + rect.height / 2 + randBetween(-jy, jy),
     );
+    const chromeOffsetY = Math.max(
+      0,
+      (typeof window.outerHeight === "number" ? window.outerHeight : 0) -
+        (typeof window.innerHeight === "number" ? window.innerHeight : 0),
+    );
+    const screenX = Math.round(
+      (typeof window.screenX === "number" ? window.screenX : 0) + clientX,
+    );
+    const screenY = Math.round(
+      (typeof window.screenY === "number" ? window.screenY : 0) +
+        chromeOffsetY +
+        clientY,
+    );
+    const approachClientX = Math.max(0, clientX - 2);
+    const approachClientY = Math.max(0, clientY - 1);
+
+    const hoverMouseInit: MouseEventInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: approachClientX,
+      clientY: approachClientY,
+      screenX: screenX - 2,
+      screenY: screenY - 1,
+      button: 0,
+      buttons: 0,
+      detail: 0,
+    };
 
     const mouseInit: MouseEventInit = {
       bubbles: true,
@@ -2168,10 +3122,11 @@ async function interactClickInTab(
       view: window,
       clientX,
       clientY,
-      screenX: clientX,
-      screenY: clientY,
+      screenX,
+      screenY,
       button: 0,
       buttons: 1,
+      detail: 1,
     };
 
     const pointerInit: PointerEventInit = {
@@ -2188,15 +3143,15 @@ async function interactClickInTab(
       target.dispatchEvent(
         new PointerEvent("pointerover", {
           ...pointerInit,
-          buttons: 0,
+          ...hoverMouseInit,
           pressure: 0,
         }),
       );
       target.dispatchEvent(
         new PointerEvent("pointerenter", {
           ...pointerInit,
+          ...hoverMouseInit,
           bubbles: false,
-          buttons: 0,
           pressure: 0,
         }),
       );
@@ -2204,22 +3159,20 @@ async function interactClickInTab(
         new PointerEvent("pointermove", {
           ...pointerInit,
           buttons: 0,
+          detail: 0,
           pressure: 0,
         }),
       );
     }
-    target.dispatchEvent(
-      new MouseEvent("mouseover", { ...mouseInit, buttons: 0 }),
-    );
+    target.dispatchEvent(new MouseEvent("mouseover", hoverMouseInit));
     target.dispatchEvent(
       new MouseEvent("mouseenter", {
-        ...mouseInit,
+        ...hoverMouseInit,
         bubbles: false,
-        buttons: 0,
       }),
     );
     target.dispatchEvent(
-      new MouseEvent("mousemove", { ...mouseInit, buttons: 0 }),
+      new MouseEvent("mousemove", { ...mouseInit, buttons: 0, detail: 0 }),
     );
     await sleepMs(Math.round(randBetween(15, 45)));
 
@@ -2232,7 +3185,7 @@ async function interactClickInTab(
     }
     await sleepMs(Math.round(randBetween(35, 95)));
 
-    const upMouseInit: MouseEventInit = { ...mouseInit, buttons: 0 };
+    const upMouseInit: MouseEventInit = { ...mouseInit, buttons: 0, detail: 1 };
     if (typeof PointerEvent === "function") {
       target.dispatchEvent(
         new PointerEvent("pointerup", {
@@ -2263,15 +3216,37 @@ async function interactClickInTab(
   }
 }
 
-/** CSP-immune React/Vue/ElementUI-compatible input primitive (`nativeInteract` action: `input`) */
+/** CSP-immune React/Vue/ElementUI-compatible input primitive (`nativeInteract` action: `input`). Dispatches `beforeinput` + physical `code` and automatically switches to instant batch insert in background (`document.hidden`) tabs to avoid Chrome's 1000ms timer throttling */
 async function interactInputInTab(
-  rawParams: NativeInputParams & { text?: string },
+  rawParams: NativeInputParams & { text?: string; fast?: boolean },
 ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
   try {
+    const fastMode = Boolean(rawParams.fast || document.hidden);
     const sleepMs = (ms: number) =>
-      new Promise<void>((resolve) => setTimeout(resolve, ms));
+      fastMode || ms <= 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => setTimeout(resolve, ms));
     const randBetween = (min: number, max: number) =>
       min + Math.random() * Math.max(0, max - min);
+    const keyCodeForChar = (ch: string): string => {
+      if (ch === " ") return "Space";
+      if (/^[a-zA-Z]$/.test(ch)) return `Key${ch.toUpperCase()}`;
+      if (/^[0-9]$/.test(ch)) return `Digit${ch}`;
+      const map: Record<string, string> = {
+        "-": "Minus",
+        "=": "Equal",
+        "[": "BracketLeft",
+        "]": "BracketRight",
+        "\\": "Backslash",
+        ";": "Semicolon",
+        "'": "Quote",
+        ",": "Comma",
+        ".": "Period",
+        "/": "Slash",
+        "`": "Backquote",
+      };
+      return map[ch] ?? "";
+    };
 
     const selector = rawParams.selector;
     const value =
@@ -2298,7 +3273,7 @@ async function interactInputInTab(
     el.scrollIntoView({
       block: "center",
       inline: "center",
-      behavior: "smooth",
+      behavior: fastMode ? "auto" : "smooth",
     });
     await sleepMs(Math.round(randBetween(40, 100)));
     el.focus({ preventScroll: true });
@@ -2341,6 +3316,24 @@ async function interactInputInTab(
       return target.textContent ?? "";
     };
 
+    const fireBeforeInput = (
+      target: HTMLElement,
+      inputType: string,
+      data: string | null,
+    ) => {
+      if (typeof InputEvent === "function") {
+        target.dispatchEvent(
+          new InputEvent("beforeinput", {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            inputType,
+            data,
+          }),
+        );
+      }
+    };
+
     const fireInputEvent = (
       target: HTMLElement,
       inputType: string,
@@ -2364,6 +3357,7 @@ async function interactInputInTab(
 
     const shouldClear = rawParams.clear !== false;
     if (shouldClear) {
+      fireBeforeInput(el, "deleteContentBackward", null);
       setNativeValue(el, "");
       fireInputEvent(el, "deleteContentBackward", null);
       await sleepMs(Math.round(randBetween(20, 50)));
@@ -2379,22 +3373,26 @@ async function interactInputInTab(
         : Math.max(minDelay, 55);
 
     const basePrefix = shouldClear ? "" : getCurrentValue(el);
-    if (value.length <= 64 && maxDelay > 0) {
+    if (!fastMode && value.length <= 64 && maxDelay > 0) {
       let current = basePrefix;
       for (const ch of value) {
+        const code = keyCodeForChar(ch);
         el.dispatchEvent(
           new KeyboardEvent("keydown", {
             key: ch,
+            ...(code && { code }),
             bubbles: true,
             cancelable: true,
           }),
         );
+        fireBeforeInput(el, "insertText", ch);
         current += ch;
         setNativeValue(el, current);
         fireInputEvent(el, "insertText", ch);
         el.dispatchEvent(
           new KeyboardEvent("keyup", {
             key: ch,
+            ...(code && { code }),
             bubbles: true,
             cancelable: true,
           }),
@@ -2402,6 +3400,7 @@ async function interactInputInTab(
         await sleepMs(Math.round(randBetween(minDelay, maxDelay)));
       }
     } else {
+      fireBeforeInput(el, "insertText", value);
       setNativeValue(el, basePrefix + value);
       fireInputEvent(el, "insertText", value);
     }
@@ -2638,28 +3637,21 @@ async function probeDomQuietInTab(
     epoch: number;
     lastMutationAt: number;
   };
-  type ProbeDetail = {
-    handled: boolean;
-    epoch: number;
-    lastMutationAt: number;
-    selector: string | null;
-    getSnapshot?: () => LiveSnapshot;
-    subscribe?: (cb: (snap: LiveSnapshot) => void) => () => void;
+  type ProbeController = {
+    updateSelector: (sel: string | null) => void;
+    getSnapshot: () => LiveSnapshot;
+    subscribe: (cb: (snap: LiveSnapshot) => void) => () => void;
   };
 
-  const queryState = (): ProbeDetail => {
-    const detail: ProbeDetail = {
-      handled: false,
-      epoch: 0,
-      lastMutationAt: performance.now(),
-      selector,
-    };
-    window.dispatchEvent(new CustomEvent(ctrlEvent, { detail }));
-    return detail;
-  };
+  // Store controller on ISOLATED-world `globalThis` via randomized Symbol key (100% invisible to MAIN world and dispatches zero DOM events on shared `window`)
+  const slotKey = Symbol.for(ctrlEvent);
+  const isolatedStore = globalThis as unknown as Record<
+    symbol,
+    ProbeController | undefined
+  >;
 
-  let state = queryState();
-  if (!state.handled) {
+  let controller = isolatedStore[slotKey];
+  if (!controller) {
     let epoch = 0;
     let lastMutationAt = performance.now();
     let currentSelector = selector;
@@ -2733,7 +3725,9 @@ async function probeDomQuietInTab(
       clearTimeout(notifyTimer);
       observer.disconnect();
       subscribers.clear();
-      window.removeEventListener(ctrlEvent, onControl);
+      if (isolatedStore[slotKey] === controller) {
+        delete isolatedStore[slotKey];
+      }
       window.removeEventListener("pagehide", cleanup);
     };
 
@@ -2742,52 +3736,51 @@ async function probeDomQuietInTab(
       idleTimer = setTimeout(cleanup, IDLE_CLEANUP_MS);
     };
 
-    const onControl = (event: Event) => {
-      if (cleanedUp) {
-        return;
-      }
-      const detail = (event as CustomEvent).detail as ProbeDetail | undefined;
-      if (!detail) {
-        return;
-      }
-      if (detail.selector !== currentSelector) {
-        currentSelector = detail.selector;
-        observeTarget(currentSelector);
-      }
-      bumpIdleTimer();
-      detail.handled = true;
-      detail.epoch = epoch;
-      detail.lastMutationAt = lastMutationAt;
-      detail.getSnapshot = () => ({ epoch, lastMutationAt });
-      detail.subscribe = (cb: (snap: LiveSnapshot) => void) => {
+    controller = {
+      updateSelector: (sel: string | null) => {
+        if (cleanedUp) {
+          return;
+        }
+        if (sel !== currentSelector) {
+          currentSelector = sel;
+          observeTarget(currentSelector);
+        }
+        bumpIdleTimer();
+      },
+      getSnapshot: () => {
+        bumpIdleTimer();
+        return { epoch, lastMutationAt };
+      },
+      subscribe: (cb: (snap: LiveSnapshot) => void) => {
         subscribers.add(cb);
         return () => subscribers.delete(cb);
-      };
+      },
     };
 
+    isolatedStore[slotKey] = controller;
     observeTarget(currentSelector);
     bumpIdleTimer();
     const hardTimer = setTimeout(cleanup, HARD_LIFETIME_MS);
-    window.addEventListener(ctrlEvent, onControl);
     window.addEventListener("pagehide", cleanup, { once: true });
-    state = queryState();
+  } else {
+    controller.updateSelector(selector);
   }
 
-  const readLatest = (): LiveSnapshot =>
-    state.getSnapshot ? state.getSnapshot() : queryState();
+  const readLatest = (): LiveSnapshot => controller!.getSnapshot();
+  const initialSnap = readLatest();
 
   if (document.hidden) {
-    return { epoch: state.epoch, hidden: true, settled: false };
+    return { epoch: initialSnap.epoch, hidden: true, settled: false };
   }
 
   const effectiveQuietMs = Math.max(0, quietMs);
   const initialQuietFor = Math.max(
     0,
-    Math.round(performance.now() - state.lastMutationAt),
+    Math.round(performance.now() - initialSnap.lastMutationAt),
   );
   if (effectiveQuietMs === 0 || initialQuietFor >= effectiveQuietMs) {
     return {
-      epoch: state.epoch,
+      epoch: initialSnap.epoch,
       hidden: false,
       quietForMs: initialQuietFor,
       settled: true,
@@ -2855,14 +3848,12 @@ async function probeDomQuietInTab(
     cleanups.push(() =>
       document.removeEventListener("visibilitychange", onVisibility),
     );
-    const unsubscribe = state.subscribe?.((snap) => {
+    const unsubscribe = controller!.subscribe((snap) => {
       if (!settled) {
         armQuietTimer(snap);
       }
     });
-    if (unsubscribe) {
-      cleanups.push(unsubscribe);
-    }
+    cleanups.push(unsubscribe);
     const capTimer = setTimeout(() => {
       const latest = readLatest();
       const quietForMs = Math.max(
@@ -2877,7 +3868,7 @@ async function probeDomQuietInTab(
       });
     }, boundedWaitMs);
     cleanups.push(() => clearTimeout(capTimer));
-    armQuietTimer({ epoch: state.epoch, lastMutationAt: state.lastMutationAt });
+    armQuietTimer(initialSnap);
   });
 }
 
@@ -2885,7 +3876,7 @@ async function probeDomQuietInTab(
  * ISOLATED-world passive network capture bridge:
  * listens for same-window postMessage frames tagged with per-tab random `dataChannel`
  * and forwards them to the background Service Worker via `chrome.runtime.sendMessage`.
- * Uses a randomized same-world CustomEvent (`ctrlEvent`) for idempotent re-config / disarm.
+ * Uses an ISOLATED-world private Symbol slot on `window` for idempotent re-config / disarm (zero shared DOM `CustomEvent` dispatched).
  */
 function installIsolatedNetBridgeInTab(
   ctrlEvent: string,
@@ -2894,14 +3885,25 @@ function installIsolatedNetBridgeInTab(
   sessionToken: string,
   disarm: boolean,
 ): void {
-  const probe = {
-    handled: false,
-    disarm,
-    dataChannel,
-    sessionToken,
+  type BridgeController = {
+    update: (nextChannel: string, nextToken: string) => void;
+    teardown: () => void;
   };
-  window.dispatchEvent(new CustomEvent(ctrlEvent, { detail: probe }));
-  if (probe.handled || disarm) {
+  const slotKey = Symbol.for(ctrlEvent);
+  const isolatedStore = globalThis as unknown as Record<
+    symbol,
+    BridgeController | undefined
+  >;
+  const existing = isolatedStore[slotKey];
+  if (existing) {
+    if (disarm) {
+      existing.teardown();
+    } else {
+      existing.update(dataChannel, sessionToken);
+    }
+    return;
+  }
+  if (disarm) {
     return;
   }
 
@@ -2915,7 +3917,9 @@ function installIsolatedNetBridgeInTab(
     }
     tornDown = true;
     window.removeEventListener("message", onMessage);
-    window.removeEventListener(ctrlEvent, onControl);
+    if (isolatedStore[slotKey] === controller) {
+      delete isolatedStore[slotKey];
+    }
   };
 
   const onMessage = (event: MessageEvent) => {
@@ -2963,29 +3967,15 @@ function installIsolatedNetBridgeInTab(
     }
   };
 
-  const onControl = (event: Event) => {
-    const detail = (event as CustomEvent).detail as
-      | {
-          handled: boolean;
-          disarm: boolean;
-          dataChannel: string;
-          sessionToken: string;
-        }
-      | undefined;
-    if (!detail) {
-      return;
-    }
-    detail.handled = true;
-    if (detail.disarm) {
-      teardown();
-      return;
-    }
-    activeDataChannel = detail.dataChannel;
-    activeToken = detail.sessionToken;
+  const controller: BridgeController = {
+    update: (nextChannel: string, nextToken: string) => {
+      activeDataChannel = nextChannel;
+      activeToken = nextToken;
+    },
+    teardown,
   };
-
+  isolatedStore[slotKey] = controller;
   window.addEventListener("message", onMessage);
-  window.addEventListener(ctrlEvent, onControl);
 }
 
 /**
@@ -3815,8 +4805,48 @@ function isSameDocumentHashNavigation(
   }
 }
 
+function toTabWindowState(state: string | undefined): TabWindowState {
+  switch (state) {
+    case "normal":
+    case "minimized":
+    case "maximized":
+    case "fullscreen":
+    case "locked-fullscreen":
+      return state;
+    default:
+      return "unknown";
+  }
+}
+
+function abortReasonToError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  return createStructuredError(
+    typeof reason === "string" && reason ? reason : "Request cancelled",
+    { errorCode: "CANCELLED", retryable: false },
+  );
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(abortReasonToError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReasonToError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function withTimeout<T>(
@@ -3824,11 +4854,5 @@ function withTimeout<T>(
   ms: number,
   message: string,
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
+  return withSafeTimeout(promise, ms, message);
 }

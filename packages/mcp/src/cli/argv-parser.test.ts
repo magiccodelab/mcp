@@ -516,4 +516,95 @@ describe("parseCliArgv", () => {
       quiet: false,
     });
   });
+
+  it("preserves multiline eval/cdp in batch --stdin, forwards --full before screenshot, and parses parallel/--tab/--window/doctor --fix", async () => {
+    const stdinMulti = parseBatchInput(
+      `goto https://example.com\neval "() => {\n  return 42;\n}"\ncdp Network.enable {\n  "maxTotalBufferSize": 100\n}`,
+    );
+    expect(stdinMulti).toEqual({
+      kind: "batch",
+      steps: [
+        { kind: "lines", input: "goto https://example.com" },
+        { kind: "lines", input: 'eval "() => {\n  return 42;\n}"' },
+        {
+          kind: "lines",
+          input: 'cdp Network.enable {\n  "maxTotalBufferSize": 100\n}',
+        },
+      ],
+    });
+
+    const leadingFullShot = await parseCliArgv(["--full", "screenshot"]);
+    expect(leadingFullShot).toMatchObject({
+      kind: "run",
+      options: { full: false },
+      input: { kind: "argv", argv: ["screenshot", "--full"] },
+    });
+
+    const parallelRun = await parseCliArgv([
+      "parallel",
+      "--concurrency",
+      "6",
+      'eval --tab 101 "() => 1"',
+      'eval --tab 102 "() => 2"',
+    ]);
+    expect(parallelRun).toMatchObject({
+      kind: "run",
+      options: { parallel: true, concurrency: 6 },
+      input: {
+        kind: "batch",
+        steps: [
+          { kind: "lines", input: 'eval --tab 101 "() => 1"' },
+          { kind: "lines", input: 'eval --tab 102 "() => 2"' },
+        ],
+      },
+    });
+
+    const tabListFiltered = await parseCliArgv([
+      "tab",
+      "list",
+      "--instance",
+      "instance-a",
+      "--window",
+      "5",
+      "--session",
+      "task-2",
+      "--yours",
+    ]);
+    expect(tabListFiltered.kind).toBe("run");
+    expect(tabListFiltered.options.instanceId).toBeUndefined();
+    expect(tabListFiltered.options.windowId).toBeUndefined();
+    expect(tabListFiltered.options.sessionId).toBeUndefined();
+    expect(tabListFiltered).toMatchObject({
+      kind: "run",
+      input: {
+        kind: "argv",
+        argv: [
+          "tab",
+          "list",
+          "--instance",
+          "instance-a",
+          "--window",
+          "5",
+          "--session",
+          "task-2",
+          "--yours",
+        ],
+      },
+    });
+
+    const docFix = await parseCliArgv(["doctor", "--fix", "--json"]);
+    expect(docFix).toMatchObject({
+      kind: "meta",
+      command: "doctor",
+      subcommand: "doctor",
+      args: ["--fix"],
+      options: { json: true },
+    });
+
+    const sessGc = await parseCliArgv(["session", "gc"]);
+    expect(sessGc).toMatchObject({
+      kind: "run",
+      input: { kind: "argv", argv: ["session", "gc"] },
+    });
+  });
 });

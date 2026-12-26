@@ -3,6 +3,7 @@ import { type CSSProperties, useState } from "react";
 import { KeyRoundIcon, PauseIcon, PlayIcon } from "lucide-react";
 
 import {
+  type BrowserControlView,
   type ConnectionStatus,
   sendBrowserControlMessage,
   TAB_GROUP_HEX,
@@ -29,8 +30,16 @@ function groupStyle(color: TabGroupColor): CSSProperties {
 /**
  * The popup's browser control: the fixed instance ID, the connection to the Browser MCP server (or what to update), **Allow** for a new server, active task sessions with their tabs, and **Stop** / **Resume**
  */
-export function BrowserControlPanel() {
-  const [view, refresh] = useBrowserControl();
+export function BrowserControlPanel({
+  view: externalView,
+  refresh: externalRefresh,
+}: {
+  view?: BrowserControlView | null;
+  refresh?: () => Promise<void>;
+} = {}) {
+  const [polledView, polledRefresh] = useBrowserControl();
+  const view = externalView !== undefined ? externalView : polledView;
+  const refresh = externalRefresh ?? polledRefresh;
   const [error, setError] = useState<string | null>(null);
 
   if (!view) {
@@ -50,6 +59,18 @@ export function BrowserControlPanel() {
   const { connection } = view;
   const paired =
     connection.state === "connected" && connection.pairing === "paired";
+  const allManagedWindowIds = new Set(
+    view.sessions.flatMap((s) =>
+      s.tabs
+        .map((t) => t.windowId)
+        .filter((id): id is number => typeof id === "number"),
+    ),
+  );
+  const showWindowBadges =
+    allManagedWindowIds.size > 1 || (view.windowCount ?? 1) > 1;
+  const managedTabCount =
+    view.managedTabCount ??
+    view.sessions.reduce((sum, s) => sum + s.tabs.length, 0);
 
   return (
     <div className="flex flex-col">
@@ -87,12 +108,25 @@ export function BrowserControlPanel() {
           aria-labelledby="browser-control-sessions"
           className="space-y-3 px-4 py-3"
         >
-          <h2
-            id="browser-control-sessions"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Task sessions
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2
+              id="browser-control-sessions"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Task sessions
+            </h2>
+            {view.sessions.length > 0 && (
+              <span
+                data-testid="concurrency-summary"
+                className="text-[11px] text-muted-foreground"
+              >
+                {managedTabCount} {managedTabCount === 1 ? "tab" : "tabs"}
+                {(view.windowCount ?? 0) > 1
+                  ? ` · ${view.windowCount} windows`
+                  : ""}
+              </span>
+            )}
+          </div>
           {view.sessions.length === 0 ? (
             <p className="text-muted-foreground">No active task sessions.</p>
           ) : (
@@ -102,19 +136,35 @@ export function BrowserControlPanel() {
                 return (
                   <li key={session.id} data-testid={`session-${session.id}`}>
                     {/* The session's tab group as Chrome draws it in light/dark mode: its name on its color, and a line in that color by its tabs */}
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="tab-group-badge inline-block max-w-full truncate rounded-md px-1.5 py-px text-xs font-medium"
-                        style={vars}
-                      >
-                        {session.name}
-                      </span>
-                      {session.clientName &&
-                        session.clientName !== session.name && (
-                          <span className="min-w-0 truncate text-xs text-muted-foreground">
-                            {session.clientName}
-                          </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="tab-group-badge inline-block max-w-full truncate rounded-md px-1.5 py-px text-xs font-medium"
+                          style={vars}
+                        >
+                          {session.name}
+                        </span>
+                        {session.clientName &&
+                          session.clientName !== session.name && (
+                            <span className="min-w-0 truncate text-xs text-muted-foreground">
+                              {session.clientName}
+                            </span>
+                          )}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="link"
+                        size="inline"
+                        data-testid={`cleanup-session-${session.id}`}
+                        className="shrink-0 text-[11px] text-muted-foreground hover:text-foreground"
+                        onClick={run(() =>
+                          sendBrowserControlMessage("cleanupSession", {
+                            sessionId: session.id,
+                          }),
                         )}
+                      >
+                        Clean up
+                      </Button>
                     </div>
                     <ul
                       className="tab-group-rail ms-1 mt-1 border-s-2 ps-1"
@@ -139,6 +189,24 @@ export function BrowserControlPanel() {
                             <span className="min-w-0 flex-1 truncate">
                               {tab.title || tab.url}
                             </span>
+                            {showWindowBadges &&
+                              typeof tab.windowId === "number" && (
+                                <span
+                                  data-testid="tab-window-badge"
+                                  title={`Window ${tab.windowId}`}
+                                  className="shrink-0 rounded border border-border bg-background px-1 py-px font-mono text-[10px] text-muted-foreground"
+                                >
+                                  W{tab.windowId}
+                                </span>
+                              )}
+                            {tab.netCaptureArmed && (
+                              <span
+                                data-testid="net-capture-badge"
+                                className="shrink-0 rounded border border-border bg-muted px-1 py-px text-[10px] font-medium text-muted-foreground"
+                              >
+                                Net
+                              </span>
+                            )}
                             {tab.origin === "user" && (
                               <span
                                 data-testid="user-tab-badge"

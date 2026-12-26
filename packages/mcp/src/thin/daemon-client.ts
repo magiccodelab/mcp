@@ -18,22 +18,30 @@ import {
   type DefaultInstanceRecord,
   type ExtendedClientToDaemonMethods,
   type InstanceResolutionSource,
+  type SessionMode,
 } from "@/contracts";
 import {
   cleanupStaleStartingFiles,
   fetchStatus,
   isProcessAlive,
+  probeLoopbackStatus,
   readDaemonInfo,
   writeDaemonInfo,
 } from "@/daemon/info";
 import {
   daemonInfoPath,
+  daemonStartLockPath,
   daemonStartingPath,
   isDefaultRelayPort,
   legacyDefaultDaemonInfoPath,
 } from "@/daemon/paths";
 import type { Logger } from "@/utils/log";
-import { RpcPeer, type RpcHandlers, TOOL_CALL_TIMEOUT_MS } from "@/utils/rpc";
+import {
+  RpcCallError,
+  RpcPeer,
+  type RpcHandlers,
+  TOOL_CALL_TIMEOUT_MS,
+} from "@/utils/rpc";
 import { compareVersions } from "@/version";
 
 const RELAY_HOST = "127.0.0.1";
@@ -70,7 +78,14 @@ export type DaemonClientOptions = {
 };
 
 /** `daemon.starting.json`: a thin process is starting (or replacing) the daemon with this version */
-type DaemonStarting = { version: string; pid: number; at: number };
+type DaemonStarting = {
+  version: string;
+  pid: number;
+  at: number;
+  owner?: string;
+};
+
+let nextClientOwnerId = 1;
 
 /** How long after a newer thin process said it's starting a daemon an older one waits for it, rather than starting its own */
 const STARTING_GRACE_MS = 15_000;
@@ -86,6 +101,13 @@ const IDEMPOTENT_RPC_METHODS = new Set<string>([
 function isIdempotentRpcCall(method: string, params: unknown): boolean {
   if (IDEMPOTENT_RPC_METHODS.has(method)) {
     return true;
+  }
+  if (method === "command/run") {
+    return Boolean(
+      params &&
+      typeof params === "object" &&
+      (params as { idempotent?: unknown }).idempotent === true,
+    );
   }
   if (method === "instance/default") {
     const record =
@@ -142,6 +164,7 @@ type Peer = RpcPeer<ExtendedClientToDaemonMethods, DaemonToClientMethods>;
  * The thin process's connection to the daemon, made on demand: finds the daemon from `daemon.json` and its status, starts one (detached) if none runs, replaces an older one, and reconnects (starting a new daemon if needed) after the daemon goes away. While a newer thin process replaces the daemon, older ones wait for the newer daemon rather than start an old one
  */
 export class DaemonClient {
+  private readonly ownerId = `${process.pid}-${nextClientOwnerId++}`;
   private peer: Peer | null = null;
   private connecting: Promise<Peer> | null = null;
   private _sessionId: string | undefined;
@@ -204,13 +227,19 @@ export class DaemonClient {
       await sleep(150);
       peer = await this.connect();
     }
+    const usedPeer = peer;
     try {
-      return await peer.request(method, params, { timeoutMs });
+      return await usedPeer.request(method, params, { timeoutMs });
     } catch (error) {
       if (isOversizedFrameError(error)) {
         throw formatMidCallDisconnectError(method, error);
       }
-      if (options?.retry === false || !isReconnectableDaemonError(error)) {
+      const isRetryableRpc =
+        error instanceof RpcCallError && error.retryable === true;
+      if (
+        options?.retry === false ||
+        (!isReconnectableDaemonError(error) && !isRetryableRpc)
+      ) {
         throw error;
       }
       if (!isIdempotentRpcCall(method, params)) {
@@ -219,7 +248,10 @@ export class DaemonClient {
       this.options.log(
         `Daemon connection dropped during idempotent ${method}; reconnecting and retrying once`,
       );
-      this.close();
+      // Only close the exact peer that failed so concurrent calls on a freshly reconnected peer are never killed
+      if (this.peer === usedPeer) {
+        this.close();
+      }
       await sleep(150);
       const retryPeer = await this.connect();
       return await retryPeer.request(method, params, { timeoutMs });
@@ -240,8 +272,29 @@ export class DaemonClient {
   toolsCall(
     name: string,
     args?: Record<string, unknown>,
+    meta?: {
+      sessionId?: string;
+      instanceId?: string;
+      windowId?: number;
+      tabId?: number;
+      mode?: SessionMode;
+      parallel?: boolean;
+      concurrency?: number;
+    },
   ): Promise<ExtendedClientToDaemonMethods["tools/call"]["result"]> {
-    return this.request("tools/call", { name, arguments: args });
+    return this.request("tools/call", {
+      name,
+      arguments: args,
+      ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta?.instanceId ? { instanceId: meta.instanceId } : {}),
+      ...(meta?.windowId !== undefined ? { windowId: meta.windowId } : {}),
+      ...(meta?.tabId !== undefined ? { tabId: meta.tabId } : {}),
+      ...(meta?.mode ? { mode: meta.mode } : {}),
+      ...(meta?.parallel !== undefined ? { parallel: meta.parallel } : {}),
+      ...(meta?.concurrency !== undefined
+        ? { concurrency: meta.concurrency }
+        : {}),
+    });
   }
 
   close() {
@@ -262,36 +315,45 @@ export class DaemonClient {
   private async findOrStart(): Promise<Peer> {
     const { log } = this.options;
     let lastError: unknown;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const found = await this.findDaemon();
-      if (!found) {
-        if (!(await this.waitForNewerDaemon())) {
-          await this.startDaemon();
+    let markedForReplace = false;
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const found = await this.findDaemon();
+        if (!found) {
+          await this.assertNotSandboxHostCollision();
+          if (!(await this.waitForStartingDaemon())) {
+            await this.startDaemon();
+          }
+          continue;
         }
-        continue;
+        if (
+          compareVersions(this.options.version, found.status.version) > 0 ||
+          (typeof found.status.protocol === "number" &&
+            found.status.protocol < RELAY_PROTOCOL_VERSION)
+        ) {
+          log(
+            `Replacing the Browser MCP daemon ${found.status.version} (protocol ${found.status.protocol}) with ${this.options.version} (protocol ${RELAY_PROTOCOL_VERSION})`,
+          );
+          markedForReplace = true;
+          await this.replace(found.info);
+          continue;
+        }
+        try {
+          this.peer = await this.open(found.info);
+          return this.peer;
+        } catch (error) {
+          lastError = error;
+          log("Couldn't connect to the Browser MCP daemon:", error);
+        }
       }
-      if (
-        compareVersions(this.options.version, found.status.version) > 0 ||
-        (typeof found.status.protocol === "number" &&
-          found.status.protocol < RELAY_PROTOCOL_VERSION)
-      ) {
-        log(
-          `Replacing the Browser MCP daemon ${found.status.version} (protocol ${found.status.protocol}) with ${this.options.version} (protocol ${RELAY_PROTOCOL_VERSION})`,
-        );
-        await this.replace(found.info);
-        continue;
-      }
-      try {
-        this.peer = await this.open(found.info);
-        return this.peer;
-      } catch (error) {
-        lastError = error;
-        log("Couldn't connect to the Browser MCP daemon:", error);
+      throw new Error(
+        `Couldn't start the Browser MCP daemon (see ${this.options.home}/daemon.log)${lastError ? `: ${String(lastError)}` : ""}`,
+      );
+    } finally {
+      if (markedForReplace) {
+        this.unmarkStarting();
       }
     }
-    throw new Error(
-      `Couldn't start the Browser MCP daemon (see ${this.options.home}/daemon.log)${lastError ? `: ${String(lastError)}` : ""}`,
-    );
   }
 
   private async findDaemon(): Promise<{
@@ -334,12 +396,66 @@ export class DaemonClient {
     return null;
   }
 
-  /** When a newer thin process is starting its daemon (e.g. it just replaced ours), waits for that daemon instead of starting an older one that would race it. Resolves whether a daemon appeared */
-  private async waitForNewerDaemon(): Promise<boolean> {
-    const starting = this.readStarting();
+  /**
+   * Refuses to spawn a fresh daemon and overwrite `~/.browsermcp/daemon.json` when an existing daemon
+   * PID is still alive (or loopback syscalls are blocked by a network-isolated sandbox).
+   */
+  private async assertNotSandboxHostCollision(): Promise<void> {
+    const candidateFiles = [
+      daemonInfoPath(this.options.home, this.options.port),
+      ...(isDefaultRelayPort(this.options.port)
+        ? [legacyDefaultDaemonInfoPath(this.options.home)]
+        : []),
+    ];
+    for (const file of new Set(candidateFiles)) {
+      const info = readDaemonInfo(file);
+      if (!info) {
+        continue;
+      }
+      const probe = await probeLoopbackStatus(info.port, 400);
+      if (probe.status && probe.status.pid === info.pid) {
+        return;
+      }
+      if (probe.networkBlocked) {
+        throw new Error(
+          `Cannot reach Browser MCP daemon on 127.0.0.1:${info.port}: loopback networking appears blocked by a sandbox. Refusing to overwrite ${file}; run outside the network sandbox or use the MCP server.`,
+        );
+      }
+      if (info.pid !== process.pid && isProcessAlive(info.pid)) {
+        // Double-check briefly in case the daemon just started or is finishing shutdown
+        await sleep(120);
+        const recheck = await probeLoopbackStatus(info.port, 400);
+        if (recheck.status && recheck.status.pid === info.pid) {
+          return;
+        }
+        if (isProcessAlive(info.pid)) {
+          throw new Error(
+            `A Browser MCP daemon (pid ${info.pid}) is recorded in ${file} and appears alive, but 127.0.0.1:${info.port} is unreachable from this environment (likely a network-isolated sandbox). Refusing to overwrite ${file}; run outside the sandbox or run \`browsermcp daemon restart\` on the host.`,
+          );
+        }
+      }
+    }
+  }
+
+  private isOwnStartingRecord(starting: DaemonStarting): boolean {
+    if (starting.owner !== undefined) {
+      return starting.owner === this.ownerId;
+    }
+    return (
+      starting.pid === process.pid &&
+      compareVersions(starting.version, this.options.version) === 0
+    );
+  }
+
+  /** Waits when another same-version or newer thin process is already starting a daemon (prevents concurrent cold-start split-brain). Resolves whether a daemon appeared */
+  private async waitForStartingDaemon(): Promise<boolean> {
+    const starting =
+      this.readStartingFile(this.startingPath) ??
+      this.readStartingFile(this.startLockPath);
     if (
       !starting ||
-      compareVersions(starting.version, this.options.version) <= 0
+      this.isOwnStartingRecord(starting) ||
+      compareVersions(starting.version, this.options.version) < 0
     ) {
       return false;
     }
@@ -348,20 +464,73 @@ export class DaemonClient {
       return false;
     }
     this.options.log(
-      `A newer Browser MCP daemon (${starting.version}) is starting; waiting for it`,
+      `Another Browser MCP daemon (${starting.version}) is starting; waiting for it`,
     );
     while (Date.now() < until) {
       if (await this.findDaemon()) {
         return true;
+      }
+      // If the peer's starting lock disappeared without a daemon, stop waiting immediately so we can take over
+      if (
+        !this.readStartingFile(this.startingPath) &&
+        !this.readStartingFile(this.startLockPath)
+      ) {
+        return Boolean(await this.findDaemon());
       }
       await sleep(100);
     }
     return false;
   }
 
+  /** Acquires an exclusive `O_EXCL` cold-start lock so only one client spawns the daemon at a time */
+  private acquireStartLock(): boolean {
+    const lockPath = this.startLockPath;
+    const payload = JSON.stringify({
+      version: this.options.version,
+      pid: process.pid,
+      at: Date.now(),
+      owner: this.ownerId,
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(lockPath, payload, { mode: 0o600, flag: "wx" });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          return true;
+        }
+        const existing = this.readStartingFile(lockPath);
+        if (
+          existing &&
+          !this.isOwnStartingRecord(existing) &&
+          Date.now() < existing.at + STARTING_GRACE_MS
+        ) {
+          return false;
+        }
+        rmSync(lockPath, { force: true });
+      }
+    }
+    return false;
+  }
+
+  private releaseStartLock() {
+    const existing = this.readStartingFile(this.startLockPath);
+    if (existing && this.isOwnStartingRecord(existing)) {
+      rmSync(this.startLockPath, { force: true });
+    }
+  }
+
   /** Starts a daemon and waits until one (it, or another that won the port) answers */
   private async startDaemon() {
     cleanupStaleStartingFiles(this.options.home, this.options.log);
+    if (!this.acquireStartLock()) {
+      if (await this.waitForStartingDaemon()) {
+        return;
+      }
+      if (!this.acquireStartLock()) {
+        return;
+      }
+    }
     const [command, ...args] = this.options.daemonCommand;
     if (this.options.port && !isDefaultRelayPort(this.options.port)) {
       args.push("--port", String(this.options.port));
@@ -388,6 +557,7 @@ export class DaemonClient {
       }
     } finally {
       this.unmarkStarting();
+      this.releaseStartLock();
     }
     throw new Error(
       `The Browser MCP daemon didn't start (see ${this.options.home}/daemon.log)`,
@@ -396,12 +566,12 @@ export class DaemonClient {
 
   /** Asks an older daemon to exit once no calls are in flight, and waits until it's gone */
   private async replace(info: DaemonInfo) {
+    // Write `daemon.starting.json` BEFORE `/shutdown` so older clients never race to respawn an old daemon during the drain window
+    this.markStarting();
     await fetch(
       `http://${RELAY_HOST}:${info.port}${RelayPaths.shutdown}?token=${encodeURIComponent(info.token)}`,
       { method: "POST", signal: AbortSignal.timeout(70_000) },
     ).catch(() => {});
-    // Older thin processes would otherwise start the old version again as soon as it's gone
-    this.markStarting();
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const status = await fetchStatus(info.port, 300);
@@ -416,20 +586,24 @@ export class DaemonClient {
     return daemonStartingPath(this.options.home, this.options.port);
   }
 
-  private readStarting(): DaemonStarting | null {
+  private get startLockPath() {
+    return daemonStartLockPath(this.options.home, this.options.port);
+  }
+
+  private readStartingFile(filePath: string): DaemonStarting | null {
     try {
       const starting = JSON.parse(
-        readFileSync(this.startingPath, "utf8"),
+        readFileSync(filePath, "utf8"),
       ) as DaemonStarting;
       if (
         typeof starting.version !== "string" ||
         typeof starting.at !== "number"
       ) {
-        rmSync(this.startingPath, { force: true });
+        rmSync(filePath, { force: true });
         return null;
       }
       if (typeof starting.pid === "number" && !isProcessAlive(starting.pid)) {
-        rmSync(this.startingPath, { force: true });
+        rmSync(filePath, { force: true });
         return null;
       }
       return starting;
@@ -443,9 +617,10 @@ export class DaemonClient {
       version: this.options.version,
       pid: process.pid,
       at: Date.now(),
+      owner: this.ownerId,
     };
     try {
-      const temp = `${this.startingPath}.${process.pid}.tmp`;
+      const temp = `${this.startingPath}.${this.ownerId}.tmp`;
       writeFileSync(temp, JSON.stringify(starting), { mode: 0o600 });
       renameSync(temp, this.startingPath);
     } catch (error) {
@@ -454,7 +629,8 @@ export class DaemonClient {
   }
 
   private unmarkStarting() {
-    if (this.readStarting()?.pid === process.pid) {
+    const existing = this.readStartingFile(this.startingPath);
+    if (existing && this.isOwnStartingRecord(existing)) {
       rmSync(this.startingPath, { force: true });
     }
   }

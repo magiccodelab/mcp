@@ -145,6 +145,8 @@ export type CdpState = {
   used: Set<string>;
   paused: boolean;
   listeners: Map<string, (params: unknown) => void>;
+  /** Script identifiers added via `Page.addScriptToEvaluateOnNewDocument`, removed on release */
+  addedScripts?: string[];
 };
 
 export class TabState {
@@ -266,7 +268,7 @@ export class TabState {
    * unblocks immediately; while the modal is open it stays blocked past `probeMs`.
    * This avoids enabling a redundant second `Page.enable` domain on `internalCdp`.
    */
-  async isDialogStillOpen(probeMs = 400): Promise<boolean> {
+  async isDialogStillOpen(probeMs = 800): Promise<boolean> {
     if (!this.dialog) return false;
     if (this.page.isClosed()) {
       this.dialog = null;
@@ -274,13 +276,13 @@ export class TabState {
     }
     let timer: NodeJS.Timeout | undefined;
     try {
+      const probe = this.page.evaluate(() => true);
+      probe.catch(() => {});
       const stillBlocked = await Promise.race([
-        this.page
-          .evaluate(() => true)
-          .then(
-            () => false,
-            () => false,
-          ),
+        probe.then(
+          () => false,
+          () => false,
+        ),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => resolve(true), probeMs);
           timer.unref?.();

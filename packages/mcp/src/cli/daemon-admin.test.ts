@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -17,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, inject, it } from "vitest";
 
 import { executeCli } from "@/cli/commands";
+import { formatDoctorReport, runDoctor } from "@/cli/doctor";
 import { fetchStatus, readDaemonInfo, writeDaemonInfo } from "@/daemon/info";
 import { daemonInfoPath } from "@/daemon/paths";
 
@@ -40,8 +42,9 @@ describe("CLI version & daemon subcommands", () => {
 
   afterEach(() => {
     const info = readDaemonInfo(daemonInfoPath(home, port));
-    if (info) pids.add(info.pid);
+    if (info && info.pid !== process.pid) pids.add(info.pid);
     for (const pid of pids) {
+      if (pid === process.pid) continue;
       try {
         process.kill(pid);
       } catch {
@@ -240,15 +243,17 @@ describe("CLI version & daemon subcommands", () => {
       ["doctor", "--port", String(port), "--json"],
       deps,
     );
-    expect(doctorJsonRes.exitCode).toBe(0);
+    // Stub daemon has no connected browser extension, so NO_CONNECTED_BROWSER is an error
+    expect(doctorJsonRes.exitCode).toBe(1);
     const report = JSON.parse(doctorJsonRes.stdout) as {
       ok: boolean;
       cliVersion: string;
       ports: Array<{ port: number; status: string; version: string | null }>;
       stateFiles: Array<{ name: string; stale?: boolean }>;
-      issues: Array<{ code: string }>;
+      issues: Array<{ code: string; severity: string }>;
+      suggestedActions: Array<{ code: string; autoFixable: boolean }>;
     };
-    expect(report.ok).toBe(true);
+    expect(report.ok).toBe(false);
     expect(report.cliVersion).toBe("2.7.0");
     expect(report.ports).toEqual([
       expect.objectContaining({
@@ -266,15 +271,33 @@ describe("CLI version & daemon subcommands", () => {
       ]),
     );
     expect(report.issues.map((i) => i.code)).toContain("ZOMBIE_STARTING_FILE");
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "NO_CONNECTED_BROWSER",
+          severity: "error",
+        }),
+      ]),
+    );
+    expect(report.suggestedActions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ZOMBIE_STARTING_FILE",
+          autoFixable: true,
+        }),
+      ]),
+    );
 
     const doctorTextRes = await executeCli(
       ["doctor", "--port", String(port)],
       deps,
     );
-    expect(doctorTextRes.exitCode).toBe(0);
-    expect(doctorTextRes.stdout).toContain("Browser MCP Doctor");
-    expect(doctorTextRes.stdout).toContain("our-daemon");
-    expect(doctorTextRes.stdout).toContain("ZOMBIE_STARTING_FILE");
+    expect(doctorTextRes.exitCode).toBe(1);
+    const doctorTextOut = doctorTextRes.stdout || doctorTextRes.stderr;
+    expect(doctorTextOut).toContain("Browser MCP Doctor");
+    expect(doctorTextOut).toContain("our-daemon");
+    expect(doctorTextOut).toContain("ZOMBIE_STARTING_FILE");
+    expect(doctorTextOut).toContain("Suggested actions:");
 
     const doctorStrictRes = await executeCli(
       ["doctor", "--port", String(port), "--strict", "--json"],
@@ -402,16 +425,95 @@ describe("CLI version & daemon subcommands", () => {
         home,
         version: "2.7.0",
       });
-      expect(doctorRes.exitCode).toBe(0);
-      expect(doctorRes.stdout).toContain(
+      // Missing extension capabilities is a blocking error
+      expect(doctorRes.exitCode).toBe(1);
+      const doctorOut = doctorRes.stdout || doctorRes.stderr;
+      expect(doctorOut).toContain(
         "Default instance: ★ instance-offline1 (Home Chrome) [offline -> fallback instance-work02 (Work Chrome)]",
       );
-      expect(doctorRes.stdout).toContain("DEFAULT_INSTANCE_OFFLINE");
-      expect(doctorRes.stdout).toContain("EXTENSION_CAPABILITY_MISSING");
+      expect(doctorOut).toContain("DEFAULT_INSTANCE_OFFLINE");
+      expect(doctorOut).toContain("EXTENSION_CAPABILITY_MISSING");
     } finally {
       server.closeAllConnections();
       server.close();
     }
+  });
+
+  it("supports runDoctor({ fix: true }) to clean zombie locks and protect sandbox-isolated host daemons", async () => {
+    const zombieStarting = path.join(home, `daemon-${port}.starting.json`);
+    const zombieLock = path.join(home, `daemon-${port}.start.lock`);
+    writeFileSync(
+      zombieStarting,
+      JSON.stringify({ version: "2.5.0", pid: 999_999_991, at: Date.now() }),
+    );
+    writeFileSync(
+      zombieLock,
+      JSON.stringify({ version: "2.5.0", pid: 999_999_992, at: Date.now() }),
+    );
+
+    const fixed = await runDoctor({
+      home,
+      port,
+      currentVersion: "2.7.2",
+      fix: true,
+    });
+    expect(existsSync(zombieStarting)).toBe(false);
+    expect(existsSync(zombieLock)).toBe(false);
+    expect(fixed.fixesApplied).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ZOMBIE_STARTING_FILE",
+          action: "remove-stale-file",
+          ok: true,
+        }),
+      ]),
+    );
+    expect(formatDoctorReport(fixed)).toContain("Fixes applied:");
+
+    // Simulate sandbox isolation: live host PID in daemon-<port>.json, but port is unreachable
+    const liveInfoFile = daemonInfoPath(home, port);
+    writeDaemonInfo(liveInfoFile, {
+      port,
+      pid: process.pid,
+      version: "2.7.2",
+      token: "host-tok",
+    });
+    writeFileSync(
+      zombieLock,
+      JSON.stringify({ version: "2.5.0", pid: 999_999_992, at: Date.now() }),
+    );
+    let restartCalled = false;
+    const sandboxReport = await runDoctor({
+      home,
+      port,
+      currentVersion: "2.7.2",
+      fix: true,
+      restartDaemon: async () => {
+        restartCalled = true;
+        return { ok: true };
+      },
+    });
+    expect(sandboxReport.ok).toBe(false);
+    expect(sandboxReport.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "SANDBOX_LOOPBACK_ISOLATED",
+          severity: "error",
+        }),
+      ]),
+    );
+    expect(restartCalled).toBe(false);
+    expect(existsSync(liveInfoFile)).toBe(true);
+    rmSync(liveInfoFile, { force: true });
+    expect(sandboxReport.fixesApplied).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "SANDBOX_LOOPBACK_ISOLATED",
+          action: "skip-sandbox",
+          ok: false,
+        }),
+      ]),
+    );
   });
 });
 
@@ -511,6 +613,7 @@ describe("Root bump-version & install-cli scripts", () => {
           env?: NodeJS.ProcessEnv;
           platform?: string;
           checkRunningDaemons?: boolean;
+          runRestart?: (cliPath: string) => void;
         },
       ) => {
         binDir: string;
@@ -522,23 +625,71 @@ describe("Root bump-version & install-cli scripts", () => {
     };
 
     const binDir = path.join(tmpRoot, "bin");
+    const shadowDir = path.join(tmpRoot, "shadow-bin");
     const fakeHome = path.join(tmpRoot, "home");
     mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(shadowDir, { recursive: true });
+    writeFileSync(
+      path.join(shadowDir, "browsermcp"),
+      "#!/usr/bin/env node\nconsole.log('old');\n",
+    );
     writeFileSync(
       path.join(fakeHome, "daemon.json"),
-      JSON.stringify({ port: 19999, pid: process.pid, version: "2.6.0" }),
+      JSON.stringify({ port: 19999, pid: process.pid, version: "2.5.0" }),
     );
-    const res = mod.installCli(["--bin-dir", binDir], {
+    const restartedPaths: string[] = [];
+    const res = mod.installCli(["--bin-dir", binDir, "--restart"], {
       rootDir: tmpRoot,
-      env: { PATH: `${binDir}:/usr/bin`, BROWSER_MCP_HOME: fakeHome },
+      env: {
+        PATH: `${shadowDir}:${binDir}:/usr/bin`,
+        BROWSER_MCP_HOME: fakeHome,
+      },
       platform: "linux",
       checkRunningDaemons: true,
-    });
+      runRestart: (cliPath: string) => {
+        restartedPaths.push(cliPath);
+      },
+    }) as {
+      binDir: string;
+      links: Array<{ name: string; dest: string; target: string }>;
+      inPath: boolean;
+      version?: string;
+      shadowedBinaries: Array<{
+        name: string;
+        path: string;
+        precedesTarget: boolean;
+      }>;
+      runningDaemons: Array<{ port: number; pid: number; version?: string }>;
+      versionMismatches: Array<{ port: number; pid: number; version?: string }>;
+      restarted: boolean;
+    };
 
     expect(res.inPath).toBe(true);
     expect(res.version).toBe("2.6.0");
+    expect(res.restarted).toBe(true);
+    expect(restartedPaths).toEqual([
+      path.join(tmpRoot, "packages/mcp/dist/cli.js"),
+    ]);
+    expect(res.shadowedBinaries).toEqual([
+      expect.objectContaining({
+        name: "browsermcp",
+        path: path.join(shadowDir, "browsermcp"),
+        precedesTarget: true,
+      }),
+    ]);
+    expect(res.versionMismatches).toEqual([
+      expect.objectContaining({
+        port: 19999,
+        pid: process.pid,
+        version: "2.5.0",
+      }),
+    ]);
     expect(res.runningDaemons).toEqual([
-      { port: 19999, pid: process.pid, version: "2.6.0" },
+      expect.objectContaining({
+        port: 19999,
+        pid: process.pid,
+        version: "2.5.0",
+      }),
     ]);
     expect(res.links.map((l) => l.name)).toEqual([
       "browsermcp",

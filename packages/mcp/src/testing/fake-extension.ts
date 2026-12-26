@@ -19,6 +19,7 @@ import WebSocket from "ws";
 
 import {
   BG_PROTECT_CAPABILITY,
+  CANCEL_CAPABILITY,
   CHROME_WEB_STORE_EXTENSION_ID,
   type CleanupPolicy,
   DEFAULT_CLEANUP_ACTION,
@@ -29,6 +30,8 @@ import {
   type DefaultInstanceSyncMessage,
   type DiagnosticEvent,
   type ExposedTab,
+  type ExposedTabGroup,
+  type ExposedWindow,
   type ExtensionDiagnostics,
   type ExtensionEvent,
   type ExtensionMessage,
@@ -37,13 +40,17 @@ import {
   NATIVE_CAPTURE_CAPABILITY,
   type NativeCaptureVisibleTabParams,
   type NativeCaptureVisibleTabResult,
+  type NativeTabGroupInfo,
+  type NativeWindowInfo,
   PAIRING_KEY_ALGORITHM,
   RELAY_PROTOCOL_VERSION,
   type RelayCapability,
   type RelayPongMessage,
   RelayPaths,
+  STRUCTURED_ERRORS_CAPABILITY,
   type SessionGroupInfo,
   type TabOrigin,
+  WINDOW_OPS_CAPABILITY,
   createPairingNonce,
   pairingCode,
   pairingCommitment,
@@ -271,6 +278,37 @@ export class FakeExtension {
   readonly defaultInstanceSyncs: DefaultInstanceSyncMessage[] = [];
   /** Diagnostic ring-buffer events exposed by `getDiagnostics` */
   readonly diagnosticEvents: DiagnosticEvent[] = [];
+  /** Request IDs cancelled via daemon `{ type: "cancel", id }` frames */
+  readonly cancelledRequestIds: number[] = [];
+  /** Fake window metadata keyed by windowId */
+  readonly windows = new Map<
+    number,
+    {
+      windowId: number;
+      focused: boolean;
+      state: "normal" | "minimized" | "maximized" | "fullscreen";
+      incognito: boolean;
+      aiOwned: boolean;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+    }
+  >();
+  /** Fake tab groups keyed by groupId */
+  readonly groups = new Map<
+    number,
+    {
+      groupId: number;
+      windowId: number;
+      title: string;
+      color: string;
+      collapsed: boolean;
+      sessionId?: string;
+    }
+  >();
+  private nextWindowId = 2;
+  private nextGroupId = 1;
   private instanceId: string | undefined;
   private browserId: string | undefined;
   private readonly swStartedAt = Date.now();
@@ -323,6 +361,14 @@ export class FakeExtension {
     extension.ws = ws;
     extension.port = options.port;
     extension.windowId = options.windowId ?? 1;
+    extension.nextWindowId = extension.windowId + 1;
+    extension.windows.set(extension.windowId, {
+      windowId: extension.windowId,
+      focused: true,
+      state: "normal",
+      incognito: false,
+      aiOwned: false,
+    });
     extension.label = options.label;
     extension.cleanupPolicy = options.cleanupPolicy;
     extension.instanceId = options.instanceId;
@@ -383,6 +429,9 @@ export class FakeExtension {
         DIAGNOSTICS_CAPABILITY,
         BG_PROTECT_CAPABILITY,
         DEFAULT_INSTANCE_CAPABILITY,
+        WINDOW_OPS_CAPABILITY,
+        CANCEL_CAPABILITY,
+        STRUCTURED_ERRORS_CAPABILITY,
       ],
       challenge: extension.challenge,
       // Like the real extension, no label or focus in `hello`: they come in the first `state` after `welcome`
@@ -573,8 +622,36 @@ export class FakeExtension {
               ...(tab.origin ? { origin: tab.origin } : {}),
               attached: !!tab.sessionId,
             }));
+    const windows: ExposedWindow[] =
+      this.pairing === "pending"
+        ? []
+        : [...this.windows.values()].map((win) => ({
+            windowId: win.windowId,
+            focused: win.focused,
+            state: win.state,
+            incognito: win.incognito,
+            tabCount: tabs.filter((tab) => tab.windowId === win.windowId)
+              .length,
+            aiOwned: win.aiOwned,
+            ...(win.left !== undefined ? { left: win.left } : {}),
+            ...(win.top !== undefined ? { top: win.top } : {}),
+            ...(win.width !== undefined ? { width: win.width } : {}),
+            ...(win.height !== undefined ? { height: win.height } : {}),
+          }));
+    const groups: ExposedTabGroup[] =
+      this.pairing === "pending"
+        ? []
+        : [...this.groups.values()].map((grp) => ({
+            ...grp,
+            tabCount: tabs.filter(
+              (tab) =>
+                tab.windowId === grp.windowId &&
+                tab.sessionId === grp.sessionId,
+            ).length,
+          }));
     return {
       tabs,
+      ...(this.pairing === "paired" ? { windows, groups } : {}),
       paused: this.paused,
       pairing: this.pairing,
       ...(this.pairing === "paired" && this.label ? { label: this.label } : {}),
@@ -637,6 +714,10 @@ export class FakeExtension {
       this.defaultInstanceSyncs.push(message);
       const { type: _type, ...state } = message;
       this.defaultInstance = state;
+      return;
+    }
+    if (message.type === "cancel") {
+      this.cancelledRequestIds.push(message.id);
       return;
     }
     if (message.type !== "request") {
@@ -706,15 +787,30 @@ export class FakeExtension {
         return await next;
       }
       case "createTab": {
+        let targetWindowId = request.params.windowId ?? this.windowId;
+        if (request.params.newWindow) {
+          targetWindowId = this.nextWindowId++;
+          this.windows.set(targetWindowId, {
+            windowId: targetWindowId,
+            focused: false,
+            state: "normal",
+            incognito: false,
+            aiOwned: true,
+          });
+        }
         const { targetId } = await this.chromium.send<{ targetId: string }>(
           "Target.createTarget",
-          { url: request.params.url ?? "about:blank", background: true },
+          {
+            url: request.params.url ?? "about:blank",
+            background: request.params.active !== true,
+          },
         );
         const tab = await this.tabForTarget(targetId);
+        tab.windowId = targetWindowId;
         tab.groupSessionId = request.params.session.id;
         tab.origin = "ai";
         this.sendState();
-        return { tabId: tab.tabId };
+        return { tabId: tab.tabId, windowId: targetWindowId };
       }
       case "closeTab":
         await this.chromium.send("Target.closeTarget", {
@@ -831,6 +927,204 @@ export class FakeExtension {
           fallbackReason: "tab-not-active",
           message: "Headless FakeExtension tab is not an active visible tab",
         } satisfies NativeCaptureVisibleTabResult;
+      }
+      case "nativeListWindows": {
+        const windows: NativeWindowInfo[] = [...this.windows.values()].map(
+          (win) => {
+            const winTabs = [...this.tabs.values()].filter(
+              (tab) => tab.windowId === win.windowId,
+            );
+            return {
+              windowId: win.windowId,
+              focused: win.focused,
+              state: win.state,
+              incognito: win.incognito,
+              tabCount: winTabs.length,
+              aiOwned: win.aiOwned,
+              ...(win.left !== undefined ? { left: win.left } : {}),
+              ...(win.top !== undefined ? { top: win.top } : {}),
+              ...(win.width !== undefined ? { width: win.width } : {}),
+              ...(win.height !== undefined ? { height: win.height } : {}),
+              ...(request.params.populateTabs
+                ? { tabIds: winTabs.map((t) => t.tabId) }
+                : {}),
+            };
+          },
+        );
+        return { windows };
+      }
+      case "nativeCreateWindow": {
+        const windowId = this.nextWindowId++;
+        const win = {
+          windowId,
+          focused: request.params.focused ?? false,
+          state: request.params.state ?? "normal",
+          incognito: request.params.incognito ?? false,
+          aiOwned: true,
+          ...(request.params.left !== undefined
+            ? { left: request.params.left }
+            : {}),
+          ...(request.params.top !== undefined
+            ? { top: request.params.top }
+            : {}),
+          ...(request.params.width !== undefined
+            ? { width: request.params.width }
+            : {}),
+          ...(request.params.height !== undefined
+            ? { height: request.params.height }
+            : {}),
+        };
+        this.windows.set(windowId, win);
+        const { targetId } = await this.chromium.send<{ targetId: string }>(
+          "Target.createTarget",
+          {
+            url: request.params.url ?? "about:blank",
+            background: !win.focused,
+          },
+        );
+        const tab = await this.tabForTarget(targetId);
+        tab.windowId = windowId;
+        tab.origin = "ai";
+        if (request.params.sessionId) {
+          tab.groupSessionId = request.params.sessionId;
+          const groupId = this.nextGroupId++;
+          this.groups.set(groupId, {
+            groupId,
+            windowId,
+            title: request.params.groupTitle ?? request.params.sessionId,
+            color: request.params.groupColor ?? "blue",
+            collapsed: false,
+            sessionId: request.params.sessionId,
+          });
+        }
+        this.sendState();
+        return {
+          window: {
+            ...win,
+            tabCount: 1,
+            activeTabId: tab.tabId,
+            tabIds: [tab.tabId],
+          } satisfies NativeWindowInfo,
+          tab: {
+            id: tab.tabId,
+            windowId,
+            url: tab.url,
+            title: tab.title,
+            active: true,
+            status: "complete",
+            groupId: -1,
+            origin: "ai",
+            ...(tab.groupSessionId ? { sessionId: tab.groupSessionId } : {}),
+          },
+        };
+      }
+      case "nativeCloseWindow": {
+        const win = this.windows.get(request.params.windowId);
+        if (!win) {
+          throw new Error(`No window with id: ${request.params.windowId}`);
+        }
+        const winTabs = [...this.tabs.values()].filter(
+          (t) => t.windowId === win.windowId,
+        );
+        const forceAiOnly = request.params.forceAiOnly ?? true;
+        if (forceAiOnly && winTabs.some((t) => t.origin !== "ai")) {
+          throw new Error(
+            `Window ${win.windowId} contains user-owned tabs and cannot be closed`,
+          );
+        }
+        const closedTabIds: number[] = [];
+        for (const tab of winTabs) {
+          if (tab.sessionId) {
+            await this.detachTab(tab);
+          }
+          await this.chromium.send("Target.closeTarget", {
+            targetId: tab.targetId,
+          });
+          closedTabIds.push(tab.tabId);
+        }
+        this.windows.delete(win.windowId);
+        for (const [gid, grp] of this.groups) {
+          if (grp.windowId === win.windowId) {
+            this.groups.delete(gid);
+          }
+        }
+        this.sendState();
+        return { closed: true, closedTabIds };
+      }
+      case "nativeUpdateWindow": {
+        const win = this.windows.get(request.params.windowId);
+        if (!win) {
+          throw new Error(`No window with id: ${request.params.windowId}`);
+        }
+        if (request.params.focused !== undefined) {
+          if (request.params.focused) {
+            for (const other of this.windows.values()) {
+              other.focused = false;
+            }
+          }
+          win.focused = request.params.focused;
+        }
+        if (request.params.state !== undefined) {
+          win.state = request.params.state;
+        }
+        if (request.params.left !== undefined) win.left = request.params.left;
+        if (request.params.top !== undefined) win.top = request.params.top;
+        if (request.params.width !== undefined)
+          win.width = request.params.width;
+        if (request.params.height !== undefined)
+          win.height = request.params.height;
+        this.sendState();
+        const winTabs = [...this.tabs.values()].filter(
+          (t) => t.windowId === win.windowId,
+        );
+        return {
+          window: {
+            ...win,
+            tabCount: winTabs.length,
+            tabIds: winTabs.map((t) => t.tabId),
+          } satisfies NativeWindowInfo,
+        };
+      }
+      case "nativeListGroups": {
+        const groups: NativeTabGroupInfo[] = [...this.groups.values()]
+          .filter(
+            (grp) =>
+              (request.params.windowId === undefined ||
+                grp.windowId === request.params.windowId) &&
+              (request.params.sessionId === undefined ||
+                grp.sessionId === request.params.sessionId),
+          )
+          .map((grp) => {
+            const tabIds = [...this.tabs.values()]
+              .filter(
+                (t) =>
+                  t.windowId === grp.windowId &&
+                  t.groupSessionId === grp.sessionId,
+              )
+              .map((t) => t.tabId);
+            return { ...grp, tabCount: tabIds.length, tabIds };
+          });
+        return { groups };
+      }
+      case "nativeUpdateGroup": {
+        const grp = this.groups.get(request.params.groupId);
+        if (!grp) {
+          throw new Error(`No group with id: ${request.params.groupId}`);
+        }
+        if (request.params.title !== undefined)
+          grp.title = request.params.title;
+        if (request.params.color !== undefined)
+          grp.color = request.params.color;
+        if (request.params.collapsed !== undefined)
+          grp.collapsed = request.params.collapsed;
+        this.sendState();
+        const tabIds = [...this.tabs.values()]
+          .filter(
+            (t) =>
+              t.windowId === grp.windowId && t.groupSessionId === grp.sessionId,
+          )
+          .map((t) => t.tabId);
+        return { group: { ...grp, tabCount: tabIds.length, tabIds } };
       }
     }
   }

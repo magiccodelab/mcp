@@ -41,6 +41,11 @@ type FakeWindow = {
   type: "normal" | "popup";
   incognito: boolean;
   state: "normal" | "minimized" | "maximized" | "fullscreen";
+  focused?: boolean;
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
 };
 
 type FakeGroup = {
@@ -48,6 +53,7 @@ type FakeGroup = {
   windowId: number;
   title?: string;
   color?: string;
+  collapsed?: boolean;
 };
 
 /**
@@ -82,6 +88,13 @@ export function installFakeChrome() {
   };
   const tabGroupsOnRemoved =
     fakeEvent<(group: Browser.tabGroups.TabGroup) => void>();
+  const tabGroupsOnUpdated =
+    fakeEvent<(group: Browser.tabGroups.TabGroup) => void>();
+  const tabGroupsOnCreated =
+    fakeEvent<(group: Browser.tabGroups.TabGroup) => void>();
+  const windowsOnCreated =
+    fakeEvent<(window: Browser.windows.Window) => void>();
+  const windowsOnRemoved = fakeEvent<(windowId: number) => void>();
 
   async function setGroup(tabId: number, groupId: number) {
     const tab = tabs.get(tabId)!;
@@ -177,9 +190,18 @@ export function installFakeChrome() {
         )
         .map((group) => ({ ...group })),
     update: async (groupId: number, update: Partial<FakeGroup>) => {
-      Object.assign(groups.get(groupId)!, update);
-      return groups.get(groupId);
+      const group = groups.get(groupId);
+      if (!group) {
+        throw new Error(`No group with id: ${groupId}.`);
+      }
+      Object.assign(group, update);
+      await tabGroupsOnUpdated.trigger({
+        ...group,
+      } as unknown as Browser.tabGroups.TabGroup);
+      return { ...group };
     },
+    onCreated: tabGroupsOnCreated,
+    onUpdated: tabGroupsOnUpdated,
     onRemoved: tabGroupsOnRemoved,
   });
   Object.assign(fakeBrowser.tabs, {
@@ -302,35 +324,74 @@ export function installFakeChrome() {
     ),
   });
   Object.assign(fakeBrowser.windows, {
+    onCreated: windowsOnCreated,
+    onRemoved: windowsOnRemoved,
     get: async (windowId: number) => windows.get(windowId),
     getAll: async () => [...windows.values()],
     getLastFocused: async () => windows.get(1),
     update: async (windowId: number, update?: Partial<FakeWindow>) => {
       const win = windows.get(windowId);
-      if (win && update) {
+      if (!win) {
+        throw new Error(`No window with id: ${windowId}.`);
+      }
+      if (update) {
         Object.assign(win, update);
       }
-      return win;
+      return { ...win };
+    },
+    remove: async (windowId: number) => {
+      if (!windows.delete(windowId)) {
+        throw new Error(`No window with id: ${windowId}.`);
+      }
+      for (const tab of Array.from(tabs.values())) {
+        if (tab.windowId === windowId) {
+          tabs.delete(tab.id);
+          await fakeBrowser.tabs.onRemoved.trigger(tab.id, {
+            windowId,
+            isWindowClosing: true,
+          });
+        }
+      }
+      await windowsOnRemoved.trigger(windowId);
     },
     create: async ({
       tabId,
       url,
+      focused,
       state,
       type,
+      incognito,
+      left,
+      top,
+      width,
+      height,
     }: {
       tabId?: number;
       url?: string | string[];
       focused?: boolean;
       state?: FakeWindow["state"];
       type?: "normal" | "popup";
+      incognito?: boolean;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
     }) => {
       const window: FakeWindow = {
         id: nextWindowId++,
         type: type ?? "normal",
-        incognito: false,
+        incognito: incognito ?? false,
         state: state ?? "normal",
+        focused: focused ?? false,
+        ...(left !== undefined && { left }),
+        ...(top !== undefined && { top }),
+        ...(width !== undefined && { width }),
+        ...(height !== undefined && { height }),
       };
       windows.set(window.id, window);
+      await windowsOnCreated.trigger({
+        ...window,
+      } as unknown as Browser.windows.Window);
       if (tabId !== undefined) {
         tabs.get(tabId)!.windowId = window.id;
         return { ...window, tabs: [toTab(tabs.get(tabId)!)] };

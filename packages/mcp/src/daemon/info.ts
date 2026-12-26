@@ -26,7 +26,8 @@ const TRANSIENT_HTTP_CODES = new Set([
   "UND_ERR_SOCKET",
 ]);
 
-const STARTING_FILE_PATTERN = /^daemon(?:-\d+)?\.starting\.json$/;
+const STARTING_FILE_PATTERN =
+  /^daemon(?:-\d+)?\.(?:starting\.json|start\.lock)$/;
 
 export function readDaemonInfo(file: string): DaemonInfo | null {
   try {
@@ -108,7 +109,64 @@ export function cleanupStaleStartingFiles(
   return removed;
 }
 
-/** Whether a fetch error is a transient loopback socket failure (`ECONNRESET` / `ECONNREFUSED`) worth briefly retrying */
+/** Whether a local fetch error indicates OS/sandbox network restriction (`EPERM`/`EACCES`/`ENETUNREACH`) */
+export function isNetworkBlockedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const blocked = new Set(["EPERM", "EACCES", "ENETUNREACH", "EHOSTUNREACH"]);
+  const err = error as { code?: unknown; cause?: unknown };
+  if (typeof err.code === "string" && blocked.has(err.code)) {
+    return true;
+  }
+  if (err.cause && typeof err.cause === "object") {
+    const causeCode = (err.cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && blocked.has(causeCode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Probes `/browsermcp/status` and reports whether local loopback networking itself appears blocked */
+export async function probeLoopbackStatus(
+  port: number,
+  timeoutMs = 1000,
+): Promise<{ status: RelayStatus | null; networkBlocked: boolean }> {
+  let networkBlocked = false;
+  const maxAttempts = 2;
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    try {
+      const response = await fetch(
+        `http://${RELAY_HOST}:${port}${RelayPaths.status}`,
+        { signal: AbortSignal.timeout(remaining) },
+      );
+      if (!response.ok) {
+        return { status: null, networkBlocked: false };
+      }
+      const status = (await response.json()) as RelayStatus;
+      return {
+        status: status.product === RELAY_PRODUCT ? status : null,
+        networkBlocked: false,
+      };
+    } catch (error) {
+      if (isNetworkBlockedError(error)) {
+        networkBlocked = true;
+        break;
+      }
+      if (attempt + 1 >= maxAttempts || !isTransientLocalHttpError(error)) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+  }
+  return { status: null, networkBlocked };
+}
 export function isTransientLocalHttpError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
     return false;

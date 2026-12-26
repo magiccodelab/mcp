@@ -10,6 +10,8 @@ import {
   CHROME_WEB_STORE_EXTENSION_ID,
   DIAGNOSTICS_CAPABILITY,
   NATIVE_TAB_OPS_CAPABILITY,
+  STRUCTURED_ERRORS_CAPABILITY,
+  WINDOW_OPS_CAPABILITY,
   type DaemonMessage,
   type ExtensionDiagnostics,
   type ExtensionMessage,
@@ -67,6 +69,40 @@ function connectMockExtension(
   }> = [];
 
   let nextChromeTabId = 200;
+  let nextWindowId = 2;
+  const windows = new Map<
+    number,
+    {
+      windowId: number;
+      focused: boolean;
+      state: "normal" | "minimized" | "maximized" | "fullscreen";
+      incognito: boolean;
+      aiOwned: boolean;
+      width?: number;
+    }
+  >([
+    [
+      1,
+      {
+        windowId: 1,
+        focused: true,
+        state: "normal",
+        incognito: false,
+        aiOwned: false,
+      },
+    ],
+  ]);
+  const groups = new Map<
+    number,
+    {
+      groupId: number;
+      windowId: number;
+      title: string;
+      color: string;
+      collapsed: boolean;
+      sessionId?: string;
+    }
+  >();
   const tabs = new Map<
     number,
     Omit<NativeTabInfo, "origin"> & { origin?: "ai" | "user" }
@@ -165,6 +201,8 @@ function connectMockExtension(
           "sessionCleanup",
           NATIVE_TAB_OPS_CAPABILITY,
           DIAGNOSTICS_CAPABILITY,
+          WINDOW_OPS_CAPABILITY,
+          STRUCTURED_ERRORS_CAPABILITY,
         ],
         challenge: Buffer.alloc(32, 7).toString("base64"),
         state: { tabs: [], paused: false, pairing: "pending" },
@@ -198,11 +236,138 @@ function connectMockExtension(
 
       const respond = (result: unknown) =>
         send({ type: "response", id: msg.id, result });
-      const fail = (error: string) =>
-        send({ type: "response", id: msg.id, error });
+      const fail = (
+        error: string,
+        extra?: { errorCode?: string; retryable?: boolean },
+      ) => send({ type: "response", id: msg.id, error, ...extra });
 
       try {
         switch (msg.method) {
+          case "nativeListWindows": {
+            respond({
+              windows: [...windows.values()].map((w) => ({
+                ...w,
+                tabCount: [...tabs.values()].filter(
+                  (t) => t.windowId === w.windowId,
+                ).length,
+              })),
+            });
+            return;
+          }
+          case "nativeCreateWindow": {
+            const windowId = nextWindowId++;
+            const win = {
+              windowId,
+              focused: msg.params.focused ?? false,
+              state: msg.params.state ?? "normal",
+              incognito: msg.params.incognito ?? false,
+              aiOwned: true,
+            };
+            windows.set(windowId, win);
+            const tabId = nextChromeTabId++;
+            const tab: NativeTabInfo = {
+              id: tabId,
+              windowId,
+              url: msg.params.url ?? "about:blank",
+              title: `Win ${windowId}`,
+              active: true,
+              status: "complete",
+              groupId: 10,
+              origin: "ai",
+              ...(msg.params.sessionId
+                ? { sessionId: msg.params.sessionId }
+                : {}),
+            };
+            tabs.set(tabId, tab);
+            if (msg.params.sessionId) {
+              groups.set(10, {
+                groupId: 10,
+                windowId,
+                title: msg.params.groupTitle ?? msg.params.sessionId,
+                color: msg.params.groupColor ?? "blue",
+                collapsed: false,
+                sessionId: msg.params.sessionId,
+              });
+            }
+            respond({
+              window: { ...win, tabCount: 1, activeTabId: tabId },
+              tab,
+            });
+            pushStateLater();
+            return;
+          }
+          case "nativeUpdateWindow": {
+            const win = windows.get(msg.params.windowId);
+            if (!win) {
+              return fail(`Window ${msg.params.windowId} not found`, {
+                errorCode: "WINDOW_NOT_FOUND",
+              });
+            }
+            if (msg.params.focused !== undefined)
+              win.focused = msg.params.focused;
+            if (msg.params.width !== undefined) win.width = msg.params.width;
+            respond({
+              window: {
+                ...win,
+                tabCount: [...tabs.values()].filter(
+                  (t) => t.windowId === win.windowId,
+                ).length,
+              },
+            });
+            return;
+          }
+          case "nativeCloseWindow": {
+            const win = windows.get(msg.params.windowId);
+            if (!win) {
+              return fail(`Window ${msg.params.windowId} not found`, {
+                errorCode: "WINDOW_NOT_FOUND",
+              });
+            }
+            const winTabs = [...tabs.values()].filter(
+              (t) => t.windowId === win.windowId,
+            );
+            if (
+              (msg.params.forceAiOnly ?? true) &&
+              winTabs.some((t) => t.origin !== "ai")
+            ) {
+              return fail(`Window ${win.windowId} contains user-owned tabs`, {
+                errorCode: "USER_WINDOW_PROTECTED",
+              });
+            }
+            const closedTabIds = winTabs.map((t) => t.id);
+            for (const id of closedTabIds) tabs.delete(id);
+            windows.delete(win.windowId);
+            respond({ closed: true, closedTabIds });
+            pushStateLater();
+            return;
+          }
+          case "nativeListGroups": {
+            respond({
+              groups: [...groups.values()].map((g) => ({
+                ...g,
+                tabIds: [...tabs.values()]
+                  .filter(
+                    (t) =>
+                      t.windowId === g.windowId && t.sessionId === g.sessionId,
+                  )
+                  .map((t) => t.id),
+              })),
+            });
+            return;
+          }
+          case "nativeUpdateGroup": {
+            const g = groups.get(msg.params.groupId);
+            if (!g) {
+              return fail(`Group ${msg.params.groupId} not found`, {
+                errorCode: "GROUP_NOT_FOUND",
+              });
+            }
+            if (msg.params.title !== undefined) g.title = msg.params.title;
+            if (msg.params.collapsed !== undefined)
+              g.collapsed = msg.params.collapsed;
+            respond({ group: { ...g, tabIds: [] } });
+            return;
+          }
           case "nativeListTabs": {
             const sid = msg.params.sessionId;
             const list = [...tabs.values()].filter(
@@ -1485,5 +1650,107 @@ describe("Open API v1 & native zero-debugger channel", () => {
     expect(waitPath?.responses).toHaveProperty("405");
     expect(waitPath?.responses).toHaveProperty("413");
     expect(waitPath?.responses).toHaveProperty("502");
+    expect(spec.paths).toHaveProperty("/api/v1/windows");
+    expect(spec.paths).toHaveProperty("/api/v1/groups");
+  });
+
+  it("exposes /api/v1/windows and /api/v1/groups native endpoints and enforces USER_WINDOW_PROTECTED", async () => {
+    const daemon = await startTestDaemon();
+    const ext = await connectMockExtension({
+      port: daemon.port,
+      initialTabs: [
+        {
+          tabId: 10,
+          url: "https://user.example",
+          title: "User",
+          origin: "user",
+        },
+      ],
+    });
+    extensions.push(ext);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const auth = {
+      Authorization: `Bearer ${daemon.tokenStore.activeInfo.token}`,
+    };
+
+    const listRes = await httpRequest(daemon.port, {
+      path: "/api/v1/windows",
+      headers: auth,
+    });
+    expect(listRes.status).toBe(200);
+    expect(listRes.json).toMatchObject({
+      windows: [expect.objectContaining({ windowId: 1, aiOwned: false })],
+    });
+
+    // Closing user window 1 returns 403 USER_WINDOW_PROTECTED
+    const forbidClose = await httpRequest(daemon.port, {
+      method: "DELETE",
+      path: "/api/v1/windows/1",
+      headers: auth,
+    });
+    expect(forbidClose.status).toBe(403);
+    expect(forbidClose.json).toMatchObject({
+      error: { code: "USER_WINDOW_PROTECTED" },
+    });
+
+    // Create a dedicated unfocused worker window
+    const created = await httpRequest(daemon.port, {
+      method: "POST",
+      path: "/api/v1/windows",
+      headers: auth,
+      body: {
+        url: "https://worker.example",
+        focused: false,
+        sessionId: "api-win-s1",
+        groupTitle: "api-win-s1",
+      },
+    });
+    expect(created.status).toBe(201);
+    const createdBody = created.json as {
+      window: { windowId: number; focused: boolean };
+    };
+    expect(createdBody.window.focused).toBe(false);
+
+    // Update window and list/update groups
+    const patchedWin = await httpRequest(daemon.port, {
+      method: "PATCH",
+      path: `/api/v1/windows/${createdBody.window.windowId}`,
+      headers: auth,
+      body: { width: 1440 },
+    });
+    expect(patchedWin.status).toBe(200);
+    expect(patchedWin.json).toMatchObject({
+      window: { windowId: createdBody.window.windowId, width: 1440 },
+    });
+
+    const groupsRes = await httpRequest(daemon.port, {
+      path: "/api/v1/groups",
+      headers: auth,
+    });
+    expect(groupsRes.status).toBe(200);
+    expect(groupsRes.json).toMatchObject({
+      groups: [expect.objectContaining({ groupId: 10, title: "api-win-s1" })],
+    });
+
+    const patchGroup = await httpRequest(daemon.port, {
+      method: "PATCH",
+      path: "/api/v1/groups/10",
+      headers: auth,
+      body: { collapsed: true },
+    });
+    expect(patchGroup.status).toBe(200);
+    expect(patchGroup.json).toMatchObject({
+      group: { groupId: 10, collapsed: true },
+    });
+
+    // Close AI-only worker window
+    const delWin = await httpRequest(daemon.port, {
+      method: "DELETE",
+      path: `/api/v1/windows/${createdBody.window.windowId}`,
+      headers: auth,
+    });
+    expect(delWin.status).toBe(200);
+    expect(delWin.json).toMatchObject({ ok: true, closed: true });
   });
 });

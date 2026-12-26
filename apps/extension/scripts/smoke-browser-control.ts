@@ -550,37 +550,43 @@ get text #out`,
 
   await section("another extension's iframe on the page", async () => {
     const page = await context.newPage();
-    await page.goto(fixtures.url("/ext-frame"));
-    await page.locator("iframe").waitFor({ state: "attached" });
-    const tabId = await tabIdOf(page.url());
-    const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
-    // The extension removes the other extension's frame, which can block `debugger.attach()`, and attaches
-    expect(!result.isError, result.text);
-    expect(
-      (await page.locator("iframe").count()) === 0,
-      "the other extension's frame should be gone",
-    );
-    await call(alpha, `tab select ${alphaTab}`);
-    await page.close();
+    try {
+      await page.goto(fixtures.url("/ext-frame"));
+      await page.locator("iframe").waitFor({ state: "attached" });
+      const tabId = await tabIdOf(page.url());
+      const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
+      // The extension removes the other extension's frame, which can block `debugger.attach()`, and attaches
+      expect(!result.isError, result.text);
+      expect(
+        (await page.locator("iframe").count()) === 0,
+        "the other extension's frame should be gone",
+      );
+    } finally {
+      await call(alpha, `tab select ${alphaTab}`, false).catch(() => {});
+      await page.close().catch(() => {});
+    }
   });
 
   await section(
     "another extension's iframe in a closed shadow root on the page",
     async () => {
       const page = await context.newPage();
-      await page.goto(fixtures.url("/ext-frame-shadow"));
-      await page.locator("#ext-host").waitFor({ state: "attached" });
-      const tabId = await tabIdOf(page.url());
-      // On-demand `scripting.executeScript` in ISOLATED world has `chrome.dom.openOrClosedShadowRoot`, removing the blocked frame and its empty shadow host without needing a static `<all_urls>` content script
-      const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
-      expect(!result.isError, result.text);
-      // The frame is in a closed shadow root, so only its host shows: it goes with the frame
-      expect(
-        (await page.locator("#ext-host").count()) === 0,
-        "the other extension's shadow host should be gone",
-      );
-      await call(alpha, `tab select ${alphaTab}`);
-      await page.close();
+      try {
+        await page.goto(fixtures.url("/ext-frame-shadow"));
+        await page.locator("#ext-host").waitFor({ state: "attached" });
+        const tabId = await tabIdOf(page.url());
+        // On-demand `scripting.executeScript` in ISOLATED world has `chrome.dom.openOrClosedShadowRoot`, removing the blocked frame and its empty shadow host without needing a static `<all_urls>` content script
+        const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
+        expect(!result.isError, result.text);
+        // The frame is in a closed shadow root, so only its host shows: it goes with the frame
+        expect(
+          (await page.locator("#ext-host").count()) === 0,
+          "the other extension's shadow host should be gone",
+        );
+      } finally {
+        await call(alpha, `tab select ${alphaTab}`, false).catch(() => {});
+        await page.close().catch(() => {});
+      }
     },
   );
 
@@ -588,13 +594,16 @@ get text #out`,
     "another extension's iframe that comes back when removed",
     async () => {
       const page = await context.newPage();
-      await page.goto(fixtures.url("/ext-frame-sticky"));
-      await page.locator("iframe").waitFor({ state: "attached" });
-      const tabId = await tabIdOf(page.url());
-      const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
-      expect(!result.isError, result.text);
-      await call(alpha, `tab select ${alphaTab}`);
-      await page.close();
+      try {
+        await page.goto(fixtures.url("/ext-frame-sticky"));
+        await page.locator("iframe").waitFor({ state: "attached" });
+        const tabId = await tabIdOf(page.url());
+        const result = await call(alpha, `tab select ${tabId}\nsnapshot -i`);
+        expect(!result.isError, result.text);
+      } finally {
+        await call(alpha, `tab select ${alphaTab}`, false).catch(() => {});
+        await page.close().catch(() => {});
+      }
     },
   );
 
@@ -602,27 +611,32 @@ get text #out`,
     "a chrome-extension:// frame the page adds, which makes Chrome refuse commands without detaching",
     async () => {
       const page = await context.newPage();
-      await page.goto(fixtures.url("/ext-frame-invalid"));
-      const tabId = await tabIdOf(page.url());
-      // The frame's URL doesn't load, so Chrome keeps the session but refuses every command: the extension removes the frame, detaches and the daemon attaches again
-      const result = await call(
-        alpha,
-        `tab select ${tabId}\nclick #add\nget title\nfill #name "Jane"\nget value #name`,
-      );
-      log(result.text);
-      expect(!result.isError, result.text);
-      expect(result.text.includes("Invalid frame page"), result.text);
-      expect(result.text.includes("Jane"), result.text);
-      expect(
-        (await page.locator("iframe").count()) === 0,
-        "the chrome-extension://invalid/ frame should be gone",
-      );
-      expect(
-        (await page.locator("#name").inputValue()) === "Jane",
-        "the fill should land",
-      );
-      await call(alpha, `tab select ${alphaTab}`);
-      await page.close();
+      try {
+        await page.goto(fixtures.url("/ext-frame-invalid"));
+        const tabId = await tabIdOf(page.url());
+        // Explicitly run in `debugger` mode to exercise CDP's invalid-frame removal and re-attach recovery (auto mode handles click/fill zero-CDP)
+        const result = await call(
+          alpha,
+          `tab select ${tabId}\nclick #add\nget title\nfill #name "Jane"\nget value #name`,
+          true,
+          { mode: "debugger" },
+        );
+        log(result.text);
+        expect(!result.isError, result.text);
+        expect(result.text.includes("Invalid frame page"), result.text);
+        expect(result.text.includes("Jane"), result.text);
+        expect(
+          (await page.locator("iframe").count()) === 0,
+          "the chrome-extension://invalid/ frame should be gone",
+        );
+        expect(
+          (await page.locator("#name").inputValue()) === "Jane",
+          "the fill should land",
+        );
+      } finally {
+        await call(alpha, `tab select ${alphaTab}`, false).catch(() => {});
+        await page.close().catch(() => {});
+      }
     },
   );
 
@@ -732,7 +746,8 @@ get text #out`,
     "two AI apps, each with its own group in its own color",
     async () => {
       // Ensure both apps have active debugger attachments (auto mode keeps plain goto/get title zero-CDP)
-      await call(alpha, "snapshot -i");
+      const alphaSnap = await call(alpha, "snapshot -i");
+      expect(!alphaSnap.isError, alphaSnap.text);
       const result = await call(
         beta,
         `goto ${fixtures.url("/second")}\nsnapshot -i`,
@@ -956,7 +971,7 @@ get text #out`,
           browsers.text,
         );
 
-        // The second profile closing leaves the first in use, and outputs as with one browser
+        // The second profile closing leaves the first in use, and outputs without multi-browser labels
         await closeSecond();
         const after = await retryCall(
           alpha,
@@ -964,11 +979,193 @@ get text #out`,
           15_000,
           (r) => !r.text.includes(url),
         );
-        expect(!after.text.includes("["), after.text);
+        expect(
+          !after.text.includes(`[${firstLabel}]`) &&
+            !after.text.includes(`[${secondLabel}]`),
+          after.text,
+        );
         const still = await call(alpha, "get url");
         expect(!still.isError, still.text);
       } finally {
         await closeSecond();
+      }
+    },
+  );
+
+  await section(
+    "multi-window concurrency: background windows, parallel sessions, and AI-only window close",
+    async () => {
+      const initialWindows = await inWorker(async () => {
+        const { chrome } = globalThis as unknown as { chrome: Chrome };
+        return (await chrome.windows.getAll({ windowTypes: ["normal"] })).map(
+          (w) => w.id!,
+        );
+      });
+      const winAlpha = await connectClient("smoke-win-a", "Smoke Win A", {
+        home,
+      });
+      const winBeta = await connectClient("smoke-win-b", "Smoke Win B", {
+        home,
+      });
+      const createdWindowIds: number[] = [];
+      try {
+        // Create two dedicated background normal windows in parallel without stealing focus
+        const [resA, resB] = await Promise.all([
+          call(winAlpha, `window new --url ${fixtures.url("/reads")}`),
+          call(winBeta, `window new --url ${fixtures.url("/second")}`),
+        ]);
+        expect(!resA.isError, `winAlpha window new: ${resA.text}`);
+        expect(!resB.isError, `winBeta window new: ${resB.text}`);
+
+        const [tabA, tabB] = await Promise.all([
+          currentTabId(winAlpha, false),
+          currentTabId(winBeta, false),
+        ]);
+        const winMeta = await inWorker(
+          async (ids) => {
+            const { chrome } = globalThis as unknown as { chrome: Chrome };
+            const tabs = await Promise.all(
+              ids.map((id) => chrome.tabs.get(id)),
+            );
+            const wins = await Promise.all(
+              tabs.map((t) => chrome.windows.get(t.windowId)),
+            );
+            return tabs.map((t, i) => ({
+              tabId: t.id!,
+              windowId: t.windowId,
+              groupId: t.groupId,
+              type: wins[i]!.type,
+              state: wins[i]!.state,
+            }));
+          },
+          [tabA, tabB],
+        );
+        const winIdA = winMeta[0]!.windowId;
+        const winIdB = winMeta[1]!.windowId;
+        createdWindowIds.push(winIdA, winIdB);
+
+        expect(
+          !initialWindows.includes(winIdA) &&
+            !initialWindows.includes(winIdB) &&
+            winIdA !== winIdB,
+          `expected two new distinct windows, got ${JSON.stringify(winMeta)} vs initial ${JSON.stringify(initialWindows)}`,
+        );
+        expect(
+          winMeta.every((w) => w.type === "normal" && w.state === "normal"),
+          `windows must be normal (non-minimized): ${JSON.stringify(winMeta)}`,
+        );
+
+        // Window list exposes both created windows
+        const wList = await call(winAlpha, "window list");
+        expect(
+          !wList.isError &&
+            wList.text.includes(String(winIdA)) &&
+            wList.text.includes(String(winIdB)),
+          wList.text,
+        );
+
+        // Parallel operations across both sessions stay isolated in their own windows and groups
+        const [opA, opB] = await Promise.all([
+          call(
+            winAlpha,
+            `get title\ntab new --window ${winIdA} ${fixtures.url("/form")}\nget title`,
+          ),
+          call(
+            winBeta,
+            `get title\ntab new --window ${winIdB} ${fixtures.url("/lazy")}\nget title`,
+          ),
+        ]);
+        expect(
+          !opA.isError &&
+            opA.text.includes("Reads page") &&
+            opA.text.includes("Pizza order"),
+          opA.text,
+        );
+        expect(
+          !opB.isError &&
+            opB.text.includes("Second page") &&
+            opB.text.includes("Lazy list"),
+          opB.text,
+        );
+
+        const [secondTabA, secondTabB] = await Promise.all([
+          currentTabId(winAlpha, false),
+          currentTabId(winBeta, false),
+        ]);
+        const placedWindows = await inWorker(
+          async (ids) => {
+            const { chrome } = globalThis as unknown as { chrome: Chrome };
+            return Promise.all(
+              ids.map(async (id) => (await chrome.tabs.get(id)).windowId),
+            );
+          },
+          [secondTabA, secondTabB],
+        );
+        expect(
+          placedWindows[0] === winIdA && placedWindows[1] === winIdB,
+          `new tabs drifted windows: ${JSON.stringify(placedWindows)} vs [${winIdA}, ${winIdB}]`,
+        );
+
+        // Safe AI-only window close: adding a user tab to winIdA blocks `window close`
+        const userTabInWinA = await inWorker(
+          async ({ windowId, url }) => {
+            const { chrome } = globalThis as unknown as { chrome: Chrome };
+            const created = await chrome.tabs.create({
+              windowId,
+              url,
+              active: false,
+            });
+            return created.id!;
+          },
+          { windowId: winIdA, url: fixtures.url("/popup") },
+        );
+        const blockedClose = await call(winAlpha, `window close ${winIdA}`);
+        expect(
+          blockedClose.isError,
+          `window close must refuse window with user tab: ${blockedClose.text}`,
+        );
+        const userTabSurvived = await inWorker(async (tabId) => {
+          const { chrome } = globalThis as unknown as { chrome: Chrome };
+          return Boolean(await chrome.tabs.get(tabId).catch(() => null));
+        }, userTabInWinA);
+        expect(userTabSurvived, "user tab must survive blocked window close");
+
+        // Removing the user tab makes winIdA pure AI-owned, so `window close` now succeeds
+        await inWorker(async (tabId) => {
+          const { chrome } = globalThis as unknown as { chrome: Chrome };
+          await chrome.tabs.remove(tabId);
+        }, userTabInWinA);
+        const [closedA, closedB] = await Promise.all([
+          call(winAlpha, `window close ${winIdA}`),
+          call(winBeta, `window close ${winIdB}`),
+        ]);
+        expect(!closedA.isError, `close winIdA: ${closedA.text}`);
+        expect(!closedB.isError, `close winIdB: ${closedB.text}`);
+
+        await waitFor("both AI windows closed", async () => {
+          return await inWorker(
+            async (ids) => {
+              const { chrome } = globalThis as unknown as { chrome: Chrome };
+              const remaining = await chrome.windows.getAll({
+                windowTypes: ["normal"],
+              });
+              const remainingIds = new Set(remaining.map((w) => w.id));
+              return ids.every((id) => !remainingIds.has(id));
+            },
+            [winIdA, winIdB],
+          );
+        });
+      } finally {
+        await winAlpha.close().catch(() => {});
+        await winBeta.close().catch(() => {});
+        if (createdWindowIds.length > 0) {
+          await inWorker(async (ids) => {
+            const { chrome } = globalThis as unknown as { chrome: Chrome };
+            for (const id of ids) {
+              await chrome.windows.remove(id).catch(() => {});
+            }
+          }, createdWindowIds).catch(() => {});
+        }
       }
     },
   );
@@ -1174,6 +1371,7 @@ async function call(
   client: Client,
   commands: string,
   tracked = true,
+  extraArgs?: Record<string, unknown>,
 ): Promise<CallResult> {
   const record: { commands: string; text?: string } = { commands };
   if (tracked) {
@@ -1181,7 +1379,7 @@ async function call(
     progress.call = record;
   }
   const result = await client.callTool(
-    { name: "browser", arguments: { commands } },
+    { name: "browser", arguments: { commands, ...extraArgs } },
     undefined,
     { timeout: 90_000 },
   );

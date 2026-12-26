@@ -22,6 +22,41 @@ export const MAX_STITCH_PIXELS = 256_000_000;
 export const MAX_STITCH_BYTES = 256 * 1024 * 1024;
 
 const YIELD_ROW_INTERVAL = 1_024;
+const MAX_CONCURRENT_PNG_OPS = 3;
+
+let pngActiveOps = 0;
+const pngWaiters: Array<() => void> = [];
+
+async function withPngSlot<T>(
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  throwIfAborted(signal);
+  if (pngActiveOps >= MAX_CONCURRENT_PNG_OPS) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = pngWaiters.indexOf(onReady);
+        if (idx !== -1) pngWaiters.splice(idx, 1);
+        reject(new Error("PNG processing aborted"));
+      };
+      const onReady = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      pngWaiters.push(onReady);
+    });
+    throwIfAborted(signal);
+  }
+  pngActiveOps++;
+  try {
+    return await fn();
+  } finally {
+    pngActiveOps--;
+    const next = pngWaiters.shift();
+    if (next) next();
+  }
+}
 
 function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -473,46 +508,99 @@ export async function cropPng(
   rect: CropRect,
   options: CropPngOptions = {},
 ): Promise<Buffer> {
-  throwIfAborted(options.signal);
-  const info = readPngInfo(buf);
-  assertEditablePng(info);
+  return withPngSlot(options.signal, async () => {
+    throwIfAborted(options.signal);
+    const info = readPngInfo(buf);
+    assertEditablePng(info);
 
-  const x = rect.x ?? 0;
-  const y = rect.y ?? 0;
-  const width = rect.width ?? info.width - x;
-  const height = rect.height ?? info.height - y;
+    const x = rect.x ?? 0;
+    const y = rect.y ?? 0;
+    const width = rect.width ?? info.width - x;
+    const height = rect.height ?? info.height - y;
 
-  if (
-    !Number.isInteger(x) ||
-    !Number.isInteger(y) ||
-    !Number.isInteger(width) ||
-    !Number.isInteger(height) ||
-    x < 0 ||
-    y < 0 ||
-    width <= 0 ||
-    height <= 0 ||
-    x + width > info.width ||
-    y + height > info.height
-  ) {
-    throw new RangeError(
-      `Crop rect (${x}, ${y}, ${width}×${height}) is out of bounds for ${info.width}×${info.height} PNG`,
-    );
-  }
+    if (
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      x < 0 ||
+      y < 0 ||
+      width <= 0 ||
+      height <= 0 ||
+      x + width > info.width ||
+      y + height > info.height
+    ) {
+      throw new RangeError(
+        `Crop rect (${x}, ${y}, ${width}×${height}) is out of bounds for ${info.width}×${info.height} PNG`,
+      );
+    }
 
-  if (x === 0 && y === 0 && width === info.width && height === info.height) {
-    return Buffer.from(buf);
-  }
+    if (x === 0 && y === 0 && width === info.width && height === info.height) {
+      return Buffer.from(buf);
+    }
 
-  const inflated = await inflateIdat(buf, info);
-  throwIfAborted(options.signal);
-  const { stride, bytesPerPixel: bpp, bitDepth, colorType } = info;
-  const srcRowBytes = 1 + stride;
+    const inflated = await inflateIdat(buf, info);
+    throwIfAborted(options.signal);
+    const { stride, bytesPerPixel: bpp, bitDepth, colorType } = info;
+    const srcRowBytes = 1 + stride;
 
-  // Fast vertical-only crop path (e.g. trimming top overlap rows on the final tile)
-  if (x === 0 && width === info.width) {
+    // Fast vertical-only crop path (e.g. trimming top overlap rows on the final tile)
+    if (x === 0 && width === info.width) {
+      let prev = new Uint8Array(stride);
+      let curr = new Uint8Array(stride);
+      for (let r = 0; r <= y; r++) {
+        if (r > 0 && r % YIELD_ROW_INTERVAL === 0) {
+          throwIfAborted(options.signal);
+          await yieldEventLoop();
+        }
+        const srcOffset = r * srcRowBytes;
+        unfilterScanline(
+          inflated[srcOffset]!,
+          inflated,
+          srcOffset + 1,
+          prev,
+          curr,
+          0,
+          stride,
+          bpp,
+        );
+        if (r < y) {
+          const tmp = prev;
+          prev = curr;
+          curr = tmp;
+        }
+      }
+
+      if (height > 1) {
+        assertValidFilterBytes(inflated, y + 1, height - 1, srcRowBytes);
+      }
+
+      const outRaw = Buffer.allocUnsafe(height * srcRowBytes);
+      // Emit the cropped first row with None filter (0) so it has no dependency on row y-1
+      outRaw[0] = 0;
+      outRaw.set(curr, 1);
+      if (height > 1) {
+        inflated.copy(
+          outRaw,
+          srcRowBytes,
+          (y + 1) * srcRowBytes,
+          (y + height) * srcRowBytes,
+        );
+      }
+      throwIfAborted(options.signal);
+      return await packPng(width, height, bitDepth, colorType, outRaw, 3);
+    }
+
+    // General horizontal + vertical crop
+    const outStride = width * bpp;
+    const outRowBytes = 1 + outStride;
+    const outRaw = Buffer.allocUnsafe(height * outRowBytes);
+    const xByteStart = x * bpp;
     let prev = new Uint8Array(stride);
     let curr = new Uint8Array(stride);
-    for (let r = 0; r <= y; r++) {
+    const zeroOut = new Uint8Array(outStride);
+
+    for (let r = 0; r < y + height; r++) {
       if (r > 0 && r % YIELD_ROW_INTERVAL === 0) {
         throwIfAborted(options.signal);
         await yieldEventLoop();
@@ -528,77 +616,26 @@ export async function cropPng(
         stride,
         bpp,
       );
-      if (r < y) {
-        const tmp = prev;
-        prev = curr;
-        curr = tmp;
+      if (r >= y) {
+        filterScanline(
+          1, // Sub filter: compact lossless encoding without vertical dependency
+          curr,
+          xByteStart,
+          zeroOut,
+          outRaw,
+          (r - y) * outRowBytes,
+          outStride,
+          bpp,
+        );
       }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
     }
 
-    if (height > 1) {
-      assertValidFilterBytes(inflated, y + 1, height - 1, srcRowBytes);
-    }
-
-    const outRaw = Buffer.allocUnsafe(height * srcRowBytes);
-    // Emit the cropped first row with None filter (0) so it has no dependency on row y-1
-    outRaw[0] = 0;
-    outRaw.set(curr, 1);
-    if (height > 1) {
-      inflated.copy(
-        outRaw,
-        srcRowBytes,
-        (y + 1) * srcRowBytes,
-        (y + height) * srcRowBytes,
-      );
-    }
     throwIfAborted(options.signal);
     return await packPng(width, height, bitDepth, colorType, outRaw, 3);
-  }
-
-  // General horizontal + vertical crop
-  const outStride = width * bpp;
-  const outRowBytes = 1 + outStride;
-  const outRaw = Buffer.allocUnsafe(height * outRowBytes);
-  const xByteStart = x * bpp;
-  let prev = new Uint8Array(stride);
-  let curr = new Uint8Array(stride);
-  const zeroOut = new Uint8Array(outStride);
-
-  for (let r = 0; r < y + height; r++) {
-    if (r > 0 && r % YIELD_ROW_INTERVAL === 0) {
-      throwIfAborted(options.signal);
-      await yieldEventLoop();
-    }
-    const srcOffset = r * srcRowBytes;
-    unfilterScanline(
-      inflated[srcOffset]!,
-      inflated,
-      srcOffset + 1,
-      prev,
-      curr,
-      0,
-      stride,
-      bpp,
-    );
-    if (r >= y) {
-      filterScanline(
-        1, // Sub filter: compact lossless encoding without vertical dependency
-        curr,
-        xByteStart,
-        zeroOut,
-        outRaw,
-        (r - y) * outRowBytes,
-        outStride,
-        bpp,
-      );
-    }
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
-  }
-
-  throwIfAborted(options.signal);
-  return await packPng(width, height, bitDepth, colorType, outRaw, 3);
+  });
 }
 
 /**
@@ -612,103 +649,105 @@ export async function stackPngs(
   tiles: Buffer[],
   options: StackPngOptions = {},
 ): Promise<Buffer> {
-  throwIfAborted(options.signal);
-  if (!tiles.length) {
-    throw new Error("stackPngs requires at least one PNG tile");
-  }
-  const maxPixels = options.maxPixels ?? MAX_STITCH_PIXELS;
-  if (!Number.isFinite(maxPixels) || maxPixels <= 0) {
-    throw new RangeError(`Invalid maxPixels limit: ${maxPixels}`);
-  }
-  const maxBytes = options.maxBytes ?? MAX_STITCH_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
-    throw new RangeError(`Invalid maxBytes limit: ${maxBytes}`);
-  }
+  return withPngSlot(options.signal, async () => {
+    throwIfAborted(options.signal);
+    if (!tiles.length) {
+      throw new Error("stackPngs requires at least one PNG tile");
+    }
+    const maxPixels = options.maxPixels ?? MAX_STITCH_PIXELS;
+    if (!Number.isFinite(maxPixels) || maxPixels <= 0) {
+      throw new RangeError(`Invalid maxPixels limit: ${maxPixels}`);
+    }
+    const maxBytes = options.maxBytes ?? MAX_STITCH_BYTES;
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+      throw new RangeError(`Invalid maxBytes limit: ${maxBytes}`);
+    }
 
-  const infos = tiles.map((tile) => {
-    const info = readPngInfo(tile);
-    assertEditablePng(info);
-    return info;
-  });
+    const infos = tiles.map((tile) => {
+      const info = readPngInfo(tile);
+      assertEditablePng(info);
+      return info;
+    });
 
-  const first = infos[0]!;
-  let totalHeight = 0;
-  for (let i = 0; i < infos.length; i++) {
-    const info = infos[i]!;
-    if (
-      info.width !== first.width ||
-      info.bitDepth !== first.bitDepth ||
-      info.colorType !== first.colorType
-    ) {
+    const first = infos[0]!;
+    let totalHeight = 0;
+    for (let i = 0; i < infos.length; i++) {
+      const info = infos[i]!;
+      if (
+        info.width !== first.width ||
+        info.bitDepth !== first.bitDepth ||
+        info.colorType !== first.colorType
+      ) {
+        throw new Error(
+          `Tile ${i} mismatch: expected ${first.width}px depth=${first.bitDepth} colorType=${first.colorType}, got ${info.width}px depth=${info.bitDepth} colorType=${info.colorType}`,
+        );
+      }
+      totalHeight += info.height;
+    }
+
+    const totalPixels = first.width * totalHeight;
+    if (totalPixels > maxPixels) {
       throw new Error(
-        `Tile ${i} mismatch: expected ${first.width}px depth=${first.bitDepth} colorType=${first.colorType}, got ${info.width}px depth=${info.bitDepth} colorType=${info.colorType}`,
+        `Stitched PNG exceeds safety limit: ${first.width}×${totalHeight} (${totalPixels.toLocaleString("en-US")} px > ${maxPixels.toLocaleString("en-US")} px limit)`,
       );
     }
-    totalHeight += info.height;
-  }
 
-  const totalPixels = first.width * totalHeight;
-  if (totalPixels > maxPixels) {
-    throw new Error(
-      `Stitched PNG exceeds safety limit: ${first.width}×${totalHeight} (${totalPixels.toLocaleString("en-US")} px > ${maxPixels.toLocaleString("en-US")} px limit)`,
-    );
-  }
-
-  const { width, stride, bytesPerPixel: bpp, bitDepth, colorType } = first;
-  const rowBytes = 1 + stride;
-  const totalRawBytes = totalHeight * rowBytes;
-  if (totalRawBytes > maxBytes) {
-    throw new Error(
-      `Stitched PNG exceeds memory limit: ${Math.round(totalRawBytes / (1024 * 1024))} MiB > ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
-    );
-  }
-
-  if (tiles.length === 1) {
-    // Still validate IDAT integrity for single-tile input
-    extractIdat(tiles[0]!);
-    return Buffer.from(tiles[0]!);
-  }
-
-  const outRaw = Buffer.allocUnsafe(totalRawBytes);
-  const zeroRow = new Uint8Array(stride);
-  let outOffset = 0;
-
-  for (let i = 0; i < tiles.length; i++) {
-    throwIfAborted(options.signal);
-    const info = infos[i]!;
-    const inflated = await inflateIdat(tiles[i]!, info);
-    throwIfAborted(options.signal);
-    assertValidFilterBytes(inflated, 0, info.height, rowBytes);
-
-    // Row 0 of each tile was originally filtered against an all-zero previous row.
-    // Reconstructing it and emitting filter 0 (None) breaks cross-tile dependencies
-    // while keeping rows 1..H-1 byte-identical and mathematically exact.
-    outRaw[outOffset] = 0;
-    unfilterScanline(
-      inflated[0]!,
-      inflated,
-      1,
-      zeroRow,
-      outRaw,
-      outOffset + 1,
-      stride,
-      bpp,
-    );
-    outOffset += rowBytes;
-
-    if (info.height > 1) {
-      const restBytes = (info.height - 1) * rowBytes;
-      inflated.copy(outRaw, outOffset, rowBytes, info.height * rowBytes);
-      outOffset += restBytes;
+    const { width, stride, bytesPerPixel: bpp, bitDepth, colorType } = first;
+    const rowBytes = 1 + stride;
+    const totalRawBytes = totalHeight * rowBytes;
+    if (totalRawBytes > maxBytes) {
+      throw new Error(
+        `Stitched PNG exceeds memory limit: ${Math.round(totalRawBytes / (1024 * 1024))} MiB > ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+      );
     }
 
-    if (i + 1 < tiles.length) {
-      await yieldEventLoop();
+    if (tiles.length === 1) {
+      // Still validate IDAT integrity for single-tile input
+      extractIdat(tiles[0]!);
+      return Buffer.from(tiles[0]!);
     }
-  }
 
-  throwIfAborted(options.signal);
-  return await packPng(width, totalHeight, bitDepth, colorType, outRaw, 3);
+    const outRaw = Buffer.allocUnsafe(totalRawBytes);
+    const zeroRow = new Uint8Array(stride);
+    let outOffset = 0;
+
+    for (let i = 0; i < tiles.length; i++) {
+      throwIfAborted(options.signal);
+      const info = infos[i]!;
+      const inflated = await inflateIdat(tiles[i]!, info);
+      throwIfAborted(options.signal);
+      assertValidFilterBytes(inflated, 0, info.height, rowBytes);
+
+      // Row 0 of each tile was originally filtered against an all-zero previous row.
+      // Reconstructing it and emitting filter 0 (None) breaks cross-tile dependencies
+      // while keeping rows 1..H-1 byte-identical and mathematically exact.
+      outRaw[outOffset] = 0;
+      unfilterScanline(
+        inflated[0]!,
+        inflated,
+        1,
+        zeroRow,
+        outRaw,
+        outOffset + 1,
+        stride,
+        bpp,
+      );
+      outOffset += rowBytes;
+
+      if (info.height > 1) {
+        const restBytes = (info.height - 1) * rowBytes;
+        inflated.copy(outRaw, outOffset, rowBytes, info.height * rowBytes);
+        outOffset += restBytes;
+      }
+
+      if (i + 1 < tiles.length) {
+        await yieldEventLoop();
+      }
+    }
+
+    throwIfAborted(options.signal);
+    return await packPng(width, totalHeight, bitDepth, colorType, outRaw, 3);
+  });
 }
 
 /** Reads physical pixel dimensions from a PNG, JPEG, or WebP buffer. */

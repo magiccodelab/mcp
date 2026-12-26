@@ -1,5 +1,11 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -788,5 +794,167 @@ describe("DaemonClient", () => {
       server.close();
       rmSync(daemonInfoPath(home, port), { force: true });
     }
+  });
+
+  it("refuses to overwrite daemon.json when an alive daemon PID is recorded on an unreachable loopback port (sandbox protection)", async () => {
+    // Spawn a harmless sleeping child process to act as an alive PID whose port is unreachable
+    const { spawn } = await import("node:child_process");
+    const dummy = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 10000)"],
+      {
+        stdio: "ignore",
+      },
+    );
+    const unreachablePort = await freePort();
+    writeDaemonInfo(daemonInfoPath(home, unreachablePort), {
+      port: unreachablePort,
+      pid: dummy.pid!,
+      version: "2.7.0",
+      token: "host-secret-token",
+    });
+    try {
+      const thin = new DaemonClient({
+        home,
+        port: unreachablePort,
+        version: "2.7.0",
+        daemonCommand: ["false"],
+        client: () => ({ name: "cli" }),
+        capabilities: [],
+        files: createFileAccess(async () => [home]),
+        log: () => {},
+      });
+      clients.push(thin);
+
+      await expect(thin.connect()).rejects.toThrow(
+        /unreachable.*Refusing to overwrite/i,
+      );
+      // Host daemon.json must remain untouched
+      expect(readDaemonInfo(daemonInfoPath(home, unreachablePort))?.token).toBe(
+        "host-secret-token",
+      );
+    } finally {
+      dummy.kill();
+      rmSync(daemonInfoPath(home, unreachablePort), { force: true });
+    }
+  });
+
+  it("deduplicates concurrent same-version cold starts via O_EXCL start lock without split-brain", async () => {
+    const a = client({ version: "2.7.0" });
+    const b = client({ version: "2.7.0" });
+    const c = client({ version: "2.7.0" });
+    const [pidA, pidB, pidC] = await Promise.all([
+      daemonPid(a),
+      daemonPid(b),
+      daemonPid(c),
+    ]);
+    expect(pidA).toBe(pidB);
+    expect(pidB).toBe(pidC);
+  });
+
+  it("retries command/run once when explicitly marked idempotent: true", async () => {
+    let calls = 0;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          product: "browsermcp",
+          version: "2.7.0",
+          protocol: 2,
+          minProtocol: 2,
+          pid: process.pid,
+        }),
+      );
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (ws) => {
+      let welcomed = false;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          id?: number;
+        };
+        if (!welcomed && msg.type === "hello") {
+          welcomed = true;
+          ws.send(
+            JSON.stringify({
+              type: "welcome",
+              protocol: 2,
+              version: "2.7.0",
+              sessionId: "task-1",
+            }),
+          );
+          return;
+        }
+        if (typeof msg.id === "number") {
+          calls++;
+          if (calls === 1) {
+            ws.close(4003, "The daemon is exiting");
+          } else {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  ok: true,
+                  sessionId: "task-1",
+                  steps: [{ step: 1, command: "tab list", ok: true }],
+                  exitCode: 0,
+                },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(port, "127.0.0.1", resolve),
+    );
+    writeDaemonInfo(daemonInfoPath(home, port), {
+      port,
+      pid: process.pid,
+      version: "2.7.0",
+      token: "t",
+    });
+
+    try {
+      const thin = new DaemonClient({
+        home,
+        port,
+        version: "2.7.0",
+        daemonCommand: ["false"],
+        client: () => ({ name: "cli" }),
+        capabilities: [],
+        files: createFileAccess(async () => [home]),
+        log: () => {},
+      });
+      clients.push(thin);
+
+      const res = await thin.request("command/run", {
+        sessionId: "task-1",
+        commands: { kind: "argv", argv: ["tab", "list"] },
+        idempotent: true,
+      });
+      expect(res.ok).toBe(true);
+      expect(calls).toBe(2);
+    } finally {
+      wss.close();
+      server.closeAllConnections();
+      server.close();
+      rmSync(daemonInfoPath(home, port), { force: true });
+    }
+  });
+
+  it("replaces an older daemon immediately without self-locking for 15s on its own daemon.starting.json", async () => {
+    const older = client({ version: "2.0.0" });
+    const oldPid = await daemonPid(older);
+
+    const start = Date.now();
+    const newer = client({ version: "2.8.0" });
+    const newPid = await daemonPid(newer);
+    const elapsedMs = Date.now() - start;
+
+    expect(newPid).not.toBe(oldPid);
+    expect(elapsedMs).toBeLessThan(8_000);
+    expect(existsSync(daemonStartingPath(home, port))).toBe(false);
   });
 });

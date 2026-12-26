@@ -45,7 +45,15 @@ const interactActionSchema = z.enum([
   "fetch",
 ]);
 const sessionModeSchema = z.enum(["auto", "native", "debugger"]);
+const sessionIsolationSchema = z.enum(["tab-group", "window"]);
 const capabilitySchema = z.enum(["cdp"]);
+const createWindowStateSchema = z.enum(["normal", "minimized", "maximized"]);
+const updateWindowStateSchema = z.enum([
+  "normal",
+  "minimized",
+  "maximized",
+  "fullscreen",
+]);
 
 const netCaptureConfigSchema = z.object({
   urlPatterns: z.array(z.string().min(1)).min(1),
@@ -66,6 +74,8 @@ const createSessionSchema = z.object({
   groupColor: z.string().trim().min(1).max(32).optional(),
   clientName: z.string().trim().min(1).max(128).optional(),
   instanceId: z.string().trim().min(1).max(128).optional(),
+  windowId: z.number().int().positive().optional(),
+  isolation: sessionIsolationSchema.optional(),
   mode: sessionModeSchema.optional(),
   capabilities: z.array(capabilitySchema).optional(),
 });
@@ -75,8 +85,50 @@ const createTabSchema = z.object({
   waitUntil: waitUntilSchema.optional(),
   timeoutMs: z.number().int().min(100).max(MAX_TIMEOUT_MS).optional(),
   instanceId: z.string().trim().min(1).max(128).optional(),
+  windowId: z.number().int().positive().optional(),
+  newWindow: z.boolean().optional(),
+  active: z.boolean().optional(),
   groupColor: z.string().trim().min(1).max(32).optional(),
   netCapture: netCaptureConfigSchema.optional(),
+});
+
+const createWindowSchema = z.object({
+  url: z.string().min(1).optional(),
+  instanceId: z.string().trim().min(1).max(128).optional(),
+  focused: z.boolean().optional(),
+  state: createWindowStateSchema.optional(),
+  incognito: z.boolean().optional(),
+  sessionId: z.string().trim().min(1).max(128).optional(),
+  groupTitle: z.string().trim().min(1).max(128).optional(),
+  groupColor: z.string().trim().min(1).max(32).optional(),
+  left: z.number().int().optional(),
+  top: z.number().int().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  waitUntil: waitUntilSchema.optional(),
+  timeoutMs: z.number().int().min(100).max(MAX_TIMEOUT_MS).optional(),
+});
+
+const updateWindowSchema = z.object({
+  instanceId: z.string().trim().min(1).max(128).optional(),
+  focused: z.boolean().optional(),
+  state: updateWindowStateSchema.optional(),
+  left: z.number().int().optional(),
+  top: z.number().int().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+
+const closeWindowBodySchema = z.object({
+  instanceId: z.string().trim().min(1).max(128).optional(),
+  forceAiOnly: z.boolean().optional(),
+});
+
+const updateGroupSchema = z.object({
+  instanceId: z.string().trim().min(1).max(128).optional(),
+  title: z.string().max(128).optional(),
+  color: z.string().trim().min(1).max(32).optional(),
+  collapsed: z.boolean().optional(),
 });
 
 const navigateTabSchema = z.object({
@@ -194,8 +246,12 @@ const runCommandsSchema = z.object({
   ]),
   bail: z.boolean().optional(),
   instanceId: z.string().trim().min(1).max(128).optional(),
+  windowId: z.number().int().positive().optional(),
+  tabId: z.number().int().positive().optional(),
   showCursor: z.boolean().optional(),
   allowDebugger: z.boolean().optional(),
+  parallel: z.boolean().optional(),
+  concurrency: z.number().int().min(1).max(32).optional(),
 });
 
 const clearCapturesBodySchema = z.object({
@@ -287,6 +343,24 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
             ...(browser.lastFocusedAt !== undefined
               ? { lastFocusedAt: browser.lastFocusedAt }
               : {}),
+            ...(browser.windowCount !== undefined
+              ? { windowCount: browser.windowCount }
+              : {}),
+            ...(browser.inFlightRequests !== undefined
+              ? { inFlightRequests: browser.inFlightRequests }
+              : {}),
+            ...(browser.attachedTabCount !== undefined
+              ? { attachedTabCount: browser.attachedTabCount }
+              : {}),
+            ...(browser.reconnectCount !== undefined
+              ? { reconnectCount: browser.reconnectCount }
+              : {}),
+            ...(browser.lastPingRttMs !== undefined
+              ? { lastPingRttMs: browser.lastPingRttMs }
+              : {}),
+            ...(browser.wsBufferedBytes !== undefined
+              ? { wsBufferedBytes: browser.wsBufferedBytes }
+              : {}),
             connectedAt: browser.connectedAt,
           }
         : {}),
@@ -377,6 +451,14 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
       }
 
       // --- Authenticated routes ---
+
+      const reqAbort = new AbortController();
+      const onResponseClose = () => {
+        if (!response.writableEnded && !reqAbort.signal.aborted) {
+          reqAbort.abort(new Error("HTTP client disconnected"));
+        }
+      };
+      response.once("close", onResponseClose);
 
       onRequestStart?.();
       try {
@@ -531,6 +613,10 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               clientName: body.clientName ?? "browsermcp-api",
               capabilities: (body.capabilities ?? []) as Capability[],
               ...(body.instanceId ? { instanceId: body.instanceId } : {}),
+              ...(body.windowId !== undefined
+                ? { windowId: body.windowId }
+                : {}),
+              ...(body.isolation ? { isolation: body.isolation } : {}),
               io: API_SESSION_IO,
             });
             if (body.instanceId && backend.findBrowser(body.instanceId)) {
@@ -639,11 +725,20 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               url: body.url,
               session: sessionInfo.group,
               instanceId: body.instanceId ?? sessionSummary.instanceId,
+              windowId: body.windowId ?? sessionSummary.windowId,
+              newWindow: body.newWindow,
+              active: body.active,
               groupColor: body.groupColor ?? sessionInfo.groupColor,
               waitUntil: body.waitUntil,
               timeoutMs: body.timeoutMs,
               netCapture: body.netCapture as NativeNetCaptureConfig | undefined,
+              signal: reqAbort.signal,
             });
+            // Guard against concurrent DELETE /sessions/:id while tab creation was in flight
+            if (!registry.get(sessionId)) {
+              await backend.nativeCloseTab(created.tab.tabId).catch(() => {});
+              throw new SessionNotFoundError(sessionId);
+            }
             engine.trackSessionTab?.(sessionId, created.tab.tabId, "ai");
             sendJson(response, 201, {
               tab: created.tab,
@@ -679,23 +774,180 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               typeof body.commands === "string" || Array.isArray(body.commands)
                 ? { kind: "lines", input: body.commands }
                 : body.commands;
-            const result = await withTimeout(
-              engine.runCommands(sessionId, commandInput, {
-                bail: body.bail,
-                instanceId: body.instanceId,
-                showCursor: body.showCursor ?? false,
-                mode:
-                  body.allowDebugger === true &&
-                  sessionSummary.mode === "native"
-                    ? "debugger"
-                    : sessionSummary.mode,
-              }),
-              callTimeoutMs,
-              `The call didn't finish within ${seconds(callTimeoutMs)}`,
+            const callAbort = new AbortController();
+            const propagateAbort = () => {
+              if (!callAbort.signal.aborted) {
+                callAbort.abort(reqAbort.signal.reason);
+              }
+            };
+            reqAbort.signal.addEventListener("abort", propagateAbort, {
+              once: true,
+            });
+            try {
+              const result = await withTimeout(
+                engine.runCommands(sessionId, commandInput, {
+                  bail: body.bail,
+                  io: API_SESSION_IO,
+                  instanceId: body.instanceId,
+                  ...(body.windowId !== undefined
+                    ? { windowId: body.windowId }
+                    : {}),
+                  ...(body.tabId !== undefined ? { tabId: body.tabId } : {}),
+                  showCursor: body.showCursor ?? false,
+                  ...(body.parallel !== undefined
+                    ? { parallel: body.parallel }
+                    : {}),
+                  ...(body.concurrency !== undefined
+                    ? { concurrency: body.concurrency }
+                    : {}),
+                  signal: callAbort.signal,
+                  mode:
+                    body.allowDebugger === true &&
+                    sessionSummary.mode === "native"
+                      ? "debugger"
+                      : sessionSummary.mode,
+                }),
+                callTimeoutMs,
+                `The call didn't finish within ${seconds(callTimeoutMs)}`,
+                {
+                  onTimeout: () =>
+                    callAbort.abort(
+                      new Error(
+                        `The call didn't finish within ${seconds(callTimeoutMs)}`,
+                      ),
+                    ),
+                },
+              );
+              sendJson(response, 200, result);
+              return;
+            } finally {
+              reqAbort.signal.removeEventListener("abort", propagateAbort);
+            }
+          }
+        }
+
+        // /api/v1/windows
+        if (pathname === "/api/v1/windows") {
+          if (method === "GET") {
+            const instanceId =
+              url.searchParams.get("instanceId")?.trim() || undefined;
+            const populateTabs = parseOptionalBool(
+              url.searchParams.get("populateTabs"),
+              "populateTabs",
             );
+            const windows = await backend.nativeListWindows({
+              instanceId,
+              populateTabs,
+            });
+            sendJson(response, 200, { windows });
+            return;
+          }
+          if (method === "POST") {
+            const body = parseWithSchema(
+              createWindowSchema,
+              await readJsonBody(request, true),
+            );
+            const created = await backend.nativeCreateWindow({
+              ...body,
+              signal: reqAbort.signal,
+            });
+            if (body.sessionId && created.tab) {
+              if (registry.get(body.sessionId)) {
+                engine.trackSessionTab?.(
+                  body.sessionId,
+                  created.tab.tabId,
+                  "ai",
+                );
+              }
+            }
+            sendJson(response, 201, created);
+            return;
+          }
+          sendMethodNotAllowed(response, ["GET", "POST"]);
+          return;
+        }
+
+        // /api/v1/windows/:windowId
+        const windowMatch = pathname.match(/^\/api\/v1\/windows\/([^/]+)$/);
+        if (windowMatch) {
+          const windowId = parsePositiveIntParam(windowMatch[1]!, "windowId");
+          if (method === "PATCH") {
+            const body = parseWithSchema(
+              updateWindowSchema,
+              await readJsonBody(request, false),
+            );
+            const result = await backend.nativeUpdateWindow(windowId, body);
             sendJson(response, 200, result);
             return;
           }
+          if (method === "DELETE") {
+            const instanceIdQuery =
+              url.searchParams.get("instanceId")?.trim() || undefined;
+            const forceAiOnlyQuery = parseOptionalBool(
+              url.searchParams.get("forceAiOnly"),
+              "forceAiOnly",
+            );
+            let bodyOpts: { instanceId?: string; forceAiOnly?: boolean } = {};
+            const rawBody = await readJsonBody(request, true);
+            if (
+              rawBody &&
+              typeof rawBody === "object" &&
+              Object.keys(rawBody as Record<string, unknown>).length > 0
+            ) {
+              bodyOpts = parseWithSchema(closeWindowBodySchema, rawBody);
+            }
+            const result = await backend.nativeCloseWindow(windowId, {
+              instanceId: instanceIdQuery ?? bodyOpts.instanceId,
+              forceAiOnly: forceAiOnlyQuery ?? bodyOpts.forceAiOnly ?? true,
+            });
+            for (const closedTabId of result.closedTabIds ?? []) {
+              engine.untrackSessionTab?.(closedTabId);
+            }
+            sendJson(response, 200, { ok: true, windowId, ...result });
+            return;
+          }
+          sendMethodNotAllowed(response, ["PATCH", "DELETE"]);
+          return;
+        }
+
+        // /api/v1/groups
+        if (pathname === "/api/v1/groups") {
+          if (method !== "GET") {
+            sendMethodNotAllowed(response, ["GET"]);
+            return;
+          }
+          const instanceId =
+            url.searchParams.get("instanceId")?.trim() || undefined;
+          const windowId = parseOptionalNonNegInt(
+            url.searchParams.get("windowId"),
+            "windowId",
+          );
+          const sessionId =
+            url.searchParams.get("sessionId")?.trim() || undefined;
+          const groups = await backend.nativeListGroups({
+            instanceId,
+            windowId,
+            sessionId,
+          });
+          sendJson(response, 200, { groups });
+          return;
+        }
+
+        // /api/v1/groups/:groupId
+        const groupMatch = pathname.match(/^\/api\/v1\/groups\/([^/]+)$/);
+        if (groupMatch) {
+          if (method !== "PATCH") {
+            sendMethodNotAllowed(response, ["PATCH"]);
+            return;
+          }
+          const groupId = parsePositiveIntParam(groupMatch[1]!, "groupId");
+          const body = parseWithSchema(
+            updateGroupSchema,
+            await readJsonBody(request, false),
+          );
+          const result = await backend.nativeUpdateGroup(groupId, body);
+          sendJson(response, 200, result);
+          return;
         }
 
         // GET /api/v1/tabs
@@ -756,6 +1008,7 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               waitUntil: body.waitUntil,
               timeoutMs: body.timeoutMs,
               netCapture: body.netCapture as NativeNetCaptureConfig | undefined,
+              signal: reqAbort.signal,
             });
             touchTabOwner(tabId);
             sendJson(response, 200, {
@@ -779,6 +1032,7 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               waitUntil: body.waitUntil,
               timeoutMs: body.timeoutMs,
               netCapture: body.netCapture as NativeNetCaptureConfig | undefined,
+              signal: reqAbort.signal,
             });
             touchTabOwner(tabId);
             sendJson(response, 200, {
@@ -812,7 +1066,10 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               executeScriptSchema,
               await readJsonBody(request, false),
             );
-            const result = await backend.nativeExecuteScript(tabId, body);
+            const result = await backend.nativeExecuteScript(tabId, {
+              ...body,
+              signal: reqAbort.signal,
+            });
             touchTabOwner(tabId);
             sendJson(response, 200, { value: result.value });
             return;
@@ -827,7 +1084,10 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               interactSchema,
               await readJsonBody(request, false),
             );
-            const result = await backend.nativeInteract(tabId, body);
+            const result = await backend.nativeInteract(tabId, {
+              ...body,
+              signal: reqAbort.signal,
+            });
             touchTabOwner(tabId);
             sendJson(response, 200, { value: result.value });
             return;
@@ -842,7 +1102,10 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
               waitSchema,
               await readJsonBody(request, false),
             );
-            const result = await backend.nativeWait(tabId, body);
+            const result = await backend.nativeWait(tabId, {
+              ...body,
+              signal: reqAbort.signal,
+            });
             touchTabOwner(tabId);
             if (!result.matched) {
               throw new NativeTimeoutError(
@@ -952,6 +1215,7 @@ export function createOpenApiHandler(options: OpenApiHandlerOptions) {
           ),
         );
       } finally {
+        response.off("close", onResponseClose);
         onRequestEnd?.();
       }
     } catch (error) {
@@ -995,6 +1259,18 @@ function parseTabIdParam(raw: string): number {
   const value = Number.parseInt(decoded, 10);
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new OpenApiError(400, "INVALID_TAB_ID", `Invalid tabId: ${decoded}`);
+  }
+  return value;
+}
+
+function parsePositiveIntParam(raw: string, name: string): number {
+  const decoded = decodePathSegment(raw);
+  if (!/^\d+$/.test(decoded)) {
+    throw new OpenApiError(400, "INVALID_PARAM", `Invalid ${name}: ${decoded}`);
+  }
+  const value = Number.parseInt(decoded, 10);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new OpenApiError(400, "INVALID_PARAM", `Invalid ${name}: ${decoded}`);
   }
   return value;
 }

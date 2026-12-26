@@ -124,7 +124,8 @@ describe("the connection to the daemon", () => {
     );
     connection.ensureRunning();
     await vi.advanceTimersByTimeAsync(0);
-    expect(probedPorts(fetch)).toEqual([9010, 9011]);
+    // Probes configured ports concurrently while still connecting to the highest-priority port that answered (9011 before 9012)
+    expect(probedPorts(fetch)).toEqual([9010, 9011, 9012]);
     expect(FakeWebSocket.latest("ws://127.0.0.1")?.url).toBe(
       "ws://127.0.0.1:9011/extension",
     );
@@ -163,10 +164,13 @@ describe("the connection to the daemon", () => {
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(ws.messages("pong")).toEqual([{ type: "pong", id: 7 }]);
-    expect(options.onRequest).toHaveBeenCalledWith({
-      method: "closeTab",
-      params: { tabId: 3 },
-    });
+    expect(options.onRequest).toHaveBeenCalledWith(
+      {
+        method: "closeTab",
+        params: { tabId: 3 },
+      },
+      expect.any(AbortSignal),
+    );
     expect(ws.messages("response")).toEqual([
       { type: "response", id: 1, result: "result" },
     ]);
@@ -423,7 +427,7 @@ describe("the connection to the daemon", () => {
     const { connection, fetch, options } = setup({ 9010: "daemon" });
     connection.watchdog();
     await vi.advanceTimersByTimeAsync(0);
-    expect(probedPorts(fetch)).toEqual([9010]);
+    expect(probedPorts(fetch)).toEqual([9010, 9011, 9012]);
 
     const ws = FakeWebSocket.latest("9010")!;
     ws.open();

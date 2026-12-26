@@ -5,16 +5,90 @@ import type { SessionGroupInfo, TabOrigin } from "@browsermcp/protocol";
 import {
   type SessionGroupRecord,
   type SessionGroups,
+  aiWindowIdsItem,
+  protectedAutoDiscardableTabsItem,
   sessionGroupsItem,
 } from "../storage";
 import { TAB_GROUP_COLORS, type TabGroupColor } from "../types";
+import { retryTransientChromeApi, withSafeTimeout } from "./chrome-retry";
 
 /** `tabGroups.TAB_GROUP_ID_NONE` */
 const NO_GROUP = -1;
+const CHROME_IPC_TIMEOUT_MS = 5_000;
 
 let queue: Promise<unknown> = Promise.resolve();
-/** Tabs whose `autoDiscardable` was set to `false` by this extension so they can be restored to `true` when released/cleaned up */
-const autoDiscardableProtectedTabs = new Set<number>();
+let protectedQueue: Promise<unknown> = Promise.resolve();
+let aiWindowsQueue: Promise<unknown> = Promise.resolve();
+
+function isAdoptableManagedGroupTitle(title: string): boolean {
+  return /^task-\d+$/i.test(title.trim());
+}
+
+function updateProtectedTabs(
+  mutate: (set: Set<number>) => boolean | void,
+): Promise<boolean> {
+  const run = async () => {
+    const current = await protectedAutoDiscardableTabsItem
+      .getValue()
+      .catch(() => [] as number[]);
+    const set = new Set<number>(current);
+    const result = mutate(set);
+    const next = [...set];
+    if (
+      next.length !== current.length ||
+      next.some((id, idx) => current[idx] !== id)
+    ) {
+      await protectedAutoDiscardableTabsItem.setValue(next).catch(() => {});
+    }
+    return Boolean(result);
+  };
+  const pending = protectedQueue.then(run, run);
+  protectedQueue = pending.catch(() => {});
+  return pending;
+}
+
+/** Persists a window ID as AI-created in `storage.session` across MV3 SW restarts */
+export function trackAiWindow(windowId: number): Promise<void> {
+  const run = async () => {
+    const current = await aiWindowIdsItem
+      .getValue()
+      .catch(() => [] as number[]);
+    if (!current.includes(windowId)) {
+      await aiWindowIdsItem.setValue([...current, windowId]).catch(() => {});
+    }
+  };
+  const pending = aiWindowsQueue.then(run, run);
+  aiWindowsQueue = pending.catch(() => {});
+  return pending;
+}
+
+/** Removes a closed window ID from AI-created window tracking */
+export function untrackAiWindow(windowId: number): Promise<void> {
+  const run = async () => {
+    const current = await aiWindowIdsItem
+      .getValue()
+      .catch(() => [] as number[]);
+    const next = current.filter((id) => id !== windowId);
+    if (next.length !== current.length) {
+      await aiWindowIdsItem.setValue(next).catch(() => {});
+    }
+  };
+  const pending = aiWindowsQueue.then(run, run);
+  aiWindowsQueue = pending.catch(() => {});
+  return pending;
+}
+
+/** Returns the persisted set of AI-created window IDs */
+export async function getAiWindowIds(): Promise<Set<number>> {
+  const current = await aiWindowIdsItem.getValue().catch(() => [] as number[]);
+  return new Set(current);
+}
+
+/** Whether `windowId` was created by an AI task in this browser session */
+export async function isAiWindow(windowId: number): Promise<boolean> {
+  const set = await getAiWindowIds();
+  return set.has(windowId);
+}
 
 /** The group, or `null` when it's gone or the browser has no tab groups (Android Chromium browsers) */
 function getGroup(groupId: number): Promise<Browser.tabGroups.TabGroup | null> {
@@ -48,15 +122,24 @@ export async function protectTabAutoDiscardable(
     if (!autoDiscardable) {
       // Only track tabs that weren't already explicitly pinned non-discardable by another actor
       if (!existing || existing.autoDiscardable !== false) {
-        autoDiscardableProtectedTabs.add(tabId);
+        await updateProtectedTabs((set) => {
+          set.add(tabId);
+        });
       }
     } else {
-      autoDiscardableProtectedTabs.delete(tabId);
+      await updateProtectedTabs((set) => {
+        set.delete(tabId);
+      });
     }
     if (existing && existing.autoDiscardable === autoDiscardable) {
       return existing;
     }
-    return (await browser.tabs.update(tabId, { autoDiscardable })) ?? null;
+    return (
+      (await retryTransientChromeApi(
+        () => browser.tabs.update(tabId, { autoDiscardable }),
+        { label: `tabs.update(autoDiscardable) on tab ${tabId}` },
+      )) ?? null
+    );
   } catch {
     return null;
   }
@@ -70,7 +153,7 @@ export async function restoreTabAutoDiscardable(
   tabId: number,
   options: { force?: boolean } = {},
 ): Promise<void> {
-  const wasProtected = autoDiscardableProtectedTabs.delete(tabId);
+  const wasProtected = await updateProtectedTabs((set) => set.delete(tabId));
   if (!wasProtected && !options.force) {
     return;
   }
@@ -79,25 +162,32 @@ export async function restoreTabAutoDiscardable(
     if (!existing || existing.autoDiscardable === true) {
       return;
     }
-    await browser.tabs.update(tabId, { autoDiscardable: true });
+    await retryTransientChromeApi(
+      () => browser.tabs.update(tabId, { autoDiscardable: true }),
+      { label: `tabs.update(restore autoDiscardable) on tab ${tabId}` },
+    );
   } catch {
     // Ignore closed tabs or browsers without `autoDiscardable`
   }
 }
 
-/** Drops in-memory `autoDiscardable` protection tracking when a tab closes or is replaced */
+/** Drops persisted `autoDiscardable` protection tracking when a tab closes or is replaced */
 export function clearAutoDiscardableTracking(tabId: number): void {
-  autoDiscardableProtectedTabs.delete(tabId);
+  void updateProtectedTabs((set) => {
+    set.delete(tabId);
+  });
 }
 
-/** Migrates `autoDiscardable` protection tracking across `chrome.tabs.onReplaced` */
+/** Migrates persisted `autoDiscardable` protection tracking across `chrome.tabs.onReplaced` */
 export function replaceAutoDiscardableTracking(
   addedTabId: number,
   removedTabId: number,
 ): void {
-  if (autoDiscardableProtectedTabs.delete(removedTabId)) {
-    autoDiscardableProtectedTabs.add(addedTabId);
-  }
+  void updateProtectedTabs((set) => {
+    if (set.delete(removedTabId)) {
+      set.add(addedTabId);
+    }
+  });
 }
 
 /**
@@ -222,7 +312,10 @@ async function findGroupInWindow(
   if (found !== undefined) {
     return found;
   }
-  // Reuse an existing same-title group in this window if unclaimed by another session (fixes duplicate groups after reload/restart)
+  // Only adopt an unclaimed same-title group for managed `task-N` session names (fixes duplicate groups after reload #235 without hijacking arbitrary user-created groups like "Work")
+  if (!isAdoptableManagedGroupTitle(session.name)) {
+    return undefined;
+  }
   const existingGroups = await queryGroups({ windowId, title: session.name });
   for (const candidate of existingGroups) {
     if (candidate.title !== session.name) {
@@ -242,21 +335,34 @@ async function findGroupInWindow(
   return undefined;
 }
 
+export type CreateSessionTabOptions = {
+  groupColor?: string;
+  windowId?: number;
+  newWindow?: boolean;
+  active?: boolean;
+};
+
 /**
- * Creates a new background tab for an AI task session, protects it from automatic discarding, marks it `"ai"` BEFORE grouping so listeners never misclassify it, and places it in the session's group
+ * Creates a new background tab for an AI task session (optionally in a specific window or dedicated new normal window),
+ * protects it from automatic discarding, marks it `"ai"` BEFORE grouping so listeners never misclassify it,
+ * and places it in the session's group.
  */
 export function createSessionTab(
   url: string,
   session: SessionGroupInfo,
-  options?: { groupColor?: string },
+  options?: CreateSessionTabOptions,
 ): Promise<number> {
   return withSessionGroups(async (groups) => {
-    const tabId = await openAgentTabInGroups(url, session.id, groups);
+    const tabId = await openAgentTabInGroups(url, session.id, groups, options);
     // Mark AI origin and session assignment before grouping so onUpdated never treats it as user-dragged
     groups.tabOrigins[tabId] = "ai";
     groups.tabSessions[tabId] = session.id;
     await protectTabAutoDiscardable(tabId, false);
-    const tab = await browser.tabs.get(tabId);
+    const tab = await withSafeTimeout(
+      browser.tabs.get(tabId),
+      CHROME_IPC_TIMEOUT_MS,
+      `tabs.get(${tabId}) timed out`,
+    );
     await updateGroup(groups, tab, session, options?.groupColor).catch(
       (error: unknown) => {
         console.warn("Couldn't group a new tab", error);
@@ -325,9 +431,13 @@ export function closeAiTab(tabId: number): Promise<void> {
 
     const tab = await browser.tabs.get(tabId).catch(() => null);
     if (tab && tab.groupId !== undefined && tab.groupId !== NO_GROUP) {
-      await browser.tabs.ungroup(tabId).catch(() => {});
+      await retryTransientChromeApi(() => browser.tabs.ungroup(tabId), {
+        label: `tabs.ungroup(${tabId})`,
+      }).catch(() => {});
     }
-    await browser.tabs.remove(tabId);
+    await retryTransientChromeApi(() => browser.tabs.remove(tabId), {
+      label: `tabs.remove(${tabId})`,
+    });
     pruneEmptySessions(groups);
   });
 }
@@ -341,7 +451,9 @@ async function updateGroup(
   const tabId = tab.id!;
   if (!session) {
     if (getSessionIdForGroup(groups, tab.groupId)) {
-      await browser.tabs.ungroup(tabId);
+      await retryTransientChromeApi(() => browser.tabs.ungroup(tabId), {
+        label: `tabs.ungroup(${tabId})`,
+      });
     }
     return;
   }
@@ -357,18 +469,64 @@ async function updateGroup(
   );
   if (groupId !== undefined) {
     if (tab.groupId !== groupId) {
-      await browser.tabs.group({ tabIds: [tabId], groupId });
+      await retryTransientChromeApi(
+        () => browser.tabs.group({ tabIds: [tabId], groupId }),
+        { label: `tabs.group(${tabId} -> ${groupId})` },
+      );
     }
     return;
   }
-  const newGroupId = await browser.tabs.group({
-    tabIds: [tabId],
-    createProperties: { windowId: tab.windowId },
-  });
+  const newGroupId = await retryTransientChromeApi(
+    () =>
+      browser.tabs.group({
+        tabIds: [tabId],
+        createProperties: { windowId: tab.windowId },
+      }),
+    { label: `tabs.group(new for ${tabId})` },
+  );
   entry.groupIds.push(newGroupId);
-  await browser.tabGroups.update(newGroupId, {
-    title: entry.name,
-    color: entry.color,
+  await retryTransientChromeApi(
+    () =>
+      browser.tabGroups.update(newGroupId, {
+        title: entry.name,
+        color: entry.color,
+      }),
+    { label: `tabGroups.update(${newGroupId})` },
+  );
+}
+
+/** Syncs user-initiated tab group title/color edits (`tabGroups.onUpdated`) back into session metadata */
+export async function syncUpdatedGroup(
+  group: Browser.tabGroups.TabGroup,
+): Promise<boolean> {
+  const current = await sessionGroupsItem.getValue();
+  const ownerId = getSessionIdForGroup(current, group.id);
+  if (!ownerId) {
+    return false;
+  }
+  return withSessionGroups((groups) => {
+    const sid = getSessionIdForGroup(groups, group.id);
+    if (!sid) {
+      return false;
+    }
+    const session = groups.sessions[sid];
+    if (!session) {
+      return false;
+    }
+    let changed = false;
+    if (
+      typeof group.title === "string" &&
+      group.title.trim() !== "" &&
+      session.name !== group.title
+    ) {
+      session.name = group.title;
+      changed = true;
+    }
+    if (isTabGroupColor(group.color) && session.color !== group.color) {
+      session.color = group.color;
+      changed = true;
+    }
+    return changed;
   });
 }
 
@@ -468,7 +626,11 @@ export function reconcileSessionGroups(): Promise<void> {
         session.groupIds.map(async (id) => ((await getGroup(id)) ? id : null)),
       );
       session.groupIds = existing.filter((id) => id !== null);
-      if (session.groupIds.length === 0 && allChromeGroups.length > 0) {
+      if (
+        session.groupIds.length === 0 &&
+        allChromeGroups.length > 0 &&
+        isAdoptableManagedGroupTitle(session.name)
+      ) {
         for (const candidate of allChromeGroups) {
           if (candidate.title !== session.name) {
             continue;
@@ -501,8 +663,20 @@ export function reconcileSessionGroups(): Promise<void> {
           groups.tabOrigins[tab.id] = "user";
         }
       } else if (!tab.pinned) {
-        delete groups.tabSessions[tab.id];
-        delete groups.tabOrigins[tab.id];
+        // Keep AI-origin tabs whose session currently has no Chrome tab groups (e.g. Android Chromium or transient group failure)
+        const trackedSid = groups.tabSessions[tab.id];
+        const trackedSession = trackedSid
+          ? groups.sessions[trackedSid]
+          : undefined;
+        const keepUngroupedAi =
+          groups.tabOrigins[tab.id] === "ai" &&
+          (!browser.tabGroups ||
+            !trackedSession ||
+            trackedSession.groupIds.length === 0);
+        if (!keepUngroupedAi) {
+          delete groups.tabSessions[tab.id];
+          delete groups.tabOrigins[tab.id];
+        }
       }
     }
     pruneEmptySessions(groups);
@@ -515,9 +689,10 @@ export function reconcileSessionGroups(): Promise<void> {
 export async function openAgentTab(
   url: string,
   sessionId: string,
+  options?: Pick<CreateSessionTabOptions, "windowId" | "newWindow" | "active">,
 ): Promise<number> {
   return withSessionGroups(async (groups) => {
-    const tabId = await openAgentTabInGroups(url, sessionId, groups);
+    const tabId = await openAgentTabInGroups(url, sessionId, groups, options);
     groups.tabOrigins[tabId] = "ai";
     await protectTabAutoDiscardable(tabId, false);
     return tabId;
@@ -528,18 +703,50 @@ async function openAgentTabInGroups(
   url: string,
   sessionId: string,
   groups: SessionGroups,
+  options?: Pick<CreateSessionTabOptions, "windowId" | "newWindow" | "active">,
 ): Promise<number> {
-  let windowId: number | undefined;
-  for (const groupId of groups.sessions[sessionId]?.groupIds ?? []) {
-    const group = await getGroup(groupId);
-    if (!group) {
-      continue;
+  if (options?.newWindow) {
+    const createdWin = await retryTransientChromeApi(
+      () =>
+        browser.windows.create({
+          url,
+          focused: false,
+          state: "normal",
+          type: "normal",
+        }),
+      { label: "windows.create(newWindow)" },
+    );
+    const tabId = createdWin?.tabs?.[0]?.id;
+    if (createdWin?.id !== undefined) {
+      await trackAiWindow(createdWin.id);
     }
-    // A group in an incognito window (the user dragged one of its tabs in) isn't where new tabs go: they'd open logged out
-    const window = await browser.windows.get(group.windowId).catch(() => null);
-    if (window && !window.incognito) {
-      windowId = group.windowId;
-      break;
+    if (tabId === undefined) {
+      throw new Error("Couldn't open a tab");
+    }
+    return tabId;
+  }
+
+  let windowId: number | undefined = options?.windowId;
+  if (windowId !== undefined) {
+    const requested = await browser.windows.get(windowId).catch(() => null);
+    if (!requested || requested.type !== "normal") {
+      windowId = undefined;
+    }
+  }
+  if (windowId === undefined) {
+    for (const groupId of groups.sessions[sessionId]?.groupIds ?? []) {
+      const group = await getGroup(groupId);
+      if (!group) {
+        continue;
+      }
+      // A group in an incognito window (the user dragged one of its tabs in) isn't where new tabs go: they'd open logged out
+      const window = await browser.windows
+        .get(group.windowId)
+        .catch(() => null);
+      if (window && !window.incognito) {
+        windowId = group.windowId;
+        break;
+      }
     }
   }
   if (windowId === undefined) {
@@ -561,19 +768,34 @@ async function openAgentTabInGroups(
   }
   if (windowId === undefined) {
     // Use `state: "normal"` with `focused: false` — never `"minimized"`, which stalls Chrome's compositor and causes black/timed-out screenshots
-    const window = await browser.windows.create({
-      url,
-      focused: false,
-      state: "normal",
-      type: "normal",
-    });
+    const window = await retryTransientChromeApi(
+      () =>
+        browser.windows.create({
+          url,
+          focused: false,
+          state: "normal",
+          type: "normal",
+        }),
+      { label: "windows.create(fallback)" },
+    );
+    if (window?.id !== undefined) {
+      await trackAiWindow(window.id);
+    }
     const tabId = window?.tabs?.[0]?.id;
     if (tabId === undefined) {
       throw new Error("Couldn't open a tab");
     }
     return tabId;
   }
-  const tab = await browser.tabs.create({ url, windowId, active: false });
+  const tab = await retryTransientChromeApi(
+    () =>
+      browser.tabs.create({
+        url,
+        windowId,
+        active: options?.active ?? false,
+      }),
+    { label: `tabs.create(window ${windowId})` },
+  );
   if (tab.id === undefined) {
     throw new Error("Couldn't open a tab");
   }

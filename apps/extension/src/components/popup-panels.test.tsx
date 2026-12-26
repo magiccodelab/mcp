@@ -327,4 +327,65 @@ describe("SettingsScreen", () => {
     expect(html).toContain('data-testid="idle-timeout-select"');
     expect(html).not.toContain('data-testid="idle-timeout-custom"');
   });
+
+  it("renders Connection Health diagnostics section and multi-window/multi-instance indicators", () => {
+    currentView = {
+      ...mockView,
+      windowCount: 2,
+      managedTabCount: 2,
+      defaultInstance: {
+        defaultInstanceId: "instance-ab12cd",
+        defaultBrowserName: "Work",
+        defaultOnline: true,
+        connectedInstances: [
+          { instanceId: "instance-ab12cd", name: "Work", isDefault: true },
+          { instanceId: "instance-zz9999", name: "Personal", isDefault: false },
+        ],
+      },
+      diagnosticsSummary: {
+        reconnectCount: 3,
+        lastDisconnectReason: "code=1006",
+        wsConnectedAt: Date.now() - 5000,
+        swStartedAt: Date.now() - 60000,
+      },
+      sessions: [
+        {
+          ...mockView.sessions[0]!,
+          tabs: [
+            {
+              ...mockView.sessions[0]!.tabs[0]!,
+              windowId: 1,
+              netCaptureArmed: true,
+            },
+            {
+              ...mockView.sessions[0]!.tabs[1]!,
+              windowId: 2,
+            },
+          ],
+        },
+      ],
+    };
+
+    const panelHtml = renderToStaticMarkup(<BrowserControlPanel />);
+    expect(panelHtml).toContain('data-testid="connected-instances-count"');
+    expect(panelHtml).toContain("2 online");
+    expect(panelHtml).toContain('data-testid="concurrency-summary"');
+    expect(panelHtml).toContain("2 tabs · 2 windows");
+    expect(panelHtml).toContain('data-testid="cleanup-session-task-1"');
+    expect(panelHtml).toContain("Clean up");
+    expect(panelHtml).toContain('data-testid="tab-window-badge"');
+    expect(panelHtml).toContain("W1");
+    expect(panelHtml).toContain("W2");
+    expect(panelHtml).toContain('data-testid="net-capture-badge"');
+    expect(panelHtml).toContain("Net");
+
+    const settingsHtml = renderToStaticMarkup(
+      <SettingsScreen onBack={() => {}} />,
+    );
+    expect(settingsHtml).toContain('data-testid="diagnostics-section"');
+    expect(settingsHtml).toContain("Connection Health");
+    expect(settingsHtml).toContain("Reconnects: 3");
+    expect(settingsHtml).toContain("code=1006");
+    expect(settingsHtml).toContain('data-testid="copy-diagnostics"');
+  });
 });

@@ -270,9 +270,26 @@ describe("navigation enhancements", () => {
       page,
     );
     await gotoCmd.run(ctx);
-    expect(ctx.native.navigate).not.toHaveBeenCalled();
+    // domcontentloaded stays zero-CDP (`waitUntil: "loading"`) in native/auto mode
+    expect(ctx.native.navigate).toHaveBeenCalledWith(
+      1,
+      "https://example.com",
+      12345,
+      "loading",
+    );
+    expect(page.goto).not.toHaveBeenCalled();
+
+    const networkIdle = makeNativeCtx(
+      {
+        positional: [{ text: "https://example.com", quoted: false }],
+        flags: { "wait-until": "networkidle", timeout: "12345" },
+      },
+      {},
+      page,
+    );
+    await gotoCmd.run(networkIdle.ctx);
     expect(page.goto).toHaveBeenCalledWith("https://example.com", {
-      waitUntil: "domcontentloaded",
+      waitUntil: "networkidle",
       timeout: 12345,
     });
 

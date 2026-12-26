@@ -1,5 +1,7 @@
 import { type Browser, browser } from "wxt/browser";
 
+import type { ExtensionDiagnostics } from "@browsermcp/protocol";
+
 import type { BrowserControl } from "./background/browser-control";
 import {
   type BrowserControlView,
@@ -31,6 +33,13 @@ export type BrowserControlMessages = {
   setDefaultInstance: { input: { instanceId: string | null }; output: void };
   /** Makes a tab active and focuses its window */
   switchToTab: { input: { tabId: number }; output: void };
+  /** Cleans up a single task session manually from the popup (respects user-tab safety invariant) */
+  cleanupSession: { input: { sessionId: string }; output: void };
+  /** Reads the extension's diagnostics snapshot for troubleshooting/copying in Settings */
+  getDiagnostics: {
+    input: { maxEvents?: number } | void;
+    output: ExtensionDiagnostics;
+  };
 };
 
 type MessageType = keyof BrowserControlMessages;
@@ -110,6 +119,10 @@ export function handleBrowserControlMessages(
       return fromPopup(sender).setDefaultInstance(input.instanceId);
     },
     switchToTab: ({ tabId }, sender) => fromPopup(sender).switchToTab(tabId),
+    cleanupSession: ({ sessionId }, sender) =>
+      fromPopup(sender).cleanupSessionManual(sessionId),
+    getDiagnostics: (input, sender) =>
+      fromPopup(sender).getDiagnostics(input ?? {}),
   };
 
   const listener = (

@@ -28,7 +28,9 @@ export async function resolveOne(
   page: Page,
   target: Target,
   timeout = FIND_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Locator> {
+  if (signal?.aborted) throw new StepError("Step aborted");
   const locator = toLocator(page, target);
   if (target.kind === "ref") {
     const count = await locator.count().catch(() => 0);
@@ -37,6 +39,7 @@ export async function resolveOne(
   }
   const deadline = Date.now() + timeout;
   for (;;) {
+    if (signal?.aborted) throw new StepError("Step aborted");
     let count: number;
     try {
       count = await locator.count();
@@ -388,14 +391,16 @@ export async function setCursorHidden(page: Page, hidden: boolean) {
 export async function waitForLoad(
   page: Page,
   timeout = NAVIGATION_LOAD_MS,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   const deadline = Date.now() + timeout;
   let loaded = false;
   const event = page
     .waitForLoadState("load", { timeout })
     .then(() => (loaded = true))
     .catch(() => {});
-  while (!loaded && Date.now() < deadline) {
+  while (!loaded && Date.now() < deadline && !signal?.aborted) {
     const state = await page
       .evaluate(() => document.readyState)
       .catch(() => "loading");
@@ -407,31 +412,55 @@ export async function waitForLoad(
 
 // --- Settling ---
 
-/** How long after an action a navigation may start and still be waited for */
-const NAVIGATION_START_MS = 500;
+/** Short event-driven window to detect a main-frame navigation triggered by an action (avoids burning 500 ms on every SPA click) */
+const NAVIGATION_START_MS = 120;
 const NAVIGATION_LOAD_MS = 10_000;
 
+export type SettleOptions = {
+  /** Set `false` to skip post-action navigation settling completely */
+  settle?: boolean;
+  /** Override how long (ms) to observe for a navigation start after the action */
+  waitNavMs?: number;
+  signal?: AbortSignal;
+};
+
 /**
- * Runs an action, then waits for a navigation it started within 500 ms to load (up to 10 s), so the next step sees the new page. Returns whether the load timed out
+ * Runs an action, then observes briefly (event-driven, default 120 ms) for a navigation it started and waits for it to load (up to 10 s), so the next step sees the new page without burning 500 ms on SPA clicks.
  */
 export async function withSettle<T>(
   page: Page,
   action: () => Promise<T>,
+  options: SettleOptions = {},
 ): Promise<{ result: T; loadTimedOut: boolean }> {
+  if (options.settle === false) {
+    return { result: await action(), loadTimedOut: false };
+  }
+  const navStartMs = options.waitNavMs ?? NAVIGATION_START_MS;
+  const signal = options.signal;
   let navigation: Request | null = null;
   let navigationEnded = false;
   let committed = false;
+  let wakeStart: (() => void) | null = null;
+  const notifyStart = () => {
+    const fn = wakeStart;
+    wakeStart = null;
+    fn?.();
+  };
   const onRequest = (request: Request) => {
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
       navigation = request;
       navigationEnded = false;
+      notifyStart();
     }
   };
   const onEnd = (request: Request) => {
     if (request === navigation) navigationEnded = true;
   };
   const onNavigated = (frame: unknown) => {
-    if (frame === page.mainFrame()) committed = true;
+    if (frame === page.mainFrame()) {
+      committed = true;
+      notifyStart();
+    }
   };
   page.on("request", onRequest);
   page.on("requestfinished", onEnd);
@@ -439,13 +468,25 @@ export async function withSettle<T>(
   page.on("framenavigated", onNavigated);
   try {
     const result = await action();
-    const startBy = Date.now() + NAVIGATION_START_MS;
-    while (!navigation && !committed && Date.now() < startBy) await sleep(25);
+    if (!navigation && !committed && navStartMs > 0 && !signal?.aborted) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          wakeStart = null;
+          resolve();
+        };
+        wakeStart = done;
+        const timer = setTimeout(done, navStartMs);
+        timer.unref?.();
+        signal?.addEventListener("abort", done, { once: true });
+      });
+    }
     let loadTimedOut = false;
-    if (navigation || committed) {
+    if ((navigation || committed) && !signal?.aborted) {
       const deadline = Date.now() + NAVIGATION_LOAD_MS;
       let endedAt = 0;
-      while (!committed && Date.now() < deadline) {
+      while (!committed && Date.now() < deadline && !signal?.aborted) {
         // A navigation that ends without committing (a download, 204, an error) leaves the page as it was
         if (navigationEnded) {
           endedAt ||= Date.now();
@@ -453,7 +494,7 @@ export async function withSettle<T>(
         }
         await sleep(25);
       }
-      if (committed) {
+      if (committed && !signal?.aborted) {
         await page
           .waitForLoadState("load", {
             timeout: Math.max(1, deadline - Date.now()),

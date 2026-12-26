@@ -346,14 +346,14 @@ async function runGetExtractor<T>(
   fallbackEval: () => Promise<T>,
 ): Promise<T> {
   if (
-    ctx.native.preferred &&
-    ctx.native.available &&
+    ctx.native?.preferred &&
+    ctx.native?.available &&
     (!t || t.kind === "css")
   ) {
     const tabId = ctx.native.requireTabId();
     try {
       const { value } = await ctx.native.executeScript(tabId, {
-        world: "MAIN",
+        world: "ISOLATED",
         code,
         args: [t?.selector ?? null, ...extraArgs],
       });
@@ -552,11 +552,72 @@ async function tryNativeGet(
   max: number,
   offset: number,
   waitTimeoutMs: number,
+  limit?: number,
 ): Promise<boolean> {
-  if (!ctx.native.preferred || !ctx.native.available) return false;
-  if (ctx.args.flags.all) return false;
-
+  if (!ctx.native?.preferred || !ctx.native?.available) return false;
   const tabId = ctx.native.requireTabId();
+
+  if (ctx.args.flags.all) {
+    const name =
+      what === "attr" ? positional(ctx.args, 1, "<name>") : undefined;
+    const t = target(ctx.args, what === "attr" ? 2 : 1);
+    if (t.kind !== "css") return false;
+    const maxItems = limit ?? 200;
+    const outer = !!ctx.args.flags.outer;
+    try {
+      const { value } = await ctx.native.executeScript(tabId, {
+        world: "ISOLATED",
+        args: [t.selector, what, outer, name ?? null, maxItems],
+        code: `(sel, kind, useOuter, attrName, capCount) => {
+          const all = Array.from(document.querySelectorAll(sel));
+          const total = all.length;
+          const items = all.slice(0, capCount).map((el) => {
+            if (kind === "text") {
+              return (el.innerText ?? el.textContent ?? "").replace(/\\n{3,}/g, "\\n\\n").trim();
+            }
+            if (kind === "html") {
+              return useOuter ? el.outerHTML : el.innerHTML;
+            }
+            if (kind === "value") {
+              return "value" in el ? String(el.value ?? "") : "";
+            }
+            if (kind === "box") {
+              const r = el.getBoundingClientRect();
+              return r.width === 0 && r.height === 0 ? null : { x: r.x, y: r.y, width: r.width, height: r.height };
+            }
+            if (kind === "attr") {
+              return attrName ? el.getAttribute(attrName) : null;
+            }
+            return null;
+          });
+          return { total, items };
+        }`,
+      });
+      const res = value as { total?: number; items?: unknown[] } | undefined;
+      const totalCount = res?.total ?? 0;
+      const items = res?.items ?? [];
+      ctx.setMeta?.({ itemCount: totalCount });
+      if (totalCount > items.length) {
+        ctx.note(`showing ${items.length} of ${totalCount} elements`);
+      }
+      ctx.print(
+        applyOffsetAndCap(
+          ctx,
+          compactJson(items),
+          max,
+          offset,
+          "use --limit <N>, --offset <N>, --path <file>, or --save to export completely",
+        ),
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof StepError) throw error;
+      if (!ctx.native.strict && isNativeFallbackError(error)) {
+        return false;
+      }
+      throw error;
+    }
+  }
   const isFullExport = max >= FILE_OUTPUT_CAP;
   const nativeMaxLength = isFullExport ? FILE_OUTPUT_CAP : max + offset + 1024;
   const nativeParamsBase = {
@@ -1266,7 +1327,7 @@ export const inspectionCommands: CommandDef[] = [
         return;
       }
 
-      if (await tryNativeGet(ctx, what, max, offset, actionTimeout)) {
+      if (await tryNativeGet(ctx, what, max, offset, actionTimeout, limit)) {
         return;
       }
 
@@ -1286,38 +1347,45 @@ export const inspectionCommands: CommandDef[] = [
         const t = target(ctx.args, what === "attr" ? 2 : 1);
         const outer = !!ctx.args.flags.outer;
         const locator = toLocator(page, t);
-        const totalCount = await locator.count();
-        const takeCount = Math.min(totalCount, maxItems);
-        const values: unknown[] = [];
-        for (let i = 0; i < takeCount; i++) {
-          const item = locator.nth(i);
-          if (what === "text") {
-            values.push(
-              (await item.innerText({ timeout: actionTimeout }))
-                .replace(/\n{3,}/g, "\n\n")
-                .trim(),
-            );
-          } else if (what === "html") {
-            values.push(
-              outer
-                ? await item.evaluate((el) => el.outerHTML, undefined, {
-                    timeout: actionTimeout,
-                  })
-                : await item.innerHTML({ timeout: actionTimeout }),
-            );
-          } else if (what === "value") {
-            values.push(await item.inputValue({ timeout: actionTimeout }));
-          } else if (what === "box") {
-            values.push(await item.boundingBox({ timeout: actionTimeout }));
-          } else if (what === "attr") {
-            values.push(
-              await item.getAttribute(name!, { timeout: actionTimeout }),
-            );
-          }
-        }
+        // Single CDP round-trip via `evaluateAll` instead of N sequential `locator.nth(i)` calls
+        const evaluated = (await locator.evaluateAll(
+          (els, cfg) => {
+            const total = els.length;
+            const sliced = els.slice(0, cfg.maxItems);
+            const items = sliced.map((el) => {
+              if (cfg.what === "text") {
+                return ((el as HTMLElement).innerText ?? el.textContent ?? "")
+                  .replace(/\n{3,}/g, "\n\n")
+                  .trim();
+              }
+              if (cfg.what === "html") {
+                return cfg.outer ? el.outerHTML : el.innerHTML;
+              }
+              if (cfg.what === "value") {
+                return "value" in el
+                  ? String((el as HTMLInputElement).value ?? "")
+                  : "";
+              }
+              if (cfg.what === "box") {
+                const r = el.getBoundingClientRect();
+                return r.width === 0 && r.height === 0
+                  ? null
+                  : { x: r.x, y: r.y, width: r.width, height: r.height };
+              }
+              if (cfg.what === "attr") {
+                return cfg.name ? el.getAttribute(cfg.name) : null;
+              }
+              return null;
+            });
+            return { total, items };
+          },
+          { what, outer, name: name ?? null, maxItems },
+        )) as { total: number; items: unknown[] };
+        const totalCount = evaluated.total;
+        const values = evaluated.items;
         ctx.setMeta?.({ itemCount: totalCount });
-        if (totalCount > takeCount) {
-          ctx.note(`showing ${takeCount} of ${totalCount} elements`);
+        if (totalCount > values.length) {
+          ctx.note(`showing ${values.length} of ${totalCount} elements`);
         }
         ctx.print(
           applyOffsetAndCap(
@@ -1501,7 +1569,7 @@ export const inspectionCommands: CommandDef[] = [
       const hint =
         "use --raw for plain text/HTML strings, or --path <file> / --save to save the complete result";
 
-      if (ctx.native.preferred && ctx.native.available) {
+      if (ctx.native?.preferred && ctx.native?.available) {
         const tabId = ctx.native.requireTabId();
         if (!element) {
           try {
@@ -1579,7 +1647,32 @@ export const inspectionCommands: CommandDef[] = [
 
       const page = await ctx.page();
       const cdp = world === "ISOLATED" ? await ctx.internalCdp() : undefined;
-      const result = await evaluateInPage(page, src, element, { world, cdp });
+      const evalPromise = evaluateInPage(page, src, element, { world, cdp });
+      evalPromise.catch(() => {});
+      let evalTimer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+      const result = await Promise.race([
+        evalPromise,
+        new Promise<never>((_, reject) => {
+          evalTimer = setTimeout(
+            () =>
+              reject(new StepError(`eval timed out after ${evalTimeout} ms`)),
+            evalTimeout,
+          );
+          evalTimer.unref?.();
+          if (ctx.signal) {
+            if (ctx.signal.aborted) {
+              reject(new StepError("eval aborted"));
+              return;
+            }
+            onAbort = () => reject(new StepError("eval aborted"));
+            ctx.signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]).finally(() => {
+        if (evalTimer) clearTimeout(evalTimer);
+        if (onAbort) ctx.signal?.removeEventListener("abort", onAbort);
+      });
       printCapped(
         ctx,
         formatEvalOutput(result, {
@@ -1740,9 +1833,10 @@ export const inspectionCommands: CommandDef[] = [
         ? "json"
         : "txt",
     usage:
-      'requests [--static] [--filter "<text>"] [--method <GET|POST>] [--status <code|4xx|failed>] [--type <xhr,fetch>] [--format text|json] [--clear] [--max N|all] [--path <file>|--save]',
-    help: "Lists the tab's requests (the last 500): #id, method, status, URL. Images, scripts, styles and fonts only with --static. Filter with --filter, --method, --status, or --type; --clear empties the buffer; --path or --save exports completely.",
+      'requests [--arm] [--static] [--filter "<text>"] [--method <GET|POST>] [--status <code|4xx|failed>] [--type <xhr,fetch>] [--format text|json] [--clear] [--max N|all] [--path <file>|--save]',
+    help: "Lists the tab's requests (the last 500): #id, method, status, URL. Pass --arm to enable zero-CDP passive network capture (works without attaching Chrome debugger). Images, scripts, styles and fonts only with --static. Filter with --filter, --method, --status, or --type; --clear empties the buffer; --path or --save exports completely.",
     flags: {
+      arm: false,
       static: false,
       filter: true,
       method: true,
@@ -1755,10 +1849,6 @@ export const inspectionCommands: CommandDef[] = [
       save: false,
     },
     async run(ctx) {
-      const tab = await ctx.tab();
-      const attachWarning = ctx.consumeAttachWarning?.();
-      if (attachWarning) ctx.note(attachWarning);
-
       const format = parseFormatFlag(ctx.args.flags.format);
       if (ctx.args.flags.filter === true) {
         throw new StepError("--filter takes a URL substring");
@@ -1806,6 +1896,7 @@ export const inspectionCommands: CommandDef[] = [
             )
           : undefined;
 
+      const shouldArm = Boolean(ctx.args.flags.arm);
       const shouldClear = Boolean(ctx.args.flags.clear);
       const hasQueryFlags =
         Boolean(ctx.args.flags.static) ||
@@ -1815,6 +1906,122 @@ export const inspectionCommands: CommandDef[] = [
         types !== undefined ||
         ctx.args.flags.format !== undefined ||
         Boolean(ctx.savingToFile);
+
+      // Zero-CDP native passive network capture (`--arm`, strict `native` mode, or non-CDP tabs with armed captures)
+      if (
+        ctx.native?.preferred &&
+        ctx.native?.available &&
+        typeof ctx.native.netRead === "function" &&
+        (shouldArm || ctx.native.strict || !ctx.isCdpAttached?.())
+      ) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          if (shouldArm && typeof ctx.native.netArm === "function") {
+            const pattern =
+              typeof ctx.args.flags.filter === "string"
+                ? ctx.args.flags.filter
+                : undefined;
+            await ctx.native.netArm(tabId, {
+              urlPatterns: pattern ? [pattern] : ["*"],
+            });
+            ctx.note(
+              `armed zero-CDP network capture${pattern ? ` (${pattern})` : ""}`,
+            );
+            return;
+          }
+          if (
+            shouldClear &&
+            !hasQueryFlags &&
+            typeof ctx.native.netClear === "function"
+          ) {
+            const cleared = await ctx.native.netClear(tabId);
+            ctx.setMeta?.({ itemCount: cleared.cleared });
+            ctx.note(
+              `cleared ${cleared.cleared} native captured request${cleared.cleared === 1 ? "" : "s"}`,
+            );
+            return;
+          }
+          const nativeRes = await ctx.native.netRead(
+            tabId,
+            filter ? { pattern: filter } : undefined,
+          );
+          if (nativeRes.entries.length > 0 || ctx.native.strict) {
+            const matched = nativeRes.entries
+              .map((entry, idx) => ({ id: entry.index || idx + 1, entry }))
+              .filter(({ entry }) => {
+                if (
+                  methods &&
+                  !methods.has((entry.method ?? "GET").toUpperCase())
+                ) {
+                  return false;
+                }
+                if (filter && !entry.url.toLowerCase().includes(filter)) {
+                  return false;
+                }
+                if (
+                  statusExpr &&
+                  !matchesStatusFilter(statusExpr, entry.status, undefined)
+                ) {
+                  return false;
+                }
+                return true;
+              });
+            if (shouldClear && typeof ctx.native.netClear === "function") {
+              const clearNative = () => {
+                void ctx.native.netClear?.(tabId).catch(() => {});
+              };
+              if (ctx.onAfterOutput) ctx.onAfterOutput(clearNative);
+              else clearNative();
+            }
+            ctx.setMeta?.({ itemCount: matched.length });
+            if (!matched.length) {
+              ctx.print(
+                ctx.savingToFile
+                  ? format === "json"
+                    ? "[]"
+                    : ""
+                  : "(no requests; run `requests --arm` to capture without CDP)",
+              );
+              return;
+            }
+            const max = outputCap(
+              ctx.args.flags.max,
+              ctx.savingToFile ? true : undefined,
+              ctx.full,
+            );
+            const hint =
+              "add --filter, --method, --status, raise --max all (up to 75,000), or use --path <file> / --save";
+            if (format === "json") {
+              const payload = matched.map(({ id, entry }) => ({
+                id,
+                method: entry.method,
+                status: entry.status ?? null,
+                url: entry.url,
+                contentType: entry.contentType,
+                truncated: entry.truncated,
+                timestamp: entry.timestamp,
+              }));
+              printCapped(ctx, compactJson(payload), max, hint, false);
+              return;
+            }
+            const lines = matched.map(({ id, entry }) => {
+              return `#${id} ${entry.method} ${entry.status} ${entry.url}`;
+            });
+            ctx.note("zero-CDP native capture");
+            printCapped(ctx, lines.join("\n"), max, hint, true);
+            return;
+          }
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
+      const tab = await ctx.tab();
+      const attachWarning = ctx.consumeAttachWarning?.();
+      if (attachWarning) ctx.note(attachWarning);
 
       if (shouldClear && !hasQueryFlags) {
         const cleared = tab.requests.length;
@@ -1928,11 +2135,77 @@ export const inspectionCommands: CommandDef[] = [
     },
     maxArgs: 1,
     async run(ctx) {
+      const id = Number(positional(ctx.args, 0, "<id>").replace(/^#/, ""));
+      const bodyOnly = Boolean(ctx.args.flags["body-only"]);
+      const wantBody = Boolean(ctx.args.flags.body) || bodyOnly;
+      const format = parseFormatFlag(ctx.args.flags.format);
+      const max = outputCap(
+        ctx.args.flags.max,
+        ctx.savingToFile ? true : undefined,
+        ctx.full,
+      );
+      const hint =
+        "use --body-only --path <file> or --save to export the complete response body";
+
+      // Zero-CDP native captured request lookup when CDP isn't attached or in strict native mode
+      if (
+        ctx.native?.preferred &&
+        ctx.native?.available &&
+        typeof ctx.native.netRead === "function" &&
+        (ctx.native.strict || !ctx.isCdpAttached?.())
+      ) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          const nativeRes = await ctx.native.netRead(tabId);
+          const nativeEntry =
+            Number.isInteger(id) && id >= 1
+              ? (nativeRes.entries.find((e) => e.index === id) ??
+                nativeRes.entries[id - 1])
+              : undefined;
+          if (nativeEntry) {
+            if (bodyOnly) {
+              const body = nativeEntry.body ?? "";
+              printCapped(ctx, body, max, hint, false);
+              return;
+            }
+            if (format === "json") {
+              printCapped(
+                ctx,
+                compactJson({ id, ...nativeEntry }),
+                max,
+                hint,
+                false,
+              );
+              return;
+            }
+            const lines = [
+              `${nativeEntry.method} ${nativeEntry.url}`,
+              `Status: ${nativeEntry.status}${nativeEntry.contentType ? `  Type: ${nativeEntry.contentType}` : ""}`,
+              ...(wantBody && nativeEntry.body !== undefined
+                ? ["Body:", nativeEntry.body]
+                : []),
+            ];
+            ctx.note("zero-CDP native capture");
+            printCapped(ctx, lines.join("\n"), max, hint, false);
+            return;
+          }
+          if (ctx.native.strict) {
+            throw new StepError(
+              `No native captured request #${id}. Run \`requests --arm\` and \`requests\` first`,
+            );
+          }
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
       const tab = await ctx.tab();
       const attachWarning = ctx.consumeAttachWarning?.();
       if (attachWarning) ctx.note(attachWarning);
 
-      const id = Number(positional(ctx.args, 0, "<id>").replace(/^#/, ""));
       const entry = tab.requests.find((item) => item.id === id);
       if (!entry) {
         throw new StepError(
@@ -1942,17 +2215,7 @@ export const inspectionCommands: CommandDef[] = [
         );
       }
 
-      const bodyOnly = Boolean(ctx.args.flags["body-only"]);
-      const wantBody = Boolean(ctx.args.flags.body) || bodyOnly;
-      const format = parseFormatFlag(ctx.args.flags.format);
       const bodyTimeout = timeoutFlag(ctx.args, BODY_TIMEOUT_MS);
-      const max = outputCap(
-        ctx.args.flags.max,
-        ctx.savingToFile ? true : undefined,
-        ctx.full,
-      );
-      const hint =
-        "use --body-only --path <file> or --save to export the complete response body";
 
       const { request, response, failure } = entry;
       let bodyText: string | undefined;

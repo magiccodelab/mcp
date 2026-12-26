@@ -1,6 +1,6 @@
 {
   "name": "@browsermcp/mcp",
-  "version": "2.7.2",
+  "version": "2.8.0",
   "description": "MCP server for browser automation using Browser MCP",
   "author": "Browser MCP",
   "license": "Apache-2.0",

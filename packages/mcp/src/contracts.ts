@@ -13,7 +13,10 @@ import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { CDPSession, Page } from "playwright-core";
 
 import {
+  CANCEL_CAPABILITY,
   DEFAULT_INSTANCE_CAPABILITY,
+  STRUCTURED_ERRORS_CAPABILITY,
+  WINDOW_OPS_CAPABILITY,
   type AppInfo,
   type CleanupPolicy,
   type CleanupReason,
@@ -23,7 +26,10 @@ import {
   type DiagnosticEvent,
   type DiagnosticEventLevel,
   type ExposedTab,
+  type ExposedTabGroup,
+  type ExposedWindow,
   type ExtensionDiagnostics,
+  type ExtensionErrorCode,
   type NativeCaptureFallbackReason,
   type NativeCaptureFormat,
   type NativeCaptureVisibleTabParams,
@@ -34,21 +40,30 @@ import {
   type NativeInteractAction,
   type NativeNetCaptureConfig,
   type NativeScriptWorld,
+  type NativeTabGroupInfo,
   type NativeTabInfo,
   type NativeWaitUntil,
+  type NativeWindowInfo,
   type ProtectTabParams,
   type ProtectTabResult,
+  type RelayCancelMessage,
   type ReleaseTabDebuggerParams,
   type ReleaseTabDebuggerResult,
   type SessionCleanupAction,
   type SessionGroupInfo,
   type SetDefaultInstanceMessage,
+  type TabGroupColor,
   type TabOrigin,
   type TabWindowState,
   type WelcomeMessage,
 } from "@browsermcp/protocol";
 
-export { DEFAULT_INSTANCE_CAPABILITY };
+export {
+  CANCEL_CAPABILITY,
+  DEFAULT_INSTANCE_CAPABILITY,
+  STRUCTURED_ERRORS_CAPABILITY,
+  WINDOW_OPS_CAPABILITY,
+};
 export type {
   AppInfo,
   CleanupPolicy,
@@ -59,7 +74,10 @@ export type {
   DiagnosticEvent,
   DiagnosticEventLevel,
   ExposedTab,
+  ExposedTabGroup,
+  ExposedWindow,
   ExtensionDiagnostics,
+  ExtensionErrorCode,
   NativeCaptureFallbackReason,
   NativeCaptureFormat,
   NativeCaptureVisibleTabParams,
@@ -70,15 +88,19 @@ export type {
   NativeInteractAction,
   NativeNetCaptureConfig,
   NativeScriptWorld,
+  NativeTabGroupInfo,
   NativeTabInfo,
   NativeWaitUntil,
+  NativeWindowInfo,
   ProtectTabParams,
   ProtectTabResult,
+  RelayCancelMessage,
   ReleaseTabDebuggerParams,
   ReleaseTabDebuggerResult,
   SessionCleanupAction,
   SessionGroupInfo,
   SetDefaultInstanceMessage,
+  TabGroupColor,
   TabOrigin,
   TabWindowState,
   WelcomeMessage,
@@ -120,6 +142,9 @@ export type SessionKind = "mcp" | "cli" | "api";
  */
 export type SessionMode = "auto" | "native" | "debugger";
 
+/** Concurrency isolation granularity for a task session (`"tab-group"` default, or dedicated `"window"`) */
+export type SessionIsolation = "tab-group" | "window";
+
 /** Sent by a thin MCP process or CLI client right after connecting */
 export type ClientHello = {
   type: "hello";
@@ -141,6 +166,10 @@ export type ClientHello = {
     persistent?: boolean;
     /** Target browser instance ID (`--instance` / `BROWSERMCP_INSTANCE`) or label */
     instanceId?: string;
+    /** Target window ID for window-pinned sessions */
+    windowId?: number;
+    /** Isolation preference (`"tab-group"` default, or `"window"` for dedicated worker windows) */
+    isolation?: SessionIsolation;
     /** Execution mode preference (`"auto"` default for CLI/MCP, `"native"` or `"debugger"`) */
     mode?: SessionMode;
   };
@@ -208,6 +237,12 @@ export type CliStepResult = {
   output?: string;
   notes?: string[];
   error?: string;
+  /** Structured error code for programmatic recovery */
+  errorCode?: string;
+  /** Whether the failure is transient and safe to retry */
+  retryable?: boolean;
+  /** Concise actionable recovery hint */
+  recoveryHint?: string;
   /** File path written by `--path` or `--save` */
   savedPath?: string;
   /** Raw byte length written to `savedPath` */
@@ -223,11 +258,35 @@ export type CliStepResult = {
 /** Execution options shared by CLI `command/run` and `CommandEngine.runCommands` */
 export type RunOptions = {
   bail?: boolean;
+  /** Per-call file IO bridge (avoids mutating shared `SessionInfo.io` across concurrent callers) */
+  io?: SessionIO;
   instanceId?: string;
+  /** Per-call target Chrome window ID */
+  windowId?: number;
+  /** Per-call target public tab ID (does not overwrite `session.currentTabId`) */
+  tabId?: number;
   showCursor?: boolean;
   mode?: SessionMode;
   /** Disable 10K/75K inline read truncation (up to `FILE_OUTPUT_CAP`) */
   full?: boolean;
+  /** Cancellation signal triggered by RPC timeout or client disconnect */
+  signal?: AbortSignal;
+  /** Execute batch steps concurrently when supported */
+  parallel?: boolean;
+  /** Concurrency limit when `parallel` is true */
+  concurrency?: number;
+};
+
+/** Optional per-call context forwarded to `CommandEngine.callTool()` */
+export type ToolCallOptions = {
+  io?: SessionIO;
+  signal?: AbortSignal;
+  instanceId?: string;
+  windowId?: number;
+  tabId?: number;
+  mode?: SessionMode;
+  parallel?: boolean;
+  concurrency?: number;
 };
 
 export type CliPageInfo = {
@@ -254,6 +313,12 @@ export type CliRunResult = {
   pausedNotice?: string;
   images?: CliImageRef[];
   error?: string;
+  /** Structured error code when `ok` is false */
+  errorCode?: string;
+  /** Whether the top-level failure is transient and retryable */
+  retryable?: boolean;
+  /** Concise actionable recovery hint */
+  recoveryHint?: string;
   exitCode: 0 | 1 | 2;
 };
 
@@ -266,6 +331,8 @@ export type SessionSummary = {
   instanceId?: string;
   instanceLabel?: string;
   instanceSource?: InstanceResolutionSource;
+  windowId?: number;
+  isolation?: SessionIsolation;
   groupColor?: string;
   currentTabId: number | null;
   tabs: Array<{ tabId: number; origin: TabOrigin }>;
@@ -281,7 +348,17 @@ export type ClientToDaemonMethods = {
   /** The tool definitions, from the daemon, so every thin process sees the newest tools */
   "tools/list": { params: Record<string, never>; result: { tools: Tool[] } };
   "tools/call": {
-    params: { name: string; arguments?: Record<string, unknown> };
+    params: {
+      name: string;
+      arguments?: Record<string, unknown>;
+      sessionId?: string;
+      instanceId?: string;
+      windowId?: number;
+      tabId?: number;
+      mode?: SessionMode;
+      parallel?: boolean;
+      concurrency?: number;
+    };
     result: CallToolResult;
   };
   /** Executes CLI single command, pre-tokenized argv, or batch steps in a task session */
@@ -291,16 +368,27 @@ export type ClientToDaemonMethods = {
       commands: CommandInput;
       bail?: boolean;
       instanceId?: string;
+      windowId?: number;
+      tabId?: number;
       capabilities?: Capability[];
       mode?: SessionMode;
       full?: boolean;
+      parallel?: boolean;
+      concurrency?: number;
+      /** Explicit hint that this read-only invocation may safely retry once on transient daemon disconnect */
+      idempotent?: boolean;
     };
     result: CliRunResult;
   };
   "session/new": {
     params: {
       id?: string;
+      name?: string;
+      groupColor?: string;
       instanceId?: string;
+      windowId?: number;
+      newWindow?: boolean;
+      isolation?: SessionIsolation;
       clientName?: string;
       mode?: SessionMode;
     };
@@ -386,15 +474,47 @@ export type DaemonToClientMethods = {
   };
 };
 
+export type RpcErrorPayload = {
+  message: string;
+  code?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  details?: Record<string, unknown>;
+};
+
 export type RpcRequest = { id: number; method: string; params?: unknown };
 export type RpcResponse =
   | { id: number; result: unknown }
-  | { id: number; error: { message: string } };
+  | { id: number; error: RpcErrorPayload };
 
 // --- Command engine ↔ relay (in the daemon) ---
 
 /** A tab as the backend reports it: `tabId` is unique across browsers, with `browser` slot ID and fixed `instanceId` */
 export type BackendTab = ExposedTab & { browser: string; instanceId: string };
+
+/** A window as the backend reports it across connected browsers */
+export type BackendWindow = ExposedWindow & {
+  browser: string;
+  instanceId: string;
+};
+
+/** A tab group as the backend reports it across connected browsers */
+export type BackendTabGroup = ExposedTabGroup & {
+  browser: string;
+  instanceId: string;
+};
+
+/** Public native window descriptor returned by the zero-debugger native extension channel */
+export type NativeWindowSummary = NativeWindowInfo & {
+  browser: string;
+  instanceId: string;
+};
+
+/** Public native tab group descriptor returned by the zero-debugger native extension channel */
+export type NativeTabGroupSummary = NativeTabGroupInfo & {
+  browser: string;
+  instanceId: string;
+};
 
 /** Public native tab descriptor returned by the zero-debugger native extension channel */
 export type NativeTabSummary = Omit<NativeTabInfo, "id"> & {
@@ -436,6 +556,18 @@ export type BrowserSummary = {
   isDefault?: boolean;
   /** Cleanup policy configured in Extension Settings */
   cleanupPolicy?: CleanupPolicy;
+  /** Number of normal windows currently reported by this browser profile */
+  windowCount?: number;
+  /** In-flight daemon → extension requests awaiting response on this browser slot */
+  inFlightRequests?: number;
+  /** Number of tabs with active `chrome.debugger` / Playwright claims on this slot */
+  attachedTabCount?: number;
+  /** Number of reconnects observed for this slot since daemon start */
+  reconnectCount?: number;
+  /** Last observed application-level ping round-trip latency in milliseconds */
+  lastPingRttMs?: number;
+  /** Current outbound WebSocket buffered bytes for backpressure telemetry */
+  wsBufferedBytes?: number;
 };
 
 /** Supported output formats for the `screenshot` command and tiled capture pipeline */
@@ -534,6 +666,10 @@ export interface BrowserBackend {
   resolveDefaultBrowser?(): ResolvedDefaultBrowser | null;
   /** The tabs the connected browsers report */
   tabs(): BackendTab[];
+  /** Normal windows reported by connected browsers (`windowOps` capability) */
+  windows?(): BackendWindow[];
+  /** Tab groups reported by connected browsers (`windowOps` capability) */
+  groups?(): BackendTabGroup[];
   /** The tab with this ID, waiting briefly for one its browser doesn't list yet */
   findTab(tabId: number): Promise<BackendTab | undefined>;
   /** Returns the owning browser slot ID for a known public tab ID, if tracked */
@@ -546,6 +682,9 @@ export interface BrowserBackend {
     url?: string;
     session: SessionGroupInfo;
     browser?: string;
+    windowId?: number;
+    newWindow?: boolean;
+    active?: boolean;
   }): Promise<number>;
   closeTab(tabId: number): Promise<void>;
   activateTab(tabId: number): Promise<void>;
@@ -604,10 +743,14 @@ export interface BrowserBackend {
     url?: string;
     session: SessionGroupInfo;
     instanceId?: string;
+    windowId?: number;
+    newWindow?: boolean;
+    active?: boolean;
     groupColor?: string;
     waitUntil?: NativeWaitUntil;
     timeoutMs?: number;
     netCapture?: NativeNetCaptureConfig;
+    signal?: AbortSignal;
   }): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
   nativeNavigateTab?(
     tabId: number,
@@ -616,6 +759,7 @@ export interface BrowserBackend {
       waitUntil?: NativeWaitUntil;
       timeoutMs?: number;
       netCapture?: NativeNetCaptureConfig;
+      signal?: AbortSignal;
     },
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
   nativeReloadTab?(
@@ -625,6 +769,7 @@ export interface BrowserBackend {
       waitUntil?: NativeWaitUntil;
       timeoutMs?: number;
       netCapture?: NativeNetCaptureConfig;
+      signal?: AbortSignal;
     },
   ): Promise<{ tab: NativeTabSummary; redirectChain: string[] }>;
   nativeActivateTab?(
@@ -639,6 +784,7 @@ export interface BrowserBackend {
       args?: unknown[];
       world?: NativeScriptWorld;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ value: unknown }>;
   nativeInteract?(
@@ -647,6 +793,7 @@ export interface BrowserBackend {
       action: NativeInteractAction;
       params?: Record<string, unknown>;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ value: unknown }>;
   nativeWait?(
@@ -662,6 +809,7 @@ export interface BrowserBackend {
       domQuiet?: number | NativeDomQuietConfig;
       timeoutMs?: number;
       pollMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{
     matched: boolean;
@@ -685,6 +833,58 @@ export interface BrowserBackend {
     tabId: number,
     options?: { disarm?: boolean },
   ): Promise<{ cleared: number; disarmed: boolean }>;
+  // --- Zero-debugger native window & tab-group operations (`windowOps`) ---
+  nativeListWindows?(options?: {
+    instanceId?: string;
+    populateTabs?: boolean;
+  }): Promise<NativeWindowSummary[]>;
+  nativeCreateWindow?(options?: {
+    url?: string;
+    instanceId?: string;
+    focused?: boolean;
+    state?: "normal" | "minimized" | "maximized";
+    incognito?: boolean;
+    sessionId?: string;
+    groupTitle?: string;
+    groupColor?: string;
+    left?: number;
+    top?: number;
+    width?: number;
+    height?: number;
+    waitUntil?: NativeWaitUntil;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{ window: NativeWindowSummary; tab?: NativeTabSummary }>;
+  nativeCloseWindow?(
+    windowId: number,
+    options?: { instanceId?: string; forceAiOnly?: boolean },
+  ): Promise<{ closed: boolean; closedTabIds?: number[] }>;
+  nativeUpdateWindow?(
+    windowId: number,
+    options: {
+      instanceId?: string;
+      focused?: boolean;
+      state?: "normal" | "minimized" | "maximized" | "fullscreen";
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
+    },
+  ): Promise<{ window: NativeWindowSummary }>;
+  nativeListGroups?(options?: {
+    instanceId?: string;
+    windowId?: number;
+    sessionId?: string;
+  }): Promise<NativeTabGroupSummary[]>;
+  nativeUpdateGroup?(
+    groupId: number,
+    options: {
+      instanceId?: string;
+      title?: string;
+      color?: string;
+      collapsed?: boolean;
+    },
+  ): Promise<{ group: NativeTabGroupSummary }>;
 
   on<E extends keyof BackendEvents>(
     event: E,
@@ -734,6 +934,10 @@ export type SessionInfo = {
   capabilities: Capability[];
   /** Explicit browser instance binding (`instance-xxxxxx`, slot `id`, or label) */
   instanceId?: string;
+  /** Optional target window ID pinned to this session */
+  windowId?: number;
+  /** Optional concurrency isolation granularity (`"tab-group"` default or `"window"`) */
+  isolation?: SessionIsolation;
   /** Optional preferred Chrome tab group color */
   groupColor?: string;
   /** Reverse calls to the active thin/CLI client */
@@ -752,6 +956,8 @@ export interface SessionRegistry {
     clientName?: string;
     capabilities?: Capability[];
     instanceId?: string;
+    windowId?: number;
+    isolation?: SessionIsolation;
     io: SessionIO;
   }): SessionInfo;
   get(sessionId: string): SessionSummary | undefined;
@@ -782,6 +988,7 @@ export interface CommandEngine {
     sessionId: string,
     name: string,
     args: Record<string, unknown> | undefined,
+    options?: ToolCallOptions,
   ): Promise<CallToolResult>;
   runCommands(
     sessionId: string,

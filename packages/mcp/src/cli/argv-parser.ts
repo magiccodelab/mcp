@@ -1,3 +1,4 @@
+import { parseCommands } from "@/commands/parser";
 import type { Capability, CommandInput, SessionMode } from "@/contracts";
 
 const AVAILABLE_CAPABILITIES: readonly Capability[] = ["cdp"];
@@ -5,7 +6,7 @@ const AVAILABLE_MODES: readonly SessionMode[] = ["auto", "native", "debugger"];
 
 /** Known command flags whose `--flag=value` form should be expanded to `["--flag", "value"]` for the command parser */
 const EXPANDABLE_COMMAND_FLAG =
-  /^--(format|quality|scale|max-side|timeout|path|world|quiet|depth|max|filter|in|button|modifiers|text|gone|gone-target|response|wait-until|url|fn|name|domain|same-site|sameSite|expires|instance|browser|offset|limit|role|level|method|status|type)=(.+)$/;
+  /^--(format|quality|scale|max-side|timeout|path|world|quiet|depth|max|filter|in|button|modifiers|text|gone|gone-target|response|wait-until|wait-nav|url|fn|name|domain|same-site|sameSite|expires|instance|browser|offset|limit|role|level|method|status|type|tab|window|state|session|color|isolation|concurrency)=(.+)$/;
 
 export class CliUsageError extends Error {
   readonly exitCode = 2 as const;
@@ -15,13 +16,19 @@ export type GlobalOptions = {
   sessionId?: string;
   sessionExplicit: boolean;
   instanceId?: string;
+  windowId?: number;
+  tabId?: number;
   port?: number;
   mode?: SessionMode;
   capabilities: Capability[];
   json: boolean;
   quiet: boolean;
   full: boolean;
+  /** True when `--full` (not `--no-cap`) was supplied before the command name */
+  fullFlagBeforeCommand?: boolean;
   bail: boolean;
+  parallel: boolean;
+  concurrency?: number;
   stdin: boolean;
   help: boolean;
   version: boolean;
@@ -75,6 +82,25 @@ function parseCaps(raw: string): Capability[] {
     );
   }
   return requested as Capability[];
+}
+
+function parsePositiveIntOption(
+  flag: string,
+  raw: string,
+  max?: number,
+): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new CliUsageError(`Invalid ${flag} value: ${raw}`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (value <= 0 || (max !== undefined && value > max)) {
+    throw new CliUsageError(
+      max !== undefined
+        ? `${flag} must be an integer between 1 and ${max}`
+        : `${flag} must be a positive integer`,
+    );
+  }
+  return value;
 }
 
 function parseMode(raw: string): SessionMode {
@@ -142,10 +168,17 @@ function stripTrailingGlobalFlags(
   command?: string,
 ): string[] {
   const remaining: string[] = [];
-  const allowTrailingLongInstance = allowInstanceFlag || command !== "tab";
+  const allowTrailingLongInstance =
+    allowInstanceFlag || (command !== "tab" && command !== "window");
   const allowTrailingShortInstance =
     allowInstanceFlag ||
-    (command !== "snapshot" && command !== "find" && command !== "tab");
+    (command !== "snapshot" &&
+      command !== "find" &&
+      command !== "tab" &&
+      command !== "window");
+  const keepCommandWindowFlag =
+    command === "tab" || command === "session" || command === "window";
+  const keepCommandSessionFlag = command === "tab" && tokens[0] === "list";
 
   for (let i = 0; i < tokens.length; i++) {
     const raw = tokens[i];
@@ -179,9 +212,26 @@ function stripTrailingGlobalFlags(
       options.bail = true;
     } else if (flag === "--keep-going" && inline === undefined) {
       options.bail = false;
+    } else if (flag === "--parallel" && inline === undefined) {
+      options.parallel = true;
+    } else if (flag === "--concurrency") {
+      const { value, consumedNext } = requireValue(flag, inline, tokens[i + 1]);
+      options.concurrency = parsePositiveIntOption(flag, value, 16);
+      if (consumedNext) i++;
+    } else if (flag === "--tab") {
+      const { value, consumedNext } = requireValue(flag, inline, tokens[i + 1]);
+      options.tabId = parsePositiveIntOption(flag, value);
+      if (consumedNext) i++;
+    } else if (flag === "--window" && !keepCommandWindowFlag) {
+      const { value, consumedNext } = requireValue(flag, inline, tokens[i + 1]);
+      options.windowId = parsePositiveIntOption(flag, value);
+      if (consumedNext) i++;
     } else if ((flag === "-h" || flag === "--help") && inline === undefined) {
       options.help = true;
-    } else if (flag === "-s" || flag === "--session") {
+    } else if (
+      (flag === "-s" || flag === "--session") &&
+      !keepCommandSessionFlag
+    ) {
       const { value, consumedNext } = requireValue(flag, inline, tokens[i + 1]);
       options.sessionId = value;
       options.sessionExplicit = true;
@@ -282,6 +332,9 @@ const VALUE_TAKING_GLOBAL_FLAGS = new Set([
   "--port",
   "--mode",
   "--caps",
+  "--tab",
+  "--window",
+  "--concurrency",
 ]);
 
 /**
@@ -373,16 +426,14 @@ export function parseBatchInput(raw: string): CommandInput {
     return { kind: "batch", steps };
   }
 
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith("#"));
-  if (lines.length === 0) {
+  // Reuse `parseCommands` so multiline `eval` blocks and multiline `cdp` JSON are preserved intact
+  const parsedLines = parseCommands(raw);
+  if (parsedLines.length === 0) {
     throw new CliUsageError("No commands in batch stdin");
   }
   return {
     kind: "batch",
-    steps: lines.map((input) => ({ kind: "lines", input })),
+    steps: parsedLines.map((entry) => ({ kind: "lines", input: entry.source })),
   };
 }
 
@@ -403,6 +454,7 @@ export async function parseCliArgv(
     quiet: false,
     full: false,
     bail: true,
+    parallel: false,
     stdin: false,
     help: false,
     version: false,
@@ -466,10 +518,11 @@ export async function parseCliArgv(
     } else if ((flag === "-q" || flag === "--quiet") && inline === undefined) {
       options.quiet = true;
       index++;
-    } else if (
-      (flag === "--full" || flag === "--no-cap") &&
-      inline === undefined
-    ) {
+    } else if (flag === "--full" && inline === undefined) {
+      options.full = true;
+      options.fullFlagBeforeCommand = true;
+      index++;
+    } else if (flag === "--no-cap" && inline === undefined) {
       options.full = true;
       index++;
     } else if (flag === "--bail" && inline === undefined) {
@@ -478,6 +531,33 @@ export async function parseCliArgv(
     } else if (flag === "--keep-going" && inline === undefined) {
       options.bail = false;
       index++;
+    } else if (flag === "--parallel" && inline === undefined) {
+      options.parallel = true;
+      index++;
+    } else if (flag === "--concurrency") {
+      const { value, consumedNext } = requireValue(
+        flag,
+        inline,
+        argv[index + 1],
+      );
+      options.concurrency = parsePositiveIntOption(flag, value, 16);
+      index += consumedNext ? 2 : 1;
+    } else if (flag === "--tab") {
+      const { value, consumedNext } = requireValue(
+        flag,
+        inline,
+        argv[index + 1],
+      );
+      options.tabId = parsePositiveIntOption(flag, value);
+      index += consumedNext ? 2 : 1;
+    } else if (flag === "--window") {
+      const { value, consumedNext } = requireValue(
+        flag,
+        inline,
+        argv[index + 1],
+      );
+      options.windowId = parsePositiveIntOption(flag, value);
+      index += consumedNext ? 2 : 1;
     } else if (flag === "--stdin" && inline === undefined) {
       options.stdin = true;
       index++;
@@ -570,6 +650,16 @@ export async function parseCliArgv(
 
   if (command === "session") {
     const subcommand = args[0];
+    if (subcommand === "gc") {
+      if (args.length > 1) {
+        throw new CliUsageError("Usage: browsermcp session gc");
+      }
+      return {
+        kind: "run",
+        options,
+        input: { kind: "argv", argv: ["session", "gc"] },
+      };
+    }
     if (
       subcommand !== "new" &&
       subcommand !== "list" &&
@@ -577,7 +667,7 @@ export async function parseCliArgv(
       subcommand !== "close"
     ) {
       throw new CliUsageError(
-        "Usage: browsermcp session new|list|info|close [--all]",
+        "Usage: browsermcp session new|list|info|gc|close [--all]",
       );
     }
     return {
@@ -585,7 +675,7 @@ export async function parseCliArgv(
       options,
       command: "session",
       subcommand,
-      args: args.slice(1),
+      args: expandCommandEqualsFlags(args.slice(1)),
     };
   }
 
@@ -647,8 +737,12 @@ export async function parseCliArgv(
         normalizedArgs.push("--strict");
         continue;
       }
+      if (flag === "--fix" && inline === undefined) {
+        normalizedArgs.push("--fix");
+        continue;
+      }
       throw new CliUsageError(
-        `Unexpected argument for doctor: ${args[i]}. Usage: browsermcp doctor [--port <p>] [--max-events <n>] [--strict] [--json]`,
+        `Unexpected argument for doctor: ${args[i]}. Usage: browsermcp doctor [--port <p>] [--max-events <n>] [--strict] [--fix] [--json]`,
       );
     }
     return {
@@ -752,7 +846,10 @@ export async function parseCliArgv(
     };
   }
 
-  if (command === "batch") {
+  if (command === "batch" || command === "parallel") {
+    if (command === "parallel") {
+      options.parallel = true;
+    }
     const hasStdinFlag =
       options.stdin ||
       args.includes("--stdin") ||
@@ -762,7 +859,7 @@ export async function parseCliArgv(
     );
     if (hasStdinFlag && positionalArgs.length > 0) {
       throw new CliUsageError(
-        "batch takes either positional command strings or --stdin, not both",
+        `${command} takes either positional command strings or --stdin, not both`,
       );
     }
     if (hasStdinFlag) {
@@ -774,14 +871,14 @@ export async function parseCliArgv(
     }
     if (positionalArgs.length === 0) {
       throw new CliUsageError(
-        "Missing batch commands. Pass quoted command strings or use `batch --stdin`",
+        `Missing ${command} commands. Pass quoted command strings or use \`${command} --stdin\``,
       );
     }
     const steps = positionalArgs
       .flatMap((entry) => splitBatchPositionalSteps(entry))
       .map((input) => ({ kind: "lines" as const, input }));
     if (steps.length === 0) {
-      throw new CliUsageError("No commands in batch input");
+      throw new CliUsageError(`No commands in ${command} input`);
     }
     return { kind: "run", options, input: { kind: "batch", steps } };
   }
@@ -842,12 +939,23 @@ export async function parseCliArgv(
     };
   }
 
+  // If user wrote `browsermcp --full screenshot`, forward `--full` to screenshot instead of treating it as `--no-cap`
+  const finalArgs = expandCommandEqualsFlags(args);
+  if (
+    command === "screenshot" &&
+    options.fullFlagBeforeCommand &&
+    !finalArgs.includes("--full")
+  ) {
+    finalArgs.unshift("--full");
+    options.full = false;
+  }
+
   return {
     kind: "run",
     options,
     input: {
       kind: "argv",
-      argv: [command, ...expandCommandEqualsFlags(args)],
+      argv: [command, ...finalArgs],
     },
   };
 }

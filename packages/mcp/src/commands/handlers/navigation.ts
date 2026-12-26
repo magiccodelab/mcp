@@ -180,31 +180,51 @@ export const navigationCommands: CommandDef[] = [
       const hasExplicitTimeout = ctx.args.flags.timeout !== undefined;
       const navTimeout = timeoutFlag(ctx.args, 30_000);
       const loadTimeout = hasExplicitTimeout ? navTimeout : 10_000;
-      const needsCdpWaitUntil = waitUntil !== undefined && waitUntil !== "load";
+      const needsCdpWaitUntil = waitUntil === "networkidle";
+      const nativeWaitUntil =
+        waitUntil === "commit"
+          ? "none"
+          : waitUntil === "domcontentloaded"
+            ? "loading"
+            : "complete";
 
-      if (needsCdpWaitUntil && ctx.native.strict) {
+      if (needsCdpWaitUntil && ctx.native?.strict) {
         throw new StepError(
-          `--wait-until ${waitUntil} requires CDP (omit --mode native or use --wait-until load)`,
+          `--wait-until ${waitUntil} requires CDP (omit --mode native or use --wait-until load|domcontentloaded|commit)`,
         );
       }
 
-      if (!needsCdpWaitUntil && ctx.native.preferred && ctx.native.available) {
+      if (
+        !needsCdpWaitUntil &&
+        ctx.native?.preferred &&
+        ctx.native?.available
+      ) {
         try {
           const existing = ctx.currentTabId();
           let targetTabId = existing;
           let finalUrl = url;
           let status = "complete";
           if (existing === null) {
-            const created = await ctx.native.ensureTabForGoto(url, navTimeout);
+            const created = await ctx.native.ensureTabForGoto(
+              url,
+              navTimeout,
+              nativeWaitUntil,
+            );
             targetTabId = created.tabId;
             finalUrl = created.tab?.url || url;
             status = created.tab?.status ?? "complete";
           } else {
-            const nav = await ctx.native.navigate(existing, url, navTimeout);
+            const nav = await ctx.native.navigate(
+              existing,
+              url,
+              navTimeout,
+              nativeWaitUntil,
+            );
             finalUrl = nav.tab.url || url;
             status = nav.tab.status ?? "complete";
           }
           if (
+            nativeWaitUntil === "complete" &&
             status !== "complete" &&
             targetTabId !== null &&
             hasExplicitTimeout
@@ -214,7 +234,9 @@ export const navigationCommands: CommandDef[] = [
               .catch(() => null);
             if (waited?.matched) status = "complete";
           }
-          if (status !== "complete") ctx.note("the page is still loading");
+          if (nativeWaitUntil === "complete" && status !== "complete") {
+            ctx.note("the page is still loading");
+          }
           if (finalUrl && finalUrl !== url && finalUrl !== `${url}/`) {
             ctx.note(`→ ${finalUrl}`);
           }
@@ -229,10 +251,10 @@ export const navigationCommands: CommandDef[] = [
 
       const page = await ctx.pageForGoto();
       await page.goto(url, {
-        waitUntil: needsCdpWaitUntil ? waitUntil : "commit",
+        waitUntil: waitUntil ?? "commit",
         timeout: navTimeout,
       });
-      if (!needsCdpWaitUntil && !(await waitForLoad(page, loadTimeout))) {
+      if (!waitUntil && !(await waitForLoad(page, loadTimeout, ctx.signal))) {
         ctx.note("the page is still loading");
       }
       if (page.url() !== url && page.url() !== `${url}/`) {
@@ -339,191 +361,243 @@ export const navigationCommands: CommandDef[] = [
       const timeout = timeoutFlag(ctx.args);
 
       // Zero-CDP native wait fast paths in auto/native modes
-      if (
-        ctx.native.preferred &&
-        ctx.native.available &&
-        !flags.network &&
-        flags.response === undefined
-      ) {
-        const parsedTarget = first ? parseTarget(first.text) : undefined;
-        const parsedGoneTarget =
-          typeof flags["gone-target"] === "string"
-            ? parseTarget(flags["gone-target"])
-            : undefined;
-        const targetSupportsNative =
-          (!parsedTarget || parsedTarget.kind === "css") &&
-          (!parsedGoneTarget || parsedGoneTarget.kind === "css");
-        if (targetSupportsNative) {
-          const tabId = ctx.native.requireTabId();
-          try {
-            if (flags.load) {
-              const res = await ctx.native.wait(tabId, { timeoutMs: timeout });
-              if (!res.matched) {
-                throw new StepError(
-                  `Timed out after ${timeout} ms waiting for page load`,
-                );
-              }
-              return;
-            }
-            if (typeof flags.text === "string") {
+      if (ctx.native?.preferred && ctx.native?.available && !flags.network) {
+        if (typeof flags.response === "string") {
+          const useNativeResponse =
+            (ctx.native.strict || !ctx.isCdpAttached?.()) &&
+            typeof ctx.native.netArm === "function";
+          if (useNativeResponse) {
+            const tabId = ctx.native.requireTabId();
+            const pattern = flags.response;
+            try {
+              await ctx.native.netArm!(tabId, {
+                urlPatterns: [pattern],
+              });
               const res = await ctx.native.wait(tabId, {
-                text: flags.text,
+                netCaptureMatch: pattern,
                 timeoutMs: timeout,
               });
               if (!res.matched) {
                 throw new StepError(
-                  `Timed out after ${timeout} ms waiting for the text ${JSON.stringify(flags.text)}`,
+                  `Timed out after ${timeout} ms waiting for a response matching ${JSON.stringify(pattern)}`,
+                );
+              }
+              if (res.capture) {
+                ctx.note(
+                  `${res.capture.status ?? ""} ${res.capture.url}`.trim(),
                 );
               }
               return;
-            }
-            if (typeof flags.gone === "string") {
-              const res = await ctx.native.wait(tabId, {
-                goneText: flags.gone,
-                timeoutMs: timeout,
-              });
-              if (!res.matched) {
-                throw new StepError(
-                  `Timed out after ${timeout} ms waiting for ${JSON.stringify(flags.gone)} to go away`,
-                );
+            } catch (error) {
+              if (error instanceof StepError) throw error;
+              if (ctx.native.strict || !isNativeFallbackError(error)) {
+                throw error;
               }
-              return;
             }
-            if (parsedGoneTarget && parsedGoneTarget.kind === "css") {
-              const deadline = Date.now() + timeout;
-              const selector = parsedGoneTarget.selector;
-              for (;;) {
-                const { value } = await ctx.native.executeScript(tabId, {
-                  world: "MAIN",
-                  args: [selector],
-                  code: `(sel) => {
-                    const isVisible = (el) => {
-                      if (!(el instanceof Element)) return false;
-                      const r = el.getBoundingClientRect();
-                      if (r.width === 0 && r.height === 0) return false;
-                      let cur = el;
-                      while (cur) {
-                        if (cur.hasAttribute("hidden")) return false;
-                        if (cur.getAttribute("aria-hidden") === "true") return false;
-                        const st = getComputedStyle(cur);
-                        if (
-                          st.display === "none" ||
-                          Number(st.opacity) === 0 ||
-                          (cur === el && (st.visibility === "hidden" || st.visibility === "collapse"))
-                        ) {
-                          return false;
-                        }
-                        const root = cur.getRootNode();
-                        cur =
-                          cur.parentElement ??
-                          (root instanceof ShadowRoot ? root.host : null);
-                      }
-                      return true;
-                    };
-                    const els = document.querySelectorAll(sel);
-                    for (const el of els) {
-                      if (isVisible(el)) return false;
-                    }
-                    return true;
-                  }`,
-                  timeoutMs: Math.max(200, deadline - Date.now()),
+          }
+        } else {
+          const parsedTarget = first ? parseTarget(first.text) : undefined;
+          const parsedGoneTarget =
+            typeof flags["gone-target"] === "string"
+              ? parseTarget(flags["gone-target"])
+              : undefined;
+          const targetSupportsNative =
+            (!parsedTarget || parsedTarget.kind === "css") &&
+            (!parsedGoneTarget || parsedGoneTarget.kind === "css");
+          if (targetSupportsNative) {
+            const tabId = ctx.native.requireTabId();
+            try {
+              if (flags.load) {
+                const res = await ctx.native.wait(tabId, {
+                  timeoutMs: timeout,
                 });
-                if (value) return;
-                if (Date.now() >= deadline) {
+                if (!res.matched) {
                   throw new StepError(
-                    `Timed out after ${timeout} ms waiting for ${parsedGoneTarget.source} to go away`,
+                    `Timed out after ${timeout} ms waiting for page load`,
                   );
                 }
-                await sleep(100);
+                return;
               }
-            }
-            if (typeof flags.url === "string") {
-              const urlOpt = flags.url.includes("*")
-                ? { urlRegex: urlGlobToRegexSource(flags.url) }
-                : { urlIncludes: flags.url };
-              const res = await ctx.native.wait(tabId, {
-                ...urlOpt,
-                timeoutMs: timeout,
-              });
-              if (!res.matched) {
-                throw new StepError(
-                  `Timed out after ${timeout} ms waiting for a URL matching ${flags.url}`,
-                );
+              if (typeof flags.text === "string") {
+                const res = await ctx.native.wait(tabId, {
+                  text: flags.text,
+                  timeoutMs: timeout,
+                });
+                if (!res.matched) {
+                  throw new StepError(
+                    `Timed out after ${timeout} ms waiting for the text ${JSON.stringify(flags.text)}`,
+                  );
+                }
+                return;
               }
-              return;
-            }
-            if (flags.quiet !== undefined) {
-              const quietMs = parseQuietMs(flags.quiet);
-              const settled = await waitNativeDomQuiet(
-                ctx,
-                tabId,
-                quietMs,
-                timeout,
-              );
-              if (!settled) {
-                throw new StepError(
-                  `Timed out after ${timeout} ms waiting for DOM quiet (${quietMs} ms)`,
-                );
+              if (typeof flags.gone === "string") {
+                const res = await ctx.native.wait(tabId, {
+                  goneText: flags.gone,
+                  timeoutMs: timeout,
+                });
+                if (!res.matched) {
+                  throw new StepError(
+                    `Timed out after ${timeout} ms waiting for ${JSON.stringify(flags.gone)} to go away`,
+                  );
+                }
+                return;
               }
-              return;
-            }
-            if (parsedTarget && parsedTarget.kind === "css") {
-              const res = await ctx.native.wait(tabId, {
-                selector: parsedTarget.selector,
-                timeoutMs: timeout,
-              });
-              if (!res.matched) {
-                throw new StepError(
-                  `Timed out after ${timeout} ms waiting for ${parsedTarget.source}`,
-                );
-              }
-              return;
-            }
-            if (typeof flags.fn === "string") {
-              const fnSrc = flags.fn;
-              const deadline = Date.now() + timeout;
-              for (;;) {
-                let value: unknown;
-                try {
-                  const res = await ctx.native.executeScript(tabId, {
-                    code: fnSrc,
-                    world: "MAIN",
-                    timeoutMs: Math.max(200, deadline - Date.now()),
+              if (parsedGoneTarget && parsedGoneTarget.kind === "css") {
+                const deadline = Date.now() + timeout;
+                const selector = parsedGoneTarget.selector;
+                for (;;) {
+                  if (ctx.signal?.aborted) throw new StepError("Wait aborted");
+                  const sliceBudget = Math.min(
+                    1_500,
+                    Math.max(100, deadline - Date.now()),
+                  );
+                  const { value } = await ctx.native.executeScript(tabId, {
+                    world: "ISOLATED",
+                    args: [selector, sliceBudget],
+                    code: `async (sel, maxWaitMs) => {
+                      const isVisible = (el) => {
+                        if (!(el instanceof Element)) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 && r.height === 0) return false;
+                        let cur = el;
+                        while (cur) {
+                          if (cur.hasAttribute("hidden")) return false;
+                          if (cur.getAttribute("aria-hidden") === "true") return false;
+                          const st = getComputedStyle(cur);
+                          if (
+                            st.display === "none" ||
+                            Number(st.opacity) === 0 ||
+                            (cur === el && (st.visibility === "hidden" || st.visibility === "collapse"))
+                          ) {
+                            return false;
+                          }
+                          const root = cur.getRootNode();
+                          cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+                        }
+                        return true;
+                      };
+                      const isGone = () => {
+                        for (const el of document.querySelectorAll(sel)) {
+                          if (isVisible(el)) return false;
+                        }
+                        return true;
+                      };
+                      if (isGone()) return true;
+                      if (document.hidden || typeof MutationObserver === "undefined") return false;
+                      return await new Promise((resolve) => {
+                        let done = false;
+                        const finish = (ok) => {
+                          if (done) return;
+                          done = true;
+                          clearTimeout(t);
+                          obs.disconnect();
+                          resolve(ok);
+                        };
+                        const obs = new MutationObserver(() => { if (isGone()) finish(true); });
+                        obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class", "hidden", "aria-hidden"] });
+                        const t = setTimeout(() => finish(isGone()), maxWaitMs);
+                      });
+                    }`,
+                    timeoutMs: Math.max(500, sliceBudget + 500),
                   });
-                  value = res.value;
-                } catch (error) {
-                  if (isPageClosedError(error)) throw error;
-                  const msg =
-                    error instanceof Error ? error.message : String(error);
-                  if (/SyntaxError/.test(msg)) {
-                    throw new StepError(msg.split("\n")[0]);
+                  if (value) return;
+                  if (Date.now() >= deadline) {
+                    throw new StepError(
+                      `Timed out after ${timeout} ms waiting for ${parsedGoneTarget.source} to go away`,
+                    );
                   }
-                  if (!ctx.native.strict && isNativeFallbackError(error)) {
-                    throw error;
-                  }
-                  // Transient runtime error while the DOM is updating; keep polling until timeout
-                  value = false;
+                  await sleep(200);
                 }
-                if (value) return;
-                if (Date.now() >= deadline) {
+              }
+              if (typeof flags.url === "string") {
+                const urlOpt = flags.url.includes("*")
+                  ? { urlRegex: urlGlobToRegexSource(flags.url) }
+                  : { urlIncludes: flags.url };
+                const res = await ctx.native.wait(tabId, {
+                  ...urlOpt,
+                  timeoutMs: timeout,
+                });
+                if (!res.matched) {
                   throw new StepError(
-                    `Timed out after ${timeout} ms waiting for condition`,
+                    `Timed out after ${timeout} ms waiting for a URL matching ${flags.url}`,
                   );
                 }
-                await sleep(100);
+                return;
               }
-            }
-          } catch (error) {
-            if (error instanceof StepError) throw error;
-            if (ctx.native.strict || !isNativeFallbackError(error)) {
-              const msg =
-                error instanceof Error ? error.message : String(error);
-              if (/timed?\s*out/i.test(msg)) {
-                throw new StepError(`Timed out after ${timeout} ms`);
+              if (flags.quiet !== undefined) {
+                const quietMs = parseQuietMs(flags.quiet);
+                const settled = await waitNativeDomQuiet(
+                  ctx,
+                  tabId,
+                  quietMs,
+                  timeout,
+                );
+                if (!settled) {
+                  throw new StepError(
+                    `Timed out after ${timeout} ms waiting for DOM quiet (${quietMs} ms)`,
+                  );
+                }
+                return;
               }
-              throw error;
+              if (parsedTarget && parsedTarget.kind === "css") {
+                const res = await ctx.native.wait(tabId, {
+                  selector: parsedTarget.selector,
+                  timeoutMs: timeout,
+                });
+                if (!res.matched) {
+                  throw new StepError(
+                    `Timed out after ${timeout} ms waiting for ${parsedTarget.source}`,
+                  );
+                }
+                return;
+              }
+              if (typeof flags.fn === "string") {
+                const fnSrc = flags.fn;
+                const deadline = Date.now() + timeout;
+                for (;;) {
+                  if (ctx.signal?.aborted) throw new StepError("Wait aborted");
+                  let value: unknown;
+                  try {
+                    const res = await ctx.native.executeScript(tabId, {
+                      code: fnSrc,
+                      world: "MAIN",
+                      timeoutMs: Math.max(200, deadline - Date.now()),
+                    });
+                    value = res.value;
+                  } catch (error) {
+                    if (isPageClosedError(error)) throw error;
+                    const msg =
+                      error instanceof Error ? error.message : String(error);
+                    if (/SyntaxError/.test(msg)) {
+                      throw new StepError(msg.split("\n")[0]);
+                    }
+                    if (!ctx.native.strict && isNativeFallbackError(error)) {
+                      throw error;
+                    }
+                    // Transient runtime error while the DOM is updating; keep polling until timeout
+                    value = false;
+                  }
+                  if (value) return;
+                  if (Date.now() >= deadline) {
+                    throw new StepError(
+                      `Timed out after ${timeout} ms waiting for condition`,
+                    );
+                  }
+                  await sleep(200);
+                }
+              }
+            } catch (error) {
+              if (error instanceof StepError) throw error;
+              if (ctx.native.strict || !isNativeFallbackError(error)) {
+                const msg =
+                  error instanceof Error ? error.message : String(error);
+                if (/timed?\s*out/i.test(msg)) {
+                  throw new StepError(`Timed out after ${timeout} ms`);
+                }
+                throw error;
+              }
+              // Fall through to CDP on CSP/unsupported native errors in `auto` mode
             }
-            // Fall through to CDP on CSP/unsupported native errors in `auto` mode
           }
         }
       }
@@ -663,6 +737,9 @@ export const navigationCommands: CommandDef[] = [
           sleep(Math.max(0, deadline - Date.now())).then(() => false),
         ]);
       while (!(await checkInTime())) {
+        if (ctx.signal?.aborted) {
+          throw new StepError("Wait aborted");
+        }
         if (Date.now() >= deadline) {
           throw new StepError(
             `Timed out after ${timeout} ms waiting for ${what}`,

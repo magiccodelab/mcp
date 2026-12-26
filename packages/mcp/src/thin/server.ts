@@ -99,9 +99,46 @@ export function createThinServer(options: ThinOptions) {
     CallToolRequestSchema,
     async (request): Promise<CallToolResult> => {
       try {
+        const rawArgs = request.params.arguments as
+          | Record<string, unknown>
+          | undefined;
+        const meta =
+          rawArgs && typeof rawArgs === "object"
+            ? {
+                ...(typeof rawArgs.session === "string" &&
+                rawArgs.session.trim()
+                  ? { sessionId: rawArgs.session.trim() }
+                  : {}),
+                ...(typeof rawArgs.instance === "string" &&
+                rawArgs.instance.trim()
+                  ? { instanceId: rawArgs.instance.trim() }
+                  : {}),
+                ...(typeof rawArgs.window === "number" &&
+                Number.isInteger(rawArgs.window)
+                  ? { windowId: rawArgs.window }
+                  : {}),
+                ...(typeof rawArgs.tab === "number" &&
+                Number.isInteger(rawArgs.tab)
+                  ? { tabId: rawArgs.tab }
+                  : {}),
+                ...(rawArgs.mode === "auto" ||
+                rawArgs.mode === "native" ||
+                rawArgs.mode === "debugger"
+                  ? { mode: rawArgs.mode as SessionMode }
+                  : {}),
+                ...(typeof rawArgs.parallel === "boolean"
+                  ? { parallel: rawArgs.parallel }
+                  : {}),
+                ...(typeof rawArgs.concurrency === "number" &&
+                Number.isInteger(rawArgs.concurrency)
+                  ? { concurrency: rawArgs.concurrency }
+                  : {}),
+              }
+            : undefined;
         return await daemon.toolsCall(
           request.params.name,
           request.params.arguments,
+          meta,
         );
       } catch (error) {
         const message = errorMessage(error);

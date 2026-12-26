@@ -693,6 +693,9 @@ export function buildOpenApiSpec(options: {
                 },
                 timeoutMs: { type: "integer", minimum: 100, maximum: 180000 },
                 instanceId: { type: "string" },
+                windowId: { type: "integer", minimum: 1 },
+                newWindow: { type: "boolean" },
+                active: { type: "boolean", default: false },
                 groupColor: { type: "string" },
                 netCapture: { $ref: "#/components/schemas/NetCaptureConfig" },
               },
@@ -758,6 +761,165 @@ export function buildOpenApiSpec(options: {
               description: "Session is in native mode without allowDebugger",
               content: jsonContent(errorRef),
             },
+          },
+        },
+      },
+      "/api/v1/windows": {
+        get: {
+          tags: ["Windows"],
+          summary: "List normal browser windows via zero-debugger native API",
+          security: bearerSecurity,
+          parameters: [
+            {
+              name: "instanceId",
+              in: "query",
+              required: false,
+              schema: { type: "string" },
+            },
+            {
+              name: "populateTabs",
+              in: "query",
+              required: false,
+              schema: { type: "boolean" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Window list",
+              content: jsonContent({
+                type: "object",
+                required: ["windows"],
+                properties: {
+                  windows: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            "401": errorResponses["401"],
+            "501": errorResponses["501"],
+            "503": errorResponses["503"],
+          },
+        },
+        post: {
+          tags: ["Windows"],
+          summary:
+            "Create a dedicated browser window (unfocused by default) without attaching chrome.debugger",
+          security: bearerSecurity,
+          requestBody: {
+            required: false,
+            content: jsonContent({
+              type: "object",
+              properties: {
+                url: { type: "string" },
+                instanceId: { type: "string" },
+                focused: { type: "boolean", default: false },
+                state: {
+                  type: "string",
+                  enum: ["normal", "minimized", "maximized"],
+                },
+                sessionId: { type: "string" },
+                groupTitle: { type: "string" },
+                groupColor: { type: "string" },
+              },
+            }),
+          },
+          responses: {
+            "201": {
+              description: "Window created",
+              content: jsonContent({ type: "object" }),
+            },
+            "400": errorResponses["400"],
+            "401": errorResponses["401"],
+            "501": errorResponses["501"],
+            "503": errorResponses["503"],
+          },
+        },
+      },
+      "/api/v1/windows/{windowId}": {
+        patch: {
+          tags: ["Windows"],
+          summary: "Update window focus, state, or bounds",
+          security: bearerSecurity,
+          parameters: [
+            {
+              name: "windowId",
+              in: "path",
+              required: true,
+              schema: { type: "integer", minimum: 1 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Window updated",
+              content: jsonContent({ type: "object" }),
+            },
+            "400": errorResponses["400"],
+            "401": errorResponses["401"],
+            "404": errorResponses["404"],
+            "501": errorResponses["501"],
+          },
+        },
+        delete: {
+          tags: ["Windows"],
+          summary:
+            "Close an AI-owned browser window (refuses windows with user-owned tabs by default)",
+          security: bearerSecurity,
+          parameters: [
+            {
+              name: "windowId",
+              in: "path",
+              required: true,
+              schema: { type: "integer", minimum: 1 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Window closed",
+              content: jsonContent({ type: "object" }),
+            },
+            "401": errorResponses["401"],
+            "403": errorResponses["403"],
+            "404": errorResponses["404"],
+            "501": errorResponses["501"],
+          },
+        },
+      },
+      "/api/v1/groups": {
+        get: {
+          tags: ["Groups"],
+          summary: "List Chrome tab groups across connected browser instances",
+          security: bearerSecurity,
+          responses: {
+            "200": {
+              description: "Tab groups list",
+              content: jsonContent({ type: "object" }),
+            },
+            "401": errorResponses["401"],
+            "501": errorResponses["501"],
+          },
+        },
+      },
+      "/api/v1/groups/{groupId}": {
+        patch: {
+          tags: ["Groups"],
+          summary: "Update tab group title, color, or collapsed state",
+          security: bearerSecurity,
+          parameters: [
+            {
+              name: "groupId",
+              in: "path",
+              required: true,
+              schema: { type: "integer", minimum: 1 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Tab group updated",
+              content: jsonContent({ type: "object" }),
+            },
+            "400": errorResponses["400"],
+            "401": errorResponses["401"],
+            "404": errorResponses["404"],
+            "501": errorResponses["501"],
           },
         },
       },

@@ -88,6 +88,7 @@ export class RelayServer {
 
   private handle(options: RelayServerOptions) {
     const { log } = options;
+    let shutdownInFlight: Promise<void> | null = null;
     const hasToken = (url: URL) =>
       safeEqual(url.searchParams.get("token") ?? "", options.token);
 
@@ -195,7 +196,8 @@ export class RelayServer {
           return;
         }
         log("Shutdown requested");
-        options.onShutdown().then(
+        shutdownInFlight ??= options.onShutdown();
+        shutdownInFlight.then(
           () => response.writeHead(200).end(),
           () => response.writeHead(500).end(),
         );
@@ -213,7 +215,13 @@ export class RelayServer {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       const origin = request.headers.origin;
       const accept = (onConnection: (ws: WebSocket) => void) =>
-        this.wss.handleUpgrade(request, socket, head, onConnection);
+        this.wss.handleUpgrade(request, socket, head, (ws) => {
+          // Guard every accepted socket against unhandled 'error' events before handshake/session listeners attach
+          ws.on("error", (error) =>
+            log(`WebSocket error on ${url.pathname}:`, error),
+          );
+          onConnection(ws);
+        });
 
       switch (url.pathname) {
         case RelayPaths.extension: {

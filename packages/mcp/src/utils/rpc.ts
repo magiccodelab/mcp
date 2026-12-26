@@ -1,11 +1,19 @@
 import type { RawData, WebSocket } from "ws";
 
-import type { RpcRequest, RpcResponse } from "@/contracts";
+import type { RpcErrorPayload, RpcRequest, RpcResponse } from "@/contracts";
 
 type MethodMap = Record<string, { params: unknown; result: unknown }>;
 
+export type RpcRequestContext = {
+  /** Aborted when the underlying WebSocket closes before the handler finishes */
+  signal: AbortSignal;
+};
+
 export type RpcHandlers<In extends MethodMap> = {
-  [M in keyof In]: (params: In[M]["params"]) => Promise<In[M]["result"]>;
+  [M in keyof In]: (
+    params: In[M]["params"],
+    context?: RpcRequestContext,
+  ) => Promise<In[M]["result"]>;
 };
 
 export type RpcPeerOptions = {
@@ -13,7 +21,27 @@ export type RpcPeerOptions = {
   heartbeatIntervalMs?: number;
   /** How long to wait for a pong/message before terminating a dead socket. Default: `10_000` ms */
   heartbeatTimeoutMs?: number;
+  /** Optional error logger for underlying WebSocket errors */
+  onError?: (error: Error) => void;
 };
+
+/** Structured error thrown by `RpcPeer.request()` when the remote side returned metadata */
+export class RpcCallError extends Error {
+  readonly code?: string;
+  readonly retryable?: boolean;
+  readonly retryAfterMs?: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(payload: RpcErrorPayload) {
+    super(payload.message);
+    this.name = "RpcCallError";
+    if (payload.code !== undefined) this.code = payload.code;
+    if (payload.retryable !== undefined) this.retryable = payload.retryable;
+    if (payload.retryAfterMs !== undefined)
+      this.retryAfterMs = payload.retryAfterMs;
+    if (payload.details !== undefined) this.details = payload.details;
+  }
+}
 
 /** How long a request waits for its response by default */
 export const RPC_TIMEOUT_MS = 30_000;
@@ -33,8 +61,10 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
       resolve: (result: unknown) => void;
       reject: (error: Error) => void;
       timer: NodeJS.Timeout;
+      cleanupSignal?: () => void;
     }
   >();
+  private activeHandlers = new Set<AbortController>();
   private heartbeatTimer: NodeJS.Timeout | undefined;
   private pongTimer: NodeJS.Timeout | undefined;
 
@@ -43,6 +73,11 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
     private readonly handlers: RpcHandlers<In>,
     options: RpcPeerOptions = {},
   ) {
+    ws.on("error", (error) => {
+      options.onError?.(
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    });
     ws.on("message", (data) => {
       this.clearPongTimer();
       this.onMessage(data);
@@ -54,7 +89,9 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
         typeof code === "number" && code > 0 && code !== 1005 && code !== 1006
           ? ` (${code}${reasonText})`
           : "";
-      this.rejectAll(new Error(`Connection closed${suffix}`));
+      const error = new Error(`Connection closed${suffix}`);
+      this.abortActiveHandlers(error);
+      this.rejectAll(error);
     });
 
     const intervalMs =
@@ -99,10 +136,20 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
   request<M extends keyof Out & string>(
     method: M,
     params: Out[M]["params"],
-    { timeoutMs = RPC_TIMEOUT_MS }: { timeoutMs?: number } = {},
+    {
+      timeoutMs = RPC_TIMEOUT_MS,
+      signal,
+    }: { timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<Out[M]["result"]> {
     if (!this.open) {
       return Promise.reject(new Error("Connection closed"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(`Request ${method} cancelled`),
+      );
     }
     const id = this.nextId++;
     const message: RpcRequest = { id, method, params };
@@ -112,16 +159,39 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
       return Promise.reject(new Error("Connection closed"));
     }
     return new Promise((resolve, reject) => {
+      let cleanupSignal: (() => void) | undefined;
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(
-          new Error(`No answer to ${method} within ${seconds(timeoutMs)}`),
-        );
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          entry.cleanupSignal?.();
+          reject(
+            new Error(`No answer to ${method} within ${seconds(timeoutMs)}`),
+          );
+        }
       }, timeoutMs);
+      timer.unref?.();
+      if (signal) {
+        const onAbort = () => {
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            clearTimeout(entry.timer);
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error(`Request ${method} cancelled`),
+            );
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        cleanupSignal = () => signal.removeEventListener("abort", onAbort);
+      }
       this.pending.set(id, {
         resolve: resolve as (result: unknown) => void,
         reject,
         timer,
+        cleanupSignal,
       });
     });
   }
@@ -153,7 +223,18 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
     } catch {
       // Ignore socket termination errors
     }
-    this.rejectAll(new Error("Connection closed"));
+    const error = new Error("Connection closed");
+    this.abortActiveHandlers(error);
+    this.rejectAll(error);
+  }
+
+  private abortActiveHandlers(error: Error) {
+    for (const controller of this.activeHandlers) {
+      if (!controller.signal.aborted) {
+        controller.abort(error);
+      }
+    }
+    this.activeHandlers.clear();
   }
 
   private onMessage(data: RawData) {
@@ -162,7 +243,7 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
         type: string;
         ts?: number;
         result: unknown;
-        error: { message: string };
+        error: RpcErrorPayload;
       }
     >;
     try {
@@ -201,8 +282,17 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
     }
     this.pending.delete(message.id);
     clearTimeout(pending.timer);
+    pending.cleanupSignal?.();
     if (message.error) {
-      pending.reject(new Error(message.error.message));
+      const errPayload = message.error;
+      const hasMeta =
+        errPayload.code !== undefined ||
+        errPayload.retryable !== undefined ||
+        errPayload.retryAfterMs !== undefined ||
+        errPayload.details !== undefined;
+      pending.reject(
+        hasMeta ? new RpcCallError(errPayload) : new Error(errPayload.message),
+      );
     } else {
       pending.resolve(message.result);
     }
@@ -211,15 +301,25 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
   private async answer(id: number, method: string, params: unknown) {
     let response: RpcResponse;
     const handler = (
-      this.handlers as Record<string, (params: unknown) => Promise<unknown>>
+      this.handlers as Record<
+        string,
+        (params: unknown, context?: RpcRequestContext) => Promise<unknown>
+      >
     )[method];
     if (!handler) {
       response = { id, error: { message: `Unknown method: ${method}` } };
     } else {
+      const controller = new AbortController();
+      this.activeHandlers.add(controller);
       try {
-        response = { id, result: await handler(params) };
+        response = {
+          id,
+          result: await handler(params, { signal: controller.signal }),
+        };
       } catch (error) {
-        response = { id, error: { message: errorMessage(error) } };
+        response = { id, error: toRpcErrorPayload(error) };
+      } finally {
+        this.activeHandlers.delete(controller);
       }
     }
     if (this.open) {
@@ -233,12 +333,42 @@ export class RpcPeer<Out extends MethodMap, In extends MethodMap> {
 
   private rejectAll(error: Error) {
     this.stopHeartbeat();
-    for (const { reject, timer } of this.pending.values()) {
+    for (const { reject, timer, cleanupSignal } of this.pending.values()) {
       clearTimeout(timer);
+      cleanupSignal?.();
       reject(error);
     }
     this.pending.clear();
   }
+}
+
+function toRpcErrorPayload(error: unknown): RpcErrorPayload {
+  const payload: RpcErrorPayload = { message: errorMessage(error) };
+  if (error && typeof error === "object") {
+    const structured = error as {
+      code?: unknown;
+      retryable?: unknown;
+      retryAfterMs?: unknown;
+      details?: unknown;
+    };
+    if (typeof structured.code === "string") payload.code = structured.code;
+    if (typeof structured.retryable === "boolean")
+      payload.retryable = structured.retryable;
+    if (
+      typeof structured.retryAfterMs === "number" &&
+      Number.isFinite(structured.retryAfterMs)
+    ) {
+      payload.retryAfterMs = structured.retryAfterMs;
+    }
+    if (
+      structured.details &&
+      typeof structured.details === "object" &&
+      !Array.isArray(structured.details)
+    ) {
+      payload.details = structured.details as Record<string, unknown>;
+    }
+  }
+  return payload;
 }
 
 export function errorMessage(error: unknown): string {
@@ -257,12 +387,21 @@ export function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
   message: string,
+  options?: { onTimeout?: () => void },
 ): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     promise,
     new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
+      timer = setTimeout(() => {
+        try {
+          options?.onTimeout?.();
+        } catch {
+          // Ignore callback errors on timeout
+        }
+        reject(new Error(message));
+      }, ms);
+      timer.unref?.();
     }),
   ]).finally(() => clearTimeout(timer));
 }

@@ -120,6 +120,36 @@ export const attachedTabIdsItem = storage.defineItem<number[]>(
   { fallback: [] },
 );
 
+/** Tab IDs whose `autoDiscardable` was set to `false` by this extension, persisted in `storage.session` so MV3 SW restarts can still restore `autoDiscardable: true` on cleanup/detach */
+export const protectedAutoDiscardableTabsItem = storage.defineItem<number[]>(
+  "session:browserControlProtectedTabs",
+  { fallback: [] },
+);
+
+/** Window IDs created by AI tasks (`nativeCreateWindow` / `newWindow`), persisted in `storage.session` so `nativeCloseWindow` can safely verify AI ownership across MV3 SW restarts */
+export const aiWindowIdsItem = storage.defineItem<number[]>(
+  "session:browserControlAiWindowIds",
+  { fallback: [] },
+);
+
+export type PersistedArmedNetTab = {
+  tabId: number;
+  config: {
+    urlPatterns: string[];
+    maxEntries: number;
+    maxBodyBytes: number;
+  };
+  mainCtrlEvent: string;
+  isolatedCtrlEvent: string;
+  dataChannel: string;
+  sessionToken: string;
+};
+
+/** Control metadata for tabs armed with passive network capture, persisted in `storage.session` so MV3 SW restarts can resume capturing or cleanly disarm proxies */
+export const armedNetTabsItem = storage.defineItem<
+  Record<number, PersistedArmedNetTab>
+>("session:browserControlArmedNetTabs", { fallback: {} });
+
 export type PersistedDiagnosticsState = {
   reconnectCount: number;
   lastDisconnectReason: string | null;

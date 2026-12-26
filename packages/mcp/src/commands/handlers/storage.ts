@@ -8,7 +8,11 @@
  */
 import type { Page } from "playwright-core";
 
-import { normalizeUrl, positional } from "@/commands/handlers/shared";
+import {
+  isNativeFallbackError,
+  normalizeUrl,
+  positional,
+} from "@/commands/handlers/shared";
 import {
   capWithMeta,
   compactJson,
@@ -69,8 +73,7 @@ function parseStorageFormat(
   throw new StepError("--format takes text or json");
 }
 
-function assertWebStorageOrigin(page: Page): void {
-  const url = page.url();
+function assertWebStorageUrl(url: string): void {
   if (!/^https?:/i.test(url)) {
     throw new StepError(
       `No web storage on ${url || "about:blank"}. Run \`goto <https://...>\` first`,
@@ -78,13 +81,17 @@ function assertWebStorageOrigin(page: Page): void {
   }
 }
 
-function sameOriginAsPage(
-  page: Page,
+function assertWebStorageOrigin(page: Page): void {
+  assertWebStorageUrl(page.url());
+}
+
+function sameOriginUrl(
+  pageUrlStr: string,
   urlOrDomain: string,
   isDomain: boolean,
 ): boolean {
   try {
-    const pageUrl = new URL(page.url());
+    const pageUrl = new URL(pageUrlStr);
     if (isDomain) {
       return (
         pageUrl.hostname === urlOrDomain ||
@@ -95,6 +102,14 @@ function sameOriginAsPage(
   } catch {
     return false;
   }
+}
+
+function sameOriginAsPage(
+  page: Page,
+  urlOrDomain: string,
+  isDomain: boolean,
+): boolean {
+  return sameOriginUrl(page.url(), urlOrDomain, isDomain);
 }
 
 export const storageCommands: CommandDef[] = [
@@ -136,7 +151,6 @@ export const storageCommands: CommandDef[] = [
       return `cookies ${args.positional.map((t) => t.text).join(" ")}`.trim();
     },
     async run(ctx: StepContext) {
-      const page = await ctx.page();
       const sub = positional(ctx.args, 0, "get, set, or clear");
       const { flags } = ctx.args;
       if (sub !== "get" && flags.save) {
@@ -147,6 +161,151 @@ export const storageCommands: CommandDef[] = [
         ctx.savingToFile ? true : undefined,
         ctx.full,
       );
+
+      // In strict `native` mode (where CDP is forbidden), support same-origin non-httpOnly cookies via ISOLATED script
+      if (ctx.native?.strict && ctx.native?.available) {
+        const tabId = ctx.native.requireTabId();
+        const tabInfo = await ctx.native.getTab(tabId);
+        const pageUrl = tabInfo.url;
+        if (sub === "get") {
+          const format = parseCookieFormat(flags.format);
+          const urlArg =
+            ctx.args.positional[1]?.text ?? stringFlag(flags, "url");
+          const nameFilter = stringFlag(flags, "name");
+          if (urlArg && !sameOriginUrl(pageUrl, normalizeUrl(urlArg), false)) {
+            throw new StepError(
+              "Cannot read cookies for another origin in strict native mode; navigate there first or use --mode auto",
+            );
+          }
+          const { value } = await ctx.native.executeScript(tabId, {
+            world: "ISOLATED",
+            args: [nameFilter ?? null],
+            code: `(filter) => {
+              const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+              if (!document.cookie) return [];
+              return document.cookie.split(";").map((p) => p.trim()).filter(Boolean).map((p) => {
+                const eq = p.indexOf("=");
+                return {
+                  name: safeDecode(eq === -1 ? p : p.slice(0, eq)),
+                  value: safeDecode(eq === -1 ? "" : p.slice(eq + 1)),
+                };
+              }).filter((c) => !filter || c.name === filter);
+            }`,
+          });
+          const items = (Array.isArray(value) ? value : []) as Array<{
+            name: string;
+            value: string;
+          }>;
+          ctx.note("non-httpOnly cookies only (native mode)");
+          ctx.setMeta?.({ itemCount: items.length });
+          const rendered =
+            format === "header"
+              ? items.map((c) => `${c.name}=${c.value}`).join("; ")
+              : format === "text"
+                ? items.length
+                  ? items.map((c) => `${c.name}=${c.value}`).join("\n")
+                  : ctx.savingToFile
+                    ? ""
+                    : "(no cookies)"
+                : compactJson(items);
+          const capped = capWithMeta(
+            rendered,
+            max,
+            "filter with --name <n>, or use --path <file> / --save to export completely",
+          );
+          if (capped.truncated) {
+            ctx.setMeta?.({ truncated: true, totalChars: capped.totalChars });
+          }
+          ctx.print(capped.text);
+          return;
+        }
+        if (sub === "set") {
+          const name = positional(ctx.args, 1, "<name>");
+          const value = positional(ctx.args, 2, "<value>");
+          const urlFlag = stringFlag(flags, "url");
+          const domainFlag = stringFlag(flags, "domain");
+          const pathFlag = stringFlag(flags, "path");
+          const httpOnly = boolFlag(flags, "httpOnly", "http-only");
+          const secure = boolFlag(flags, "secure");
+          const sameSiteRaw = stringFlag(flags, "sameSite", "same-site");
+          const sameSite = sameSiteRaw ? parseSameSite(sameSiteRaw) : undefined;
+          const expiresRaw = stringFlag(flags, "expires");
+          let expires: number | undefined;
+          if (expiresRaw !== undefined) {
+            expires = Number(expiresRaw);
+            if (!Number.isFinite(expires)) {
+              throw new StepError(
+                "--expires must be a Unix timestamp in seconds",
+              );
+            }
+          }
+          if (httpOnly) {
+            throw new StepError(
+              "Cannot set --httpOnly cookies in strict native mode; use --mode auto",
+            );
+          }
+          if (
+            (urlFlag &&
+              !sameOriginUrl(pageUrl, normalizeUrl(urlFlag), false)) ||
+            (domainFlag && !sameOriginUrl(pageUrl, domainFlag, true))
+          ) {
+            throw new StepError(
+              "Cannot set cookies for another origin in strict native mode; navigate there first",
+            );
+          }
+          await ctx.native.executeScript(tabId, {
+            world: "ISOLATED",
+            args: [
+              {
+                n: name,
+                v: value,
+                p: pathFlag ?? "/",
+                s: sameSite,
+                sec: secure,
+                exp: expires,
+              },
+            ],
+            code: `({ n, v, p, s, sec, exp }) => {
+              let str = encodeURIComponent(n) + "=" + encodeURIComponent(v) + "; path=" + p;
+              if (exp !== undefined) str += "; expires=" + new Date(exp * 1000).toUTCString();
+              if (sec) str += "; secure";
+              if (s) str += "; samesite=" + s;
+              document.cookie = str;
+            }`,
+          });
+          ctx.note("set via document.cookie (native mode)");
+          return;
+        }
+        if (sub === "clear") {
+          const nameFilter =
+            ctx.args.positional[1]?.text ?? stringFlag(flags, "name");
+          const urlArg = stringFlag(flags, "url");
+          if (urlArg && !sameOriginUrl(pageUrl, normalizeUrl(urlArg), false)) {
+            throw new StepError(
+              "Cannot clear cookies for another origin in strict native mode; navigate there first",
+            );
+          }
+          await ctx.native.executeScript(tabId, {
+            world: "ISOLATED",
+            args: [nameFilter ?? null],
+            code: `(targetName) => {
+              const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+              const names = document.cookie.split(";").map((p) => p.trim()).filter(Boolean).map((p) => {
+                const eq = p.indexOf("=");
+                return safeDecode(eq === -1 ? p : p.slice(0, eq));
+              }).filter((n) => !targetName || n === targetName);
+              for (const n of names) {
+                document.cookie = encodeURIComponent(n) + "=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+              }
+            }`,
+          });
+          ctx.note("cleared non-httpOnly cookies (native mode)");
+          return;
+        }
+        throw new StepError("cookies takes get, set, or clear");
+      }
+
+      const page = await ctx.page();
 
       if (sub === "get") {
         const format = parseCookieFormat(flags.format);
@@ -408,7 +567,6 @@ export const storageCommands: CommandDef[] = [
       return `storage ${args.positional.map((t) => t.text).join(" ")}`.trim();
     },
     async run(ctx: StepContext) {
-      const page = await ctx.page();
       const area = positional(ctx.args, 0, "local or session");
       if (area !== "local" && area !== "session") {
         throw new StepError("storage takes local or session");
@@ -423,12 +581,183 @@ export const storageCommands: CommandDef[] = [
           "--save only goes with `storage keys` or `storage get`",
         );
       }
-      assertWebStorageOrigin(page);
       const max = outputCap(
         ctx.args.flags.max,
         ctx.savingToFile ? true : undefined,
         ctx.full,
       );
+
+      // Zero-CDP native fast path in `auto`/`native` modes (ISOLATED world shares same-origin Web Storage with zero MAIN-world footprint)
+      if (ctx.native?.preferred && ctx.native?.available) {
+        const tabId = ctx.native.requireTabId();
+        try {
+          const tabInfo = await ctx.native.getTab(tabId);
+          assertWebStorageUrl(tabInfo.url);
+          if (action === "keys") {
+            const format = parseStorageFormat(ctx.args.flags.format, "json");
+            const { value } = await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [area],
+              code: `(which) => {
+                const store = which === "local" ? window.localStorage : window.sessionStorage;
+                const encoder = new TextEncoder();
+                const out = [];
+                for (let i = 0; i < store.length; i++) {
+                  const k = store.key(i);
+                  if (k !== null) out.push({ key: k, bytes: encoder.encode(store.getItem(k) ?? "").length });
+                }
+                return out.sort((a, b) => b.bytes - a.bytes);
+              }`,
+            });
+            const entries = (Array.isArray(value) ? value : []) as Array<{
+              key: string;
+              bytes: number;
+            }>;
+            ctx.setMeta?.({ itemCount: entries.length });
+            const rendered =
+              format === "text"
+                ? entries.length
+                  ? entries.map((e) => `${e.key} (${e.bytes} B)`).join("\n")
+                  : ctx.savingToFile
+                    ? ""
+                    : "(no keys)"
+                : compactJson(entries);
+            const capped = capWithMeta(
+              rendered,
+              max,
+              "use --path <file> / --save to export completely",
+            );
+            if (capped.truncated) {
+              ctx.setMeta?.({ truncated: true, totalChars: capped.totalChars });
+            }
+            ctx.print(capped.text);
+            return;
+          }
+          if (action === "get") {
+            const key = ctx.args.positional[2]?.text;
+            if (key !== undefined) {
+              const format = parseStorageFormat(ctx.args.flags.format, "text");
+              const { value } = await ctx.native.executeScript(tabId, {
+                world: "ISOLATED",
+                args: [area, key],
+                code: `(which, k) => {
+                  const store = which === "local" ? window.localStorage : window.sessionStorage;
+                  return store.getItem(k);
+                }`,
+              });
+              if (value === null || value === undefined) {
+                ctx.print(
+                  ctx.savingToFile
+                    ? format === "json"
+                      ? "null"
+                      : ""
+                    : "(none)",
+                );
+                return;
+              }
+              const val = String(value);
+              const rendered = format === "json" ? compactJson(val) : val;
+              const capped = capWithMeta(
+                rendered,
+                max,
+                "use --path <file> / --save to export completely",
+              );
+              if (capped.truncated) {
+                ctx.setMeta?.({
+                  truncated: true,
+                  totalChars: capped.totalChars,
+                });
+              }
+              ctx.print(capped.text);
+              return;
+            }
+            const format = parseStorageFormat(ctx.args.flags.format, "json");
+            const { value } = await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [area],
+              code: `(which) => {
+                const store = which === "local" ? window.localStorage : window.sessionStorage;
+                const out = {};
+                for (let i = 0; i < store.length; i++) {
+                  const k = store.key(i);
+                  if (k !== null) out[k] = store.getItem(k) ?? "";
+                }
+                return out;
+              }`,
+            });
+            const all = (
+              value && typeof value === "object" ? value : {}
+            ) as Record<string, string>;
+            const keys = Object.keys(all);
+            ctx.setMeta?.({ itemCount: keys.length });
+            const rendered =
+              format === "text"
+                ? keys.length
+                  ? keys.map((k) => `${k}=${all[k]}`).join("\n")
+                  : ctx.savingToFile
+                    ? ""
+                    : "(empty)"
+                : compactJson(all);
+            const capped = capWithMeta(
+              rendered,
+              max,
+              `run \`storage ${area} keys\` to inspect sizes first, or use --path <file> / --save to export completely`,
+            );
+            if (capped.truncated) {
+              ctx.setMeta?.({ truncated: true, totalChars: capped.totalChars });
+            }
+            ctx.print(capped.text);
+            return;
+          }
+          if (action === "set") {
+            const key = positional(ctx.args, 2, "<key>");
+            const value = positional(ctx.args, 3, "<value>");
+            await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [area, key, value],
+              code: `(which, k, v) => {
+                const store = which === "local" ? window.localStorage : window.sessionStorage;
+                store.setItem(k, v);
+              }`,
+            });
+            return;
+          }
+          if (action === "delete") {
+            const key = positional(ctx.args, 2, "<key>");
+            await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [area, key],
+              code: `(which, k) => {
+                const store = which === "local" ? window.localStorage : window.sessionStorage;
+                store.removeItem(k);
+              }`,
+            });
+            return;
+          }
+          if (action === "clear") {
+            await ctx.native.executeScript(tabId, {
+              world: "ISOLATED",
+              args: [area],
+              code: `(which) => {
+                const store = which === "local" ? window.localStorage : window.sessionStorage;
+                store.clear();
+              }`,
+            });
+            return;
+          }
+          throw new StepError(
+            "storage action must be keys, get, set, delete, or clear",
+          );
+        } catch (error) {
+          if (error instanceof StepError) throw error;
+          if (ctx.native.strict || !isNativeFallbackError(error)) {
+            throw error;
+          }
+        }
+      }
+
+      const page = await ctx.page();
+      assertWebStorageOrigin(page);
 
       if (action === "keys") {
         const format = parseStorageFormat(ctx.args.flags.format, "json");

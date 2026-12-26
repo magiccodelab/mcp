@@ -167,21 +167,33 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       return;
     }
     const delayMs = options.idleExitMs ?? IDLE_EXIT_MS;
-    if (engine.activeSessionCount() === 0) {
+    if (
+      engine.activeSessionCount() === 0 &&
+      inFlightRequests === 0 &&
+      !engine.busy()
+    ) {
       idleTimer = setTimeout(() => {
-        if (clientSockets.size === 0 && engine.activeSessionCount() === 0) {
+        if (
+          clientSockets.size === 0 &&
+          engine.activeSessionCount() === 0 &&
+          inFlightRequests === 0 &&
+          !engine.busy()
+        ) {
           void stop("idle");
+        } else {
+          maybeStartIdleTimer();
         }
       }, delayMs);
       idleTimer.unref?.();
       return;
     }
-    // Persistent CLI/API sessions keep the daemon alive; watch lightly in case an idle-reclaim timer closes the last one
+    // Persistent CLI/API sessions or in-flight HTTP calls keep the daemon alive; watch lightly until idle
     idleWatcher = setTimeout(() => maybeStartIdleTimer(), delayMs);
     idleWatcher.unref?.();
   };
 
   const onClient = (ws: WebSocket) => {
+    ws.on("error", (error) => log("Client socket error:", error));
     if (draining) {
       ws.close(4003, "The daemon is shutting down");
       return;
@@ -266,6 +278,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
           clientName,
           capabilities: hello.capabilities ?? [],
           instanceId: hello.session?.instanceId,
+          windowId: hello.session?.windowId,
+          isolation: hello.session?.isolation,
           io,
         });
         if (
@@ -292,290 +306,432 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       peerRef.current = new RpcPeer<
         DaemonToClientMethods,
         ExtendedClientToDaemonMethods
-      >(ws, {
-        "tools/list": async () => {
-          if (!boundSession) {
-            throw new Error("No session bound to this connection");
-          }
-          return { tools: engine.tools(boundSession.id) };
-        },
-        "tools/call": async ({ name, arguments: args }) => {
-          if (draining) {
-            throw new Error("The Browser MCP daemon is shutting down");
-          }
-          if (!boundSession) {
-            throw new Error("No session bound to this connection");
-          }
-          inFlightRequests++;
-          try {
-            return await withTimeout(
-              engine.callTool(boundSession.id, name, args),
-              callTimeoutMs,
-              timeoutMessage,
+      >(
+        ws,
+        {
+          "tools/list": async () => {
+            if (!boundSession) {
+              throw new Error("No session bound to this connection");
+            }
+            return { tools: engine.tools(boundSession.id) };
+          },
+          "tools/call": async (params, context) => {
+            if (draining) {
+              throw new Error("The Browser MCP daemon is shutting down");
+            }
+            const targetId = params.sessionId?.trim() || boundSession?.id;
+            if (!targetId) {
+              throw new Error("No session bound to this connection");
+            }
+            if (!registry.get(targetId)) {
+              registry.allocate({
+                requestedId: targetId,
+                kind: "mcp",
+                mode: params.mode ?? hello.session?.mode,
+                persistent: true,
+                clientName,
+                capabilities: hello.capabilities ?? [],
+                instanceId: params.instanceId ?? hello.session?.instanceId,
+                windowId: params.windowId ?? hello.session?.windowId,
+                isolation: hello.session?.isolation,
+                io,
+              });
+            }
+            const callAbort = new AbortController();
+            const propagateAbort = () => {
+              if (!callAbort.signal.aborted) {
+                callAbort.abort(context?.signal.reason);
+              }
+            };
+            context?.signal.addEventListener("abort", propagateAbort, {
+              once: true,
+            });
+            inFlightRequests++;
+            try {
+              return await withTimeout(
+                engine.callTool(targetId, params.name, params.arguments, {
+                  io,
+                  signal: callAbort.signal,
+                  ...(params.instanceId
+                    ? { instanceId: params.instanceId }
+                    : {}),
+                  ...(params.windowId !== undefined
+                    ? { windowId: params.windowId }
+                    : {}),
+                  ...(params.tabId !== undefined
+                    ? { tabId: params.tabId }
+                    : {}),
+                  ...(params.mode ? { mode: params.mode } : {}),
+                  ...(params.parallel !== undefined
+                    ? { parallel: params.parallel }
+                    : {}),
+                  ...(params.concurrency !== undefined
+                    ? { concurrency: params.concurrency }
+                    : {}),
+                }),
+                callTimeoutMs,
+                timeoutMessage,
+                {
+                  onTimeout: () => callAbort.abort(new Error(timeoutMessage)),
+                },
+              );
+            } finally {
+              context?.signal.removeEventListener("abort", propagateAbort);
+              inFlightRequests = Math.max(0, inFlightRequests - 1);
+            }
+          },
+          "command/run": async (params, context) => {
+            if (draining) {
+              throw new Error("The Browser MCP daemon is shutting down");
+            }
+            const targetId = params.sessionId?.trim() || boundSession?.id;
+            if (!targetId) {
+              throw new Error("No sessionId specified for command/run");
+            }
+            const existingBefore = registry.get(targetId);
+            if (!existingBefore) {
+              registry.allocate({
+                requestedId: targetId,
+                kind: "cli",
+                mode: params.mode ?? hello.session?.mode,
+                persistent: true,
+                clientName,
+                capabilities: params.capabilities ?? hello.capabilities ?? [],
+                instanceId: params.instanceId ?? hello.session?.instanceId,
+                windowId: params.windowId ?? hello.session?.windowId,
+                isolation: hello.session?.isolation,
+                io,
+              });
+            }
+            // Do not overwrite shared `session.io` on existing sessions: pass per-call `io` in `RunOptions`
+            const callAbort = new AbortController();
+            const propagateAbort = () => {
+              if (!callAbort.signal.aborted) {
+                callAbort.abort(context?.signal.reason);
+              }
+            };
+            context?.signal.addEventListener("abort", propagateAbort, {
+              once: true,
+            });
+            inFlightRequests++;
+            try {
+              const result = await withTimeout(
+                engine.runCommands(targetId, params.commands, {
+                  bail: params.bail,
+                  io,
+                  signal: callAbort.signal,
+                  instanceId: params.instanceId,
+                  ...(params.windowId !== undefined
+                    ? { windowId: params.windowId }
+                    : {}),
+                  ...(params.tabId !== undefined
+                    ? { tabId: params.tabId }
+                    : {}),
+                  ...(params.mode ? { mode: params.mode } : {}),
+                  ...(params.full ? { full: params.full } : {}),
+                  ...(params.parallel !== undefined
+                    ? { parallel: params.parallel }
+                    : {}),
+                  ...(params.concurrency !== undefined
+                    ? { concurrency: params.concurrency }
+                    : {}),
+                }),
+                callTimeoutMs,
+                timeoutMessage,
+                {
+                  onTimeout: () => callAbort.abort(new Error(timeoutMessage)),
+                },
+              );
+              // Enrich instance context so CLI/AI clearly sees which browser profile handled the command
+              const sessionAfter = registry.get(targetId);
+              const explicitSelector =
+                params.instanceId ?? hello.session?.instanceId;
+              const resolvedDefault = backend.resolveDefaultBrowser();
+              const sessionPinned =
+                Boolean(sessionAfter?.instanceId) &&
+                (sessionAfter?.instanceSource === undefined ||
+                  sessionAfter.instanceSource === "session" ||
+                  sessionAfter.instanceSource === "explicit");
+              const effectiveSelector =
+                result.instanceId ??
+                explicitSelector ??
+                (sessionPinned ? sessionAfter?.instanceId : undefined) ??
+                resolvedDefault?.instanceId;
+              const matchedBrowser = effectiveSelector
+                ? backend.findBrowser(effectiveSelector)
+                : undefined;
+              const source: InstanceResolutionSource | undefined =
+                result.instanceSource ??
+                (explicitSelector
+                  ? "explicit"
+                  : sessionPinned
+                    ? "session"
+                    : resolvedDefault?.source);
+              const effectiveId =
+                matchedBrowser?.effectiveInstanceId ?? effectiveSelector;
+              const effectiveLabel =
+                result.instanceLabel ??
+                matchedBrowser?.label ??
+                (effectiveId && resolvedDefault?.instanceId === effectiveId
+                  ? resolvedDefault.name
+                  : undefined);
+              return {
+                ...result,
+                ...(effectiveId ? { instanceId: effectiveId } : {}),
+                ...(effectiveLabel ? { instanceLabel: effectiveLabel } : {}),
+                ...(source ? { instanceSource: source } : {}),
+              };
+            } finally {
+              context?.signal.removeEventListener("abort", propagateAbort);
+              inFlightRequests = Math.max(0, inFlightRequests - 1);
+            }
+          },
+          "session/new": async (params) => {
+            const noWait = Boolean(
+              (params as { noWait?: boolean } | undefined)?.noWait,
             );
-          } finally {
-            inFlightRequests = Math.max(0, inFlightRequests - 1);
-          }
-        },
-        "command/run": async (params) => {
-          if (draining) {
-            throw new Error("The Browser MCP daemon is shutting down");
-          }
-          const targetId = params.sessionId?.trim() || boundSession?.id;
-          if (!targetId) {
-            throw new Error("No sessionId specified for command/run");
-          }
-          const existingBefore = registry.get(targetId);
-          if (!existingBefore) {
-            registry.allocate({
-              requestedId: targetId,
+            if (!noWait && params.instanceId) {
+              await backend.whenReady(undefined, {
+                browser: params.instanceId,
+              });
+            } else if (!noWait && !params.id) {
+              await backend.whenReady();
+            }
+            const resolvedDefault = params.instanceId
+              ? null
+              : backend.resolveDefaultBrowser();
+            const existedBefore = Boolean(params.id && registry.get(params.id));
+            let resolvedWindowId = params.windowId;
+            let resolvedIsolation = params.isolation;
+            const info = registry.allocate({
+              requestedId: params.id,
+              name: params.name,
+              groupColor: params.groupColor,
               kind: "cli",
               mode: params.mode ?? hello.session?.mode,
               persistent: true,
-              clientName,
-              capabilities: params.capabilities ?? hello.capabilities ?? [],
-              instanceId: params.instanceId ?? hello.session?.instanceId,
-              io,
-            });
-          } else {
-            registry.bindIO(targetId, io);
-          }
-          inFlightRequests++;
-          try {
-            const result = await withTimeout(
-              engine.runCommands(targetId, params.commands, {
-                bail: params.bail,
-                instanceId: params.instanceId,
-                ...(params.mode ? { mode: params.mode } : {}),
-                ...(params.full ? { full: params.full } : {}),
-              }),
-              callTimeoutMs,
-              timeoutMessage,
-            );
-            // Enrich instance context so CLI/AI clearly sees which browser profile handled the command
-            const sessionAfter = registry.get(targetId);
-            const explicitSelector =
-              params.instanceId ?? hello.session?.instanceId;
-            const resolvedDefault = backend.resolveDefaultBrowser();
-            const sessionPinned =
-              Boolean(sessionAfter?.instanceId) &&
-              (sessionAfter?.instanceSource === undefined ||
-                sessionAfter.instanceSource === "session" ||
-                sessionAfter.instanceSource === "explicit");
-            const effectiveSelector =
-              result.instanceId ??
-              explicitSelector ??
-              (sessionPinned ? sessionAfter?.instanceId : undefined) ??
-              resolvedDefault?.instanceId;
-            const matchedBrowser = effectiveSelector
-              ? backend.findBrowser(effectiveSelector)
-              : undefined;
-            const source: InstanceResolutionSource | undefined =
-              result.instanceSource ??
-              (explicitSelector
-                ? "explicit"
-                : sessionPinned
-                  ? "session"
-                  : resolvedDefault?.source);
-            const effectiveId =
-              matchedBrowser?.effectiveInstanceId ?? effectiveSelector;
-            const effectiveLabel =
-              result.instanceLabel ??
-              matchedBrowser?.label ??
-              (effectiveId && resolvedDefault?.instanceId === effectiveId
-                ? resolvedDefault.name
-                : undefined);
-            return {
-              ...result,
-              ...(effectiveId ? { instanceId: effectiveId } : {}),
-              ...(effectiveLabel ? { instanceLabel: effectiveLabel } : {}),
-              ...(source ? { instanceSource: source } : {}),
-            };
-          } finally {
-            inFlightRequests = Math.max(0, inFlightRequests - 1);
-          }
-        },
-        "session/new": async (params) => {
-          const noWait = Boolean(
-            (params as { noWait?: boolean } | undefined)?.noWait,
-          );
-          if (!noWait && params.instanceId) {
-            await backend.whenReady(undefined, { browser: params.instanceId });
-          } else if (!noWait && !params.id) {
-            await backend.whenReady();
-          }
-          const resolvedDefault = params.instanceId
-            ? null
-            : backend.resolveDefaultBrowser();
-          // Only pin SessionInfo.instanceId / call setSessionInstance when the caller explicitly passed
-          // `--instance`; otherwise keep the session unbound so commands naturally inherit
-          // `backend.resolveDefaultBrowser()` (preserving `default` / `fallback` & offline warnings).
-          const existedBefore = Boolean(params.id && registry.get(params.id));
-          const info = registry.allocate({
-            requestedId: params.id,
-            kind: "cli",
-            mode: params.mode ?? hello.session?.mode,
-            persistent: true,
-            clientName: params.clientName ?? clientName,
-            capabilities: hello.capabilities ?? [],
-            ...(params.instanceId ? { instanceId: params.instanceId } : {}),
-            io,
-          });
-          if (params.instanceId && backend.findBrowser(params.instanceId)) {
-            try {
-              engine.setSessionInstance(info.id, params.instanceId);
-            } catch (error) {
-              log(
-                `Couldn't bind session ${info.id} to instance ${params.instanceId}:`,
-                error,
-              );
-              if (!existedBefore) {
-                await engine.closeSession(info.id, { reason: "ended" });
-                registry.forget(info.id);
-              }
-              throw error;
-            }
-          }
-          const summary = registry.get(info.id)!;
-          const effectiveInstanceId =
-            summary.instanceId ?? resolvedDefault?.instanceId;
-          const matched = effectiveInstanceId
-            ? backend.findBrowser(effectiveInstanceId)
-            : undefined;
-          const instanceSource: InstanceResolutionSource | undefined =
-            params.instanceId ? "explicit" : resolvedDefault?.source;
-          const instanceLabel = matched?.label ?? resolvedDefault?.name;
-          return {
-            ...summary,
-            ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
-            ...(instanceLabel ? { instanceLabel } : {}),
-            ...(instanceSource ? { instanceSource } : {}),
-          };
-        },
-        "session/list": async () => ({
-          sessions: registry.list(),
-        }),
-        "session/info": async (params) => {
-          const targetId = params.sessionId?.trim() || boundSession?.id;
-          if (!targetId) {
-            throw new Error("No session specified");
-          }
-          const summary = registry.get(targetId);
-          if (!summary) {
-            throw new Error(`No such session: ${targetId}`);
-          }
-          return summary;
-        },
-        "session/close": async (params) => {
-          if (params.all) {
-            const current = registry.list();
-            const closed: string[] = [];
-            let closedTabs = 0;
-            let ungroupedTabs = 0;
-            for (const session of current) {
-              const result = await engine.closeSession(session.id, {
-                reason: "ended",
-              });
-              registry.forget(session.id);
-              closed.push(session.id);
-              closedTabs += result.closedTabIds.length;
-              ungroupedTabs += result.ungroupedTabIds.length;
-            }
-            maybeStartIdleTimer();
-            return { closed, closedTabs, ungroupedTabs };
-          }
-          const targetId = params.sessionId?.trim() || boundSession?.id;
-          if (!targetId || !registry.get(targetId)) {
-            return { closed: [], closedTabs: 0, ungroupedTabs: 0 };
-          }
-          const result = await engine.closeSession(targetId, {
-            reason: "ended",
-          });
-          registry.forget(targetId);
-          maybeStartIdleTimer();
-          return {
-            closed: [targetId],
-            closedTabs: result.closedTabIds.length,
-            ungroupedTabs: result.ungroupedTabIds.length,
-          };
-        },
-        "instance/list": async (params) => {
-          const noWait = Boolean(params?.noWait);
-          if (!noWait) {
-            await backend.whenReady();
-          }
-          return {
-            instances: backend.browsers(),
-            defaultInstance: backend.getDefaultInstance(),
-          };
-        },
-        "instance/use": async (params) => {
-          const targetId = params.sessionId?.trim() || boundSession?.id;
-          if (!targetId) {
-            throw new Error("No session specified");
-          }
-          await backend.whenReady(undefined, { browser: params.instance });
-          if (!registry.get(targetId)) {
-            registry.allocate({
-              requestedId: targetId,
-              kind: "cli",
-              mode: hello.session?.mode,
-              persistent: true,
-              clientName,
+              clientName: params.clientName ?? clientName,
               capabilities: hello.capabilities ?? [],
+              ...(params.instanceId ? { instanceId: params.instanceId } : {}),
+              ...(resolvedWindowId !== undefined
+                ? { windowId: resolvedWindowId }
+                : {}),
+              ...(resolvedIsolation ? { isolation: resolvedIsolation } : {}),
               io,
             });
-          } else {
-            registry.bindIO(targetId, io);
-          }
-          // Strictly session-scoped: never mutates ~/.browsermcp/default-instance.json
-          const instance = engine.setSessionInstance(targetId, params.instance);
-          return { sessionId: targetId, instance, source: "session" as const };
-        },
-        "instance/default": async (params) => {
-          const action =
-            params.action ??
-            (params.instance === null || params.instanceId === null
-              ? "clear"
-              : params.instance !== undefined || params.instanceId !== undefined
-                ? "set"
-                : "get");
-          if (action === "get") {
-            if (!params.noWait) {
+            if (params.newWindow && resolvedWindowId === undefined) {
+              try {
+                const created = await backend.nativeCreateWindow({
+                  instanceId: params.instanceId ?? resolvedDefault?.instanceId,
+                  focused: false,
+                  state: "normal",
+                  sessionId: info.id,
+                  groupTitle: params.name ?? info.group.name,
+                  groupColor: params.groupColor,
+                });
+                resolvedWindowId = created.window.windowId;
+                resolvedIsolation ??= "window";
+                info.windowId = resolvedWindowId;
+                info.isolation = resolvedIsolation;
+                if (created.tab) {
+                  engine.trackSessionTab?.(info.id, created.tab.tabId, "ai");
+                }
+              } catch (error) {
+                log(
+                  `Couldn't create dedicated window for session ${info.id}:`,
+                  error,
+                );
+                if (!existedBefore) {
+                  await engine.closeSession(info.id, { reason: "ended" });
+                  registry.forget(info.id);
+                }
+                throw error;
+              }
+            }
+            if (params.instanceId && backend.findBrowser(params.instanceId)) {
+              try {
+                engine.setSessionInstance(info.id, params.instanceId);
+              } catch (error) {
+                log(
+                  `Couldn't bind session ${info.id} to instance ${params.instanceId}:`,
+                  error,
+                );
+                if (!existedBefore) {
+                  await engine.closeSession(info.id, { reason: "ended" });
+                  registry.forget(info.id);
+                }
+                throw error;
+              }
+            }
+            const summary = registry.get(info.id)!;
+            const effectiveInstanceId =
+              summary.instanceId ?? resolvedDefault?.instanceId;
+            const matched = effectiveInstanceId
+              ? backend.findBrowser(effectiveInstanceId)
+              : undefined;
+            const instanceSource: InstanceResolutionSource | undefined =
+              params.instanceId ? "explicit" : resolvedDefault?.source;
+            const instanceLabel = matched?.label ?? resolvedDefault?.name;
+            return {
+              ...summary,
+              ...(effectiveInstanceId
+                ? { instanceId: effectiveInstanceId }
+                : {}),
+              ...(instanceLabel ? { instanceLabel } : {}),
+              ...(instanceSource ? { instanceSource } : {}),
+              ...(resolvedWindowId !== undefined
+                ? { windowId: resolvedWindowId }
+                : {}),
+              ...(resolvedIsolation ? { isolation: resolvedIsolation } : {}),
+            };
+          },
+          "session/list": async () => ({
+            sessions: registry.list(),
+          }),
+          "session/info": async (params) => {
+            const targetId = params.sessionId?.trim() || boundSession?.id;
+            if (!targetId) {
+              throw new Error("No session specified");
+            }
+            const summary = registry.get(targetId);
+            if (!summary) {
+              throw new Error(`No such session: ${targetId}`);
+            }
+            return summary;
+          },
+          "session/close": async (params) => {
+            if (params.all) {
+              const current = registry.list();
+              const closed: string[] = [];
+              let closedTabs = 0;
+              let ungroupedTabs = 0;
+              // Close sessions concurrently across instances so one slow browser never blocks healthy ones
+              const settled = await Promise.allSettled(
+                current.map(async (session) => {
+                  const result = await engine.closeSession(session.id, {
+                    reason: "ended",
+                  });
+                  registry.forget(session.id);
+                  return { id: session.id, result };
+                }),
+              );
+              for (const item of settled) {
+                if (item.status === "fulfilled") {
+                  closed.push(item.value.id);
+                  closedTabs += item.value.result.closedTabIds.length;
+                  ungroupedTabs += item.value.result.ungroupedTabIds.length;
+                } else {
+                  log(
+                    "Closing session during session/close --all:",
+                    item.reason,
+                  );
+                }
+              }
+              maybeStartIdleTimer();
+              return { closed, closedTabs, ungroupedTabs };
+            }
+            const targetId = params.sessionId?.trim() || boundSession?.id;
+            if (!targetId || !registry.get(targetId)) {
+              return { closed: [], closedTabs: 0, ungroupedTabs: 0 };
+            }
+            const result = await engine.closeSession(targetId, {
+              reason: "ended",
+            });
+            registry.forget(targetId);
+            maybeStartIdleTimer();
+            return {
+              closed: [targetId],
+              closedTabs: result.closedTabIds.length,
+              ungroupedTabs: result.ungroupedTabIds.length,
+            };
+          },
+          "instance/list": async (params) => {
+            const noWait = Boolean(params?.noWait);
+            if (!noWait) {
               await backend.whenReady();
             }
             return {
-              defaultInstance: backend.getDefaultInstance(),
               instances: backend.browsers(),
+              defaultInstance: backend.getDefaultInstance(),
             };
-          }
-          if (action === "clear") {
-            const defaultInstance = await backend.setDefaultInstance(null, {
+          },
+          "instance/use": async (params) => {
+            const targetId = params.sessionId?.trim() || boundSession?.id;
+            if (!targetId) {
+              throw new Error("No session specified");
+            }
+            await backend.whenReady(undefined, { browser: params.instance });
+            if (!registry.get(targetId)) {
+              registry.allocate({
+                requestedId: targetId,
+                kind: "cli",
+                mode: hello.session?.mode,
+                persistent: true,
+                clientName,
+                capabilities: hello.capabilities ?? [],
+                io,
+              });
+            }
+            // Strictly session-scoped: never mutates ~/.browsermcp/default-instance.json
+            const instance = engine.setSessionInstance(
+              targetId,
+              params.instance,
+            );
+            return {
+              sessionId: targetId,
+              instance,
+              source: "session" as const,
+            };
+          },
+          "instance/default": async (params) => {
+            const action =
+              params.action ??
+              (params.instance === null || params.instanceId === null
+                ? "clear"
+                : params.instance !== undefined ||
+                    params.instanceId !== undefined
+                  ? "set"
+                  : "get");
+            if (action === "get") {
+              if (!params.noWait) {
+                await backend.whenReady();
+              }
+              return {
+                defaultInstance: backend.getDefaultInstance(),
+                instances: backend.browsers(),
+              };
+            }
+            if (action === "clear") {
+              const defaultInstance = await backend.setDefaultInstance(null, {
+                updatedBy: params.updatedBy ?? "cli",
+              });
+              return {
+                defaultInstance,
+                instances: backend.browsers(),
+              };
+            }
+            const target = params.instance ?? params.instanceId ?? null;
+            if (!target || !target.trim()) {
+              throw new Error(
+                "Missing instance ID or label for instance/default",
+              );
+            }
+            if (!params.noWait) {
+              await backend.whenReady(undefined, { browser: target });
+            }
+            const defaultInstance = await backend.setDefaultInstance(target, {
               updatedBy: params.updatedBy ?? "cli",
             });
             return {
               defaultInstance,
               instances: backend.browsers(),
             };
-          }
-          const target = params.instance ?? params.instanceId ?? null;
-          if (!target || !target.trim()) {
-            throw new Error(
-              "Missing instance ID or label for instance/default",
-            );
-          }
-          if (!params.noWait) {
-            await backend.whenReady(undefined, { browser: target });
-          }
-          const defaultInstance = await backend.setDefaultInstance(target, {
-            updatedBy: params.updatedBy ?? "cli",
-          });
-          return {
-            defaultInstance,
-            instances: backend.browsers(),
-          };
+          },
         },
-      });
+        {
+          onError: (error) => log("Client RPC socket error:", error),
+        },
+      );
 
       const sessionSummary = boundSession
         ? registry.get(boundSession.id)
@@ -736,10 +892,16 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         ws.close(4003, "The daemon is exiting");
       }
       engine.dispose?.();
-      await backend
-        .close()
-        .catch((error) => log("Closing the backend:", error));
-      await relay.close();
+      await withTimeout(
+        backend.close().catch((error) => log("Closing the backend:", error)),
+        4_000,
+        "Timed out closing backend",
+      ).catch((error) => log(error));
+      await withTimeout(
+        relay.close(),
+        3_000,
+        "Timed out closing relay server",
+      ).catch((error) => log(error));
       resolveStopped(reason);
     })();
     return stopping;
@@ -779,8 +941,18 @@ async function listenOnFirstFreePort(
       if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") {
         throw error;
       }
-      // Lost a race to another daemon starting at the same moment (which writes daemon.json before it answers anything), or another program
-      const raced = await probeOurDaemon(port, options.home, infoFile);
+      // Lost a race to another daemon starting at the same moment (which may still be writing daemon.json), or another program.
+      // Briefly retry probing if `/browsermcp/status` answers as our product so concurrent cold-start peers never spill onto 9011/9012.
+      let raced = await probeOurDaemon(port, options.home, infoFile);
+      if (!raced) {
+        const status = await fetchStatus(port, 300, { retries: 0 });
+        if (status) {
+          for (let retry = 0; retry < 5 && !raced; retry++) {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            raced = await probeOurDaemon(port, options.home, infoFile);
+          }
+        }
+      }
       if (raced) {
         const takenOver = await handleExistingOurDaemon(
           port,

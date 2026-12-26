@@ -1179,4 +1179,121 @@ describe("RelayBackend with several browsers", () => {
       closedTabs.filter((id) => refsMap.has(id)).length,
     ).toBeLessThanOrEqual(2);
   });
+
+  it("does not head-of-line block whenReady() on a second slow/unpaired instance when the default instance is usable", async () => {
+    const first = await connect({
+      instanceId: createInstanceId(),
+      label: "Primary",
+    });
+    expect(first.welcome.protocol).toBe(2);
+
+    // Connect a second browser whose first `state` is delayed by 1500ms
+    await connect({
+      chromium: chromium2,
+      windowId: 2,
+      instanceId: createInstanceId(),
+      label: "SlowSecondary",
+      firstStateDelayMs: 1500,
+    });
+
+    const start = Date.now();
+    await relay.backend.whenReady();
+    expect(Date.now() - start).toBeLessThan(300);
+  });
+
+  it("supports native window & tab-group operations, protects user windows, and exposes slot telemetry", async () => {
+    const instanceId = createInstanceId();
+    const extension = await connect({ instanceId, label: "Worker" });
+    const userTabId = await extension.openTab("about:blank");
+
+    const initialWindows = await relay.backend.nativeListWindows({
+      instanceId,
+      populateTabs: true,
+    });
+    expect(initialWindows).toHaveLength(1);
+    const userWindowId = initialWindows[0]!.windowId;
+
+    // Attempting to close the user window must fail with USER_WINDOW_PROTECTED
+    await expect(
+      relay.backend.nativeCloseWindow(userWindowId, {
+        instanceId,
+        forceAiOnly: true,
+      }),
+    ).rejects.toMatchObject({ code: "USER_WINDOW_PROTECTED", statusCode: 403 });
+
+    // Create a dedicated unfocused AI worker window with a session tab group
+    const created = await relay.backend.nativeCreateWindow({
+      instanceId,
+      url: "about:blank",
+      focused: false,
+      state: "normal",
+      sessionId: "task-win-1",
+      groupTitle: "task-win-1",
+      groupColor: "purple",
+    });
+    expect(created.window.focused).toBe(false);
+    expect(created.window.aiOwned).toBe(true);
+    expect(created.tab?.origin).toBe("ai");
+
+    // Browser summary reports windowCount & knownSessionIds retains session ID across disconnect
+    const summary = relay.backend
+      .browsers()
+      .find((b) => b.instanceId === instanceId)!;
+    expect(summary.windowCount).toBeGreaterThanOrEqual(2);
+    expect(summary.inFlightRequests).toBe(0);
+    expect(relay.backend.knownSessionIds().has("task-win-1")).toBe(true);
+
+    const groups = await relay.backend.nativeListGroups({ instanceId });
+    expect(groups.some((g) => g.title === "task-win-1")).toBe(true);
+    const updatedGroup = await relay.backend.nativeUpdateGroup(
+      groups[0]!.groupId,
+      { instanceId, collapsed: true },
+    );
+    expect(updatedGroup.group.collapsed).toBe(true);
+
+    const updatedWin = await relay.backend.nativeUpdateWindow(
+      created.window.windowId,
+      { instanceId, width: 1280, height: 800 },
+    );
+    expect(updatedWin.window.width).toBe(1280);
+
+    // Closing the AI-only window succeeds without touching the user tab
+    const closed = await relay.backend.nativeCloseWindow(
+      created.window.windowId,
+      { instanceId, forceAiOnly: true },
+    );
+    expect(closed.closed).toBe(true);
+    expect(relay.backend.tabClosed(userTabId)).toBe(false);
+  });
+
+  it("rejects ambiguous duplicate browser labels in setDefaultInstance instead of silently misrouting", async () => {
+    await connect({ instanceId: createInstanceId(), label: "Work" });
+    await connect({
+      chromium: chromium2,
+      windowId: 2,
+      instanceId: createInstanceId(),
+      label: "Work",
+    });
+    await vi.waitUntil(
+      () =>
+        relay.backend.browsers().filter((b) => b.label === "Work").length === 2,
+    );
+    await expect(relay.backend.setDefaultInstance("Work")).rejects.toThrow(
+      /Several browsers are named "Work"/,
+    );
+  });
+
+  it("deduplicates concurrent page(tabId) claims without detaching an active page", async () => {
+    const extension = await connect();
+    const tabId = await extension.openTab(
+      "data:text/html,<title>Concurrent</title>",
+    );
+    const [p1, p2] = await Promise.all([
+      relay.backend.page(tabId),
+      relay.backend.page(tabId),
+    ]);
+    expect(p1).toBe(p2);
+    expect(await p1.title()).toBe("Concurrent");
+    expect(relay.backend.isClaimed(tabId)).toBe(true);
+  });
 });
